@@ -155,9 +155,9 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     self.assertGreater(int(step["env"]["SMOKE_SNAPSHOT_WAIT_SECS"]), 120)
     self.assertNotIn("APPFLOWY_WORKSPACE_ACTOR_SNAPSHOT_INTERVAL_SECS", step["run"])
     run = step["run"]
-    # Both released desktops run, each from its own client libraries, and one failing does not
-    # skip the other.
-    self.assertIn("for release in 0.15.1 0.14.11; do", run)
+    # Every released desktop the Cloud source lists runs, each from its own client libraries,
+    # and one failing does not skip the others.
+    self.assertIn('for release in "${releases[@]}"; do', run)
     self.assertLess(run.index('./checkout_legacy.sh "$release"'), run.index("cargo test"))
     self.assertIn('cargo test || failed+=("$release")', run)
     self.assertLess(run.index("npm ci"), run.index("cargo test"))
@@ -165,6 +165,43 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     self.assertNotIn("--locked", run)
     # The audit credits a test only from libtest's own result lines for the recorded source.
     self.assertNotIn("--quiet", run)
+    # Five releases take about ten minutes each with a warm cache, and a build on top without.
+    self.assertGreaterEqual(step["timeout-minutes"], 120)
+    self.assertGreater(smoke["timeout_minutes"], step["timeout-minutes"])
+
+  def test_released_client_smoke_takes_its_releases_from_the_cloud_source(self):
+    names = [step.get("name") for step in self.job["steps"]]
+    run = self.job["steps"][names.index("Run the released-client smoke test")]["run"]
+    # The part of the step that decides which releases run, up to the loop over them.
+    selection = run[run.index("releases=()"):run.index('for release in "${releases[@]}"; do')]
+    listing = """#!/usr/bin/env bash
+      if [ "${1:-}" = "--list" ]; then printf '%s\\n' 0.3.0 0.2.1; exit 0; fi
+      exit 1
+    """
+    # A source from before the option takes "--list" for a release it does not know.
+    without_the_option = """#!/usr/bin/env bash
+      echo "no client commit recorded for desktop $1" >&2
+      exit 1
+    """
+    # Only lines that are a version count as releases.
+    noise = """#!/usr/bin/env bash
+      echo "usage: checkout_legacy.sh <release>"
+      echo "0.3.0 and more"
+    """
+    for name, script, expected in (
+      ("listed", listing, "0.3.0 0.2.1"),
+      ("without the option", without_the_option, "0.15.1 0.14.11"),
+      ("noise", noise, "0.15.1 0.14.11"),
+    ):
+      with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "checkout_legacy.sh"
+        path.write_text(textwrap.dedent(script))
+        path.chmod(0o755)
+        printed = subprocess.run(
+          ["bash", "-euo", "pipefail", "-c", selection],
+          cwd=directory, check=True, capture_output=True, text=True,
+        ).stdout
+        self.assertEqual(printed.strip(), f"Released desktops: {expected}")
 
   def test_auth_is_one_serial_topic_with_both_profiles(self):
     auth = self.lane("appflowy_cloud_auth")
