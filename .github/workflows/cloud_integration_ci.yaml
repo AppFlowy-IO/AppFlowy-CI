@@ -629,7 +629,9 @@ jobs:
             topic: "Released clients"
             test_modules: ""
             cache_group: legacy-client-smoke
-            timeout_minutes: 90
+            # One run per released desktop the Cloud source lists: about ten minutes each once
+            # the compiler outputs are cached, and a build on top the first time.
+            timeout_minutes: 180
     steps:
       - name: Checkout Private Repo
         uses: actions/checkout@v4
@@ -1380,7 +1382,7 @@ jobs:
         if: >-
           matrix.test_service == 'appflowy_cloud_legacy_client_smoke' &&
           hashFiles('tests/legacy_client_smoke/Cargo.toml') != ''
-        timeout-minutes: 60
+        timeout-minutes: 150
         env:
           # The test waits for the server to snapshot the workspace and fails if it did not.
           # Compose leaves the server's timer at its default: 60 s plus up to 60 s of jitter.
@@ -1399,7 +1401,17 @@ jobs:
           # lockfile. The authenticated fetch already placed those commits in the local repo.
           # A failure with one release does not skip the next.
           failed=()
-          for release in 0.15.1 0.14.11; do
+          # The Cloud source names the releases it is tested with. A source from before it did
+          # is tested with the two releases this lane started with.
+          releases=()
+          while IFS= read -r release; do releases+=("$release"); done < <(
+            ./checkout_legacy.sh --list 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true
+          )
+          if (( ${#releases[@]} == 0 )); then
+            releases=(0.15.1 0.14.11)
+          fi
+          echo "Released desktops: ${releases[*]}"
+          for release in "${releases[@]}"; do
             echo "::group::Desktop $release"
             ./checkout_legacy.sh "$release"
             # The lockfile is the released one plus this crate, so Cargo must be free to add it.
