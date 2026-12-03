@@ -301,21 +301,29 @@ case in its nonignored inventory. Moving that feature graph to its own runner ke
 out of the Shared libraries budget without changing the hosted member-package selection, features
 or unfiltered test/doc-test coverage. Each feature graph runs once and owns a separate Cargo cache;
 these member binaries compile on their runner and do not use the root Cloud binary archive.
-The hosted Shared libraries lane has a separate 45-minute preparation step for its ordinary and
-ignored library inventories, required coverage checks, and a full-target `cargo test --no-run`.
-Its unfiltered Cargo execution (including doctests) has a separate 90-minute deadline and uses
-`--no-fail-fast`: a failing test binary does not hide the binaries and PostgreSQL/provider suites
-after it, and the lane still fails with the member run's exit status. One helper owns both
-phases' complete package selection, preserving Cargo feature unification. Only this lane
-overrides the default 50-minute execution limit and has a 145-minute overall job budget for
-preparation, execution, setup and cleanup. In job `124147400988`, cold preparation took about
-28 minutes and passing serial tests were still running when the combined step reached 50 minutes;
-this separation keeps that build cost out of the test deadline without reducing coverage.
-In [job 133885618169](https://github.com/AppFlowy-IO/AppFlowy-CI/actions/runs/44035005738/job/133885618169),
-Cloud `a448d2491` still reached the separate 50-minute execution limit while database-blob tests
-were progressing. Completed suites included 491 storage, 1,343 database and 744 page tests with
-no failures. The larger execution budget lets the remaining serial suites and doctests finish;
-it does not change individual test limits, selectors, ignored tests or other matrix lanes.
+The hosted member packages run in four lanes, **Shared libraries 1** to **4**, because their
+serial suites take far longer than any other lane. Each lane prepares and runs the same complete
+package selection, so Cargo feature unification is the same as with one lane. The matrix gives
+each lane a `member_shard` (`1/4` to `4/4`), which reaches the helper as `CLOUD_MEMBER_SHARD`; for
+the member run only, the helper sets Cargo's target runner to
+`.github/scripts/cloud_member_shard_runner.sh`. Cargo starts every unit, integration and doctest
+executable through it, and it runs only those of the packages its shard owns, by package
+directory: `database` and `collab-storage` in shard 1, `appflowy-cloud-pages` and `server-infra`
+in shard 2, `pdf-exporter` in shard 3, and every other package, including a new one, in shard 4.
+Shard 1 also runs the PostgreSQL measurements and the provider suite below, without the runner:
+they select tests by exact name across binaries. Every shard still compiles all doctests, and
+rustdoc reports the doctests of another shard's packages as passed without running them. The
+four lanes restore one Cargo cache, which shard 1 saves. Without `CLOUD_MEMBER_SHARD`, the
+helper runs every executable as before.
+Each shard has a separate 45-minute preparation step for its ordinary and ignored library
+inventories, required coverage checks, and a full-target `cargo test --no-run`. Its Cargo
+execution has a separate 60-minute deadline and uses `--no-fail-fast`: a failing test binary does
+not hide the binaries and PostgreSQL/provider suites after it, and the lane still fails with the
+member run's exit status. One helper owns both phases' complete package selection, preserving
+Cargo feature unification. Only these lanes override the default 50-minute execution limit, and
+each has a 115-minute job budget for preparation, execution, setup and cleanup. In job
+`124147400988`, cold preparation took about 28 minutes; the separate step keeps that build cost
+out of the test deadline without reducing coverage.
 Older Cloud revisions still run their full package suites without guards for missing features.
 The SQL fixtures use the job's PostgreSQL; MCP token fixtures use the isolated test Redis above.
 These native package tests use the same resolved Cloud SHA as that run's images and root tests.
@@ -326,7 +334,9 @@ managed-user server changes because the new count guards are source-gated. Cloud
 branch name, which this workflow resolves once: verify the resolved source SHA matches the Cloud
 PR head when reviewing results. The CI workflow/tools SHA is the public run's `github.sha`.
 
-The integration matrix has 17 jobs, with `max-parallel: 15`. Actions displays each job's topic:
+The integration matrix has 20 jobs, with `max-parallel: 20`, so no job waits for another job's
+runner; a workflow test fails when the matrix has more jobs than `max-parallel`. Actions
+displays each job's topic:
 
 | Topic | Suites |
 | --- | --- |
@@ -339,7 +349,7 @@ The integration matrix has 17 jobs, with `max-parallel: 15`. Actions displays ea
 | Realtime collaboration | Collab integration tests |
 | AI and authentication | AI, GoTrue, OIDC and user APIs |
 | SQL persistence | SQL core, permissions, collab and workspace persistence |
-| Shared libraries | Workspace-member and extracted Cloud package tests |
+| Shared libraries 1 to 4 | Workspace-member and extracted Cloud package tests, split by package over four jobs with one package selection |
 | Directory self-host contracts | The `self-host-af` Directory status SQL suite, including admin-audit rollback |
 | Search | Database index and restore-search tests, root search integration tests, and the `appflowy-search` package |
 | Signup whitelist | Isolated GoTrue whitelist and system-configuration tests |
@@ -354,8 +364,7 @@ stack before the other search modules, while the Databases topic skips those fil
 indexing backlog. Auth enables both Authentik and OpenLDAP profiles and runs SCIM and LDAP serially.
 The standalone topic discovers generic non-`main` Cargo test targets, and the coverage gate requires a
 new target to be selected explicitly or by `test_targets: "*"`. Presentation acceptance requires
-`OWNED_TEST_TARGETS` in its dedicated job. The 15-runner ceiling still leaves
-room for workflow setup, coverage and cache-contract jobs.
+`OWNED_TEST_TARGETS` in its dedicated job.
 
 The **Released clients** topic compiles its crate in the lane: it is a Cargo workspace of its own
 and is not in the shared test archive. It runs the test once per released desktop in its list

@@ -425,7 +425,9 @@ jobs:
       RUSTC_WRAPPER: ""
     strategy:
       fail-fast: false
-      max-parallel: 15
+      # One runner per lane, so no lane waits for another's slot. A workflow test fails when
+      # the matrix has more lanes than this.
+      max-parallel: 20
       matrix:
         include:
           # Topic groups share artifact downloads and Docker setup. Run unfiltered
@@ -558,15 +560,42 @@ jobs:
             test_modules: >-
               sql_test
               test_pg_pool
+          # The serial member package suites are split over four lanes so that no single lane
+          # runs all of them. Every shard prepares and runs `cargo test` with the same complete
+          # package selection, so Cargo feature unification is unchanged; Cargo's target runner
+          # (cloud_member_shard_runner.sh) executes only the test binaries of the packages its
+          # shard owns, and shard 1 also runs the PostgreSQL measurements and provider tests.
+          # The shards restore one Cargo cache, which shard 1 saves. Each job budget covers the
+          # 45-minute preparation step, the shard's execution deadline, setup and cleanup.
           - test_service: "appflowy_cloud_member_packages"
-            topic: "Shared libraries"
-            # Serial package suites outgrew the 50-minute execution deadline even after
-            # preparation moved out. Keep both phases bounded without dropping coverage.
-            timeout_minutes: 145
-            test_timeout_minutes: 90
+            topic: "Shared libraries 1"
+            member_shard: "1/4"
+            timeout_minutes: 115
+            test_timeout_minutes: 60
             test_modules: ""
             cache_group: members
             cache_writer: true
+          - test_service: "appflowy_cloud_member_packages"
+            topic: "Shared libraries 2"
+            member_shard: "2/4"
+            timeout_minutes: 115
+            test_timeout_minutes: 60
+            test_modules: ""
+            cache_group: members
+          - test_service: "appflowy_cloud_member_packages"
+            topic: "Shared libraries 3"
+            member_shard: "3/4"
+            timeout_minutes: 115
+            test_timeout_minutes: 60
+            test_modules: ""
+            cache_group: members
+          - test_service: "appflowy_cloud_member_packages"
+            topic: "Shared libraries 4"
+            member_shard: "4/4"
+            timeout_minutes: 115
+            test_timeout_minutes: 60
+            test_modules: ""
+            cache_group: members
           # A separate feature graph must not consume the hosted members lane's
           # compile/test budget or change its unified Cargo feature selection.
           - test_service: "appflowy_cloud_directory_self_host"
@@ -1157,6 +1186,7 @@ jobs:
                   print(f"APPFLOWY_TEST_WEB_SEARCH_SOURCE_URL={url}", file=output)
           PYTHON
 
+      # Every Shared libraries shard prepares the same complete package selection.
       - name: Prepare shared library test binaries
         if: matrix.test_service == 'appflowy_cloud_member_packages'
         timeout-minutes: 45
@@ -1171,6 +1201,8 @@ jobs:
           RUN_SEARCH_PACKAGE: ${{ matrix.test_package_search == true }}
           RUN_AI_PACKAGE: ${{ matrix.test_package_ai == true }}
           RERUN_ON_OLLAMA: ${{ matrix.rerun_on_ollama == true }}
+          # Which Shared libraries shard this lane runs; empty in every other lane.
+          CLOUD_MEMBER_SHARD: ${{ matrix.member_shard }}
           APPFLOWY_FAKE_AI_IMAGE_SEARCH_TEST: ${{ matrix.fake_vision == true }}
           # The AI integration tests grade answers with an OpenAI client of their own and only
           # exercise every provider when the DeepSeek, Gemini and Azure credentials exist.

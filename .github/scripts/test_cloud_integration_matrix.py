@@ -690,7 +690,6 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     self.assertEqual(self.job["runs-on"], "ubuntu-24.04")
     self.assertEqual(self.job["timeout-minutes"], "${{ matrix.timeout_minutes || 60 }}")
     self.assertNotIn("timeout_minutes", self.lane("appflowy_cloud_directory_self_host"))
-    self.assertEqual(self.job["strategy"]["max-parallel"], 15)
     steps = self.job["steps"]
     self.assertEqual(next(step for step in steps if step.get("name") == "Run Tests")["timeout-minutes"],
                      "${{ matrix.test_timeout_minutes || 50 }}")
@@ -699,6 +698,46 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     self.assertIn("build_self_hosted", self.job["needs"])
     self.assertEqual(len([lane for lane in self.lanes
                          if lane.get("cache_group") == "directory-self-host"]), 1)
+
+  def test_every_lane_starts_without_waiting_for_another_lanes_runner(self):
+    # A cap below the lane count makes the extra lanes queue behind whole lanes: raise
+    # max-parallel with the matrix.
+    self.assertGreaterEqual(self.job["strategy"]["max-parallel"], len(self.lanes))
+    self.assertEqual(len({lane["topic"] for lane in self.lanes}), len(self.lanes))
+
+  def test_shared_libraries_run_as_four_shards_of_one_package_selection(self):
+    members = [lane for lane in self.lanes
+               if lane["test_service"] == "appflowy_cloud_member_packages"]
+    self.assertEqual([lane["topic"] for lane in members],
+                     [f"Shared libraries {index}" for index in range(1, 5)])
+    self.assertEqual([lane["member_shard"] for lane in members],
+                     [f"{index}/4" for index in range(1, 5)])
+    # The shards differ only in their shard, topic and cache writer: every other setting, and
+    # so the package selection and its features, is the same.
+    shard_keys = {"topic", "member_shard", "cache_writer"}
+    settings = [{key: value for key, value in lane.items() if key not in shard_keys}
+                for lane in members]
+    self.assertEqual(settings, [settings[0]] * 4)
+    self.assertEqual(settings[0]["cache_group"], "members")
+    self.assertEqual(settings[0]["test_modules"], "")
+    # All four restore the one members cache; only the first saves it.
+    self.assertEqual([lane.get("cache_writer", False) for lane in members],
+                     [True, False, False, False])
+    self.assertEqual([lane for lane in self.lanes if lane.get("cache_group") == "members"], members)
+    self.assertEqual([lane for lane in self.lanes if "member_shard" in lane], members)
+    run_tests = next(step for step in self.job["steps"] if step.get("name") == "Run Tests")
+    self.assertEqual(run_tests["env"]["CLOUD_MEMBER_SHARD"], "${{ matrix.member_shard }}")
+    # The shard runner accepts every lane's shard.
+    runner = REPO / ".github/scripts/cloud_member_shard_runner.sh"
+    for index, lane in enumerate(members, start=1):
+      result = subprocess.run([str(runner), "--index"], capture_output=True, text=True,
+                              env={**os.environ, "CLOUD_MEMBER_SHARD": lane["member_shard"]})
+      self.assertEqual((result.returncode, result.stdout), (0, f"{index}\n"), result.stderr)
+    # Every step that sets up the member lane selects it by service, so it applies to each shard.
+    for step in self.job["steps"]:
+      if "appflowy_cloud_member_packages" in str(step.get("if", "")):
+        self.assertNotIn("member_shard", step["if"])
+        self.assertNotIn("topic", step["if"])
 
   def test_permission_and_space_suites_are_partitioned_without_drops(self):
     lanes = [
