@@ -11,9 +11,15 @@ RUN test "$(dpkg --print-architecture)" = arm64 \
     && rm -rf /var/lib/apt/lists/* \
     && rustup target add x86_64-unknown-linux-gnu \
     && ln -s /usr/bin/ld.lld /usr/local/bin/x86_64-linux-gnu-ld.lld
+# The test jobs run without backtraces, and the lanes that compile on their own runner already
+# build without debug information (CARGO_PROFILE_*_DEBUG in cloud_integration_ci.yaml). In the
+# shared archive, line tables were 60% of every test executable: the 22 executables made a
+# 3.4 GiB archive that the builder uploads and every lane downloads and unpacks.
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true \
     CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse \
     CARGO_INCREMENTAL=0 \
+    CARGO_PROFILE_DEV_DEBUG=0 \
+    CARGO_PROFILE_TEST_DEBUG=0 \
     SQLX_OFFLINE=true \
     PROTOC=/usr/bin/protoc \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
