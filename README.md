@@ -226,7 +226,9 @@ ARM64 Rust/C/C++ compilers produce `x86_64-unknown-linux-gnu` binaries; only the
 check uses QEMU to list tests without executing their bodies. The 12 root test lanes download the
 private run's binary archive and execute their existing Rust test harnesses and filters without
 invoking a compiler. The archive includes helper executables, generated runtime files and shared
-libraries, and expires after one day.
+libraries, and expires after one day. Its executables carry no debug information, like those of
+the lanes that compile on their own runner: the test jobs print no backtraces, and line tables
+made the archive 3.4 GiB instead of 0.8 GiB for every lane to download and unpack.
 Compilation uses `/home/runner/work/AppFlowy-CI/AppFlowy-CI` inside Docker to match GitHub's checkout
 path. Consumers verify the source SHA, checkout path and Ubuntu 24.04 AMD64 runtime before use.
 Consumers select the exact source-named artifact from the recorded private build, then verify its
@@ -398,7 +400,8 @@ the dedicated `appflowy-premium-ci-integration-tests` BuildKit cache. It uses th
 CPU and memory without Docker resource quotas. Its cache survives runner jobs and laptop restarts.
 
 The separate **Cache and snapshot recovery** and **Permission contracts** jobs compile on
-GitHub-hosted runners. Older Cloud refs use one **Cache, snapshot and permission contracts (all)**
+GitHub-hosted runners with every core of the runner; neither they nor the presentation jobs set
+`CARGO_BUILD_JOBS`. Older Cloud refs use one **Cache, snapshot and permission contracts (all)**
 job. Each phase retains its own Cargo dependency snapshot, preserving the source runner's separate
 package feature graphs and existing test selections. The cache action can save completed dependency
 builds after an ordinary test failure, so a failed contract does not automatically discard that

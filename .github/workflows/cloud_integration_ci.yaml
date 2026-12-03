@@ -304,7 +304,9 @@ jobs:
     env:
       DATABASE_URL: postgres://postgres:password@localhost:5432/postgres
       SQLX_OFFLINE: 'true'
-      CARGO_BUILD_JOBS: '2'
+      # No CARGO_BUILD_JOBS in this job or the presentation jobs: they spend their time compiling
+      # workspace crates, which no dependency snapshot covers, so Cargo uses every core. With all
+      # four cores of a 16 GB runner, their builds left more than 7 GB of memory free.
       APPFLOWY_CACHE_TEST_THREADS: '4'
       APPFLOWY_CACHE_TEST_PHASE: ${{ matrix.phase }}
       # Empty for unsharded jobs, which the source runner treats as unset.
@@ -1569,7 +1571,6 @@ jobs:
       TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/presentation_ci
       APPFLOWY_PRESENTATION_CI_OWNED_POSTGRES: '1'
       TEST_REDIS_URL: ''
-      CARGO_BUILD_JOBS: '2'
     steps:
       - name: Checkout exact Cloud source
         uses: actions/checkout@v4
@@ -1637,7 +1638,6 @@ jobs:
       APPFLOWY_PRESENTATION_TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/presentation_ci
       TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/presentation_ci
       APPFLOWY_PRESENTATION_CI_OWNED_POSTGRES: '1'
-      CARGO_BUILD_JOBS: '2'
       PRESENTATION_SERVICE_REPOSITORY: ${{ vars.PRESENTATION_SERVICE_REPOSITORY || 'AppFlowy-IO/AppFlowy-Cloud-Service' }}
       PRESENTATION_SERVICE_SHA: ${{ vars.PRESENTATION_SERVICE_SHA }}
     steps:
