@@ -170,7 +170,7 @@ jobs:
     outputs:
       encoded_cache_available: ${{ steps.encoded_cache.outputs.enabled }}
       run_cache: ${{ steps.plan.outputs.cache }}
-      encoded_cache_phases: ${{ steps.plan.outputs.phases }}
+      encoded_cache_matrix: ${{ steps.plan.outputs.matrix }}
       share_permission_owners: ${{ steps.plan.outputs.share }}
       run_presentation: ${{ steps.plan.outputs.presentation }}
       presentation_images: ${{ steps.presentation.outputs.images }}
@@ -217,18 +217,29 @@ jobs:
 
           # Older refs do not understand phase selection: run their combined gate once.
           phases = ['all']
+          # Schema 2 also splits the permission phase into owner shards; 0 keeps one job.
+          shards = 0
           if manifest_path.exists():
               manifest = json.loads(manifest_path.read_text())
-              expected = {'schema_version': 1, 'phases': ['cache', 'permission']}
-              if (manifest != expected or not isinstance(manifest, dict)
-                      or type(manifest.get('schema_version')) is not int):
-                  raise SystemExit('::error::Unsupported cache test phase manifest; expected schema 1 with cache and permission.')
+              legacy = {'schema_version': 1, 'phases': ['cache', 'permission']}
+              sharded = (isinstance(manifest, dict)
+                         and set(manifest) == {'schema_version', 'phases', 'permission_shards'}
+                         and type(manifest['schema_version']) is int
+                         and manifest['schema_version'] == 2
+                         and manifest['phases'] == ['cache', 'permission']
+                         and type(manifest['permission_shards']) is int
+                         and 2 <= manifest['permission_shards'] <= 8)
+              if not sharded and (manifest != legacy or not isinstance(manifest, dict)
+                                  or type(manifest.get('schema_version')) is not int):
+                  raise SystemExit('::error::Unsupported cache test phase manifest; expected schema 1 with cache and permission, or schema 2 that adds permission_shards from 2 to 8.')
               phases = manifest['phases']
+              shards = manifest['permission_shards'] if sharded else 0
           if present == 0:
               print('::notice::This Cloud ref predates the encoded cache suite; skipping its jobs.')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write(f'enabled={str(present == len(scripts)).lower()}\n')
               output.write(f'phases={json.dumps(phases, separators=(",", ":"))}\n')
+              output.write(f'permission_shards={shards}\n')
           PY
 
       - name: Detect presentation acceptance capability
@@ -260,6 +271,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
           AVAILABLE_PHASES: ${{ steps.encoded_cache.outputs.phases }}
+          PERMISSION_SHARDS: ${{ steps.encoded_cache.outputs.permission_shards }}
           SOURCE_EVENT: ${{ github.event.client_payload.event_type }}
           SOURCE_PR: ${{ github.event.client_payload.pr_number }}
           SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
@@ -273,26 +285,32 @@ jobs:
             --workflow appflowy-ci/.github/workflows/cloud_commercial_integration_ci.yaml
 
   cache-contracts:
-    name: ${{ matrix.phase == 'cache' && 'Cache and snapshot recovery' || matrix.phase == 'permission' && 'Permission contracts' || 'Cache, snapshot and permission contracts (all)' }}
+    name: ${{ matrix.phase == 'cache' && 'Cache and snapshot recovery' || matrix.shard && format('Permission contracts ({0})', matrix.shard) || matrix.phase == 'permission' && 'Permission contracts' || 'Cache, snapshot and permission contracts (all)' }}
     needs: [verify_test_module_coverage, image_source]
     if: >-
       needs.verify_test_module_coverage.outputs.encoded_cache_available == 'true' &&
       needs.verify_test_module_coverage.outputs.run_cache == 'true'
     runs-on: ubuntu-latest
-    # Source-owned phases split cold build cost without changing package feature graphs.
+    # Source-owned phases split cold build cost without changing package feature graphs. A source
+    # that declares permission shards gets one job per shard, each building its own owners.
     strategy:
       fail-fast: false
       matrix:
-        phase: ${{ fromJSON(needs.verify_test_module_coverage.outputs.encoded_cache_phases) }}
+        include: ${{ fromJSON(needs.verify_test_module_coverage.outputs.encoded_cache_matrix) }}
     # Two cold permission builds exhausted 180 minutes while compiling the Cloud graph.
-    # Keep the smaller cache phase and the legacy combined job at their existing bound.
-    timeout-minutes: ${{ matrix.phase == 'permission' && 300 || 180 }}
+    # Keep the smaller cache phase and the legacy combined job at their existing bound;
+    # a shard builds only part of the permission owners.
+    timeout-minutes: ${{ matrix.shard && 120 || matrix.phase == 'permission' && 300 || 180 }}
     env:
       DATABASE_URL: postgres://postgres:password@localhost:5432/postgres
       SQLX_OFFLINE: 'true'
-      CARGO_BUILD_JOBS: '2'
+      # No CARGO_BUILD_JOBS in this job or the presentation jobs: they spend their time compiling
+      # workspace crates, which no dependency snapshot covers, so Cargo uses every core. With all
+      # four cores of a 16 GB runner, their builds left more than 7 GB of memory free.
       APPFLOWY_CACHE_TEST_THREADS: '4'
       APPFLOWY_CACHE_TEST_PHASE: ${{ matrix.phase }}
+      # Empty for unsharded jobs, which the source runner treats as unset.
+      APPFLOWY_PERMISSION_OWNER_SHARD: ${{ matrix.shard }}
       APPFLOWY_SHARE_PERMISSION_OWNERS: ${{ needs.verify_test_module_coverage.outputs.share_permission_owners }}
       RUST_LOG: warn
       DISABLE_CI_TEST_LOG: 'true'
@@ -327,6 +345,9 @@ jobs:
           # Retain compiled dependencies if a later contract fails. Keep separate
           # snapshots so concurrent phases do not race to save the same cache key.
           cache-on-failure: true
+          # Permission shards restore the phase's one snapshot; only the first saves it, so
+          # shards neither race nor multiply the repository's cache storage.
+          save-if: ${{ !matrix.shard || startsWith(matrix.shard, '1/') }}
       - name: Install required test dependencies
         run: |
           sudo apt-get update
@@ -425,7 +446,9 @@ jobs:
       RUSTC_WRAPPER: ""
     strategy:
       fail-fast: false
-      max-parallel: 15
+      # One runner per lane, so no lane waits for another's slot. A workflow test fails when
+      # the matrix has more lanes than this.
+      max-parallel: 20
       matrix:
         include:
           # Topic groups share artifact downloads and Docker setup. Run unfiltered
@@ -558,15 +581,42 @@ jobs:
             test_modules: >-
               sql_test
               test_pg_pool
+          # The serial member package suites are split over four lanes so that no single lane
+          # runs all of them. Every shard prepares and runs `cargo test` with the same complete
+          # package selection, so Cargo feature unification is unchanged; Cargo's target runner
+          # (cloud_member_shard_runner.sh) executes only the test binaries of the packages its
+          # shard owns, and shard 1 also runs the PostgreSQL measurements and provider tests.
+          # The shards restore one Cargo cache, which shard 1 saves. Each job budget covers the
+          # 45-minute preparation step, the shard's execution deadline, setup and cleanup.
           - test_service: "appflowy_cloud_member_packages"
-            topic: "Shared libraries"
-            # Serial package suites outgrew the 50-minute execution deadline even after
-            # preparation moved out. Keep both phases bounded without dropping coverage.
-            timeout_minutes: 145
-            test_timeout_minutes: 90
+            topic: "Shared libraries 1"
+            member_shard: "1/4"
+            timeout_minutes: 115
+            test_timeout_minutes: 60
             test_modules: ""
             cache_group: members
             cache_writer: true
+          - test_service: "appflowy_cloud_member_packages"
+            topic: "Shared libraries 2"
+            member_shard: "2/4"
+            timeout_minutes: 115
+            test_timeout_minutes: 60
+            test_modules: ""
+            cache_group: members
+          - test_service: "appflowy_cloud_member_packages"
+            topic: "Shared libraries 3"
+            member_shard: "3/4"
+            timeout_minutes: 115
+            test_timeout_minutes: 60
+            test_modules: ""
+            cache_group: members
+          - test_service: "appflowy_cloud_member_packages"
+            topic: "Shared libraries 4"
+            member_shard: "4/4"
+            timeout_minutes: 115
+            test_timeout_minutes: 60
+            test_modules: ""
+            cache_group: members
           # A separate feature graph must not consume the hosted members lane's
           # compile/test budget or change its unified Cargo feature selection.
           - test_service: "appflowy_cloud_directory_self_host"
@@ -1157,6 +1207,7 @@ jobs:
                   print(f"APPFLOWY_TEST_WEB_SEARCH_SOURCE_URL={url}", file=output)
           PYTHON
 
+      # Every Shared libraries shard prepares the same complete package selection.
       - name: Prepare shared library test binaries
         if: matrix.test_service == 'appflowy_cloud_member_packages'
         timeout-minutes: 45
@@ -1171,6 +1222,8 @@ jobs:
           RUN_SEARCH_PACKAGE: ${{ matrix.test_package_search == true }}
           RUN_AI_PACKAGE: ${{ matrix.test_package_ai == true }}
           RERUN_ON_OLLAMA: ${{ matrix.rerun_on_ollama == true }}
+          # Which Shared libraries shard this lane runs; empty in every other lane.
+          CLOUD_MEMBER_SHARD: ${{ matrix.member_shard }}
           APPFLOWY_FAKE_AI_IMAGE_SEARCH_TEST: ${{ matrix.fake_vision == true }}
           # The AI integration tests grade answers with an OpenAI client of their own and only
           # exercise every provider when the DeepSeek, Gemini and Azure credentials exist.
@@ -1518,7 +1571,6 @@ jobs:
       TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/presentation_ci
       APPFLOWY_PRESENTATION_CI_OWNED_POSTGRES: '1'
       TEST_REDIS_URL: ''
-      CARGO_BUILD_JOBS: '2'
     steps:
       - name: Checkout exact Cloud source
         uses: actions/checkout@v4
@@ -1586,7 +1638,6 @@ jobs:
       APPFLOWY_PRESENTATION_TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/presentation_ci
       TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/presentation_ci
       APPFLOWY_PRESENTATION_CI_OWNED_POSTGRES: '1'
-      CARGO_BUILD_JOBS: '2'
       PRESENTATION_SERVICE_REPOSITORY: ${{ vars.PRESENTATION_SERVICE_REPOSITORY || 'AppFlowy-IO/AppFlowy-Cloud-Service' }}
       PRESENTATION_SERVICE_SHA: ${{ vars.PRESENTATION_SERVICE_SHA }}
     steps:

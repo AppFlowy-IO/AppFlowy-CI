@@ -14,7 +14,12 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 HELPER = REPO / ".github/scripts/cloud_member_tests.sh"
+SHARD_RUNNER = REPO / ".github/scripts/cloud_member_shard_runner.sh"
 WORKFLOW = REPO / ".github/workflows/cloud_integration_ci.yaml"
+LINUX_RUNNER = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
+OUTBOUND = "libs/appflowy-cloud-integrations/src/biz/automation_delivery.rs"
+PG_CASES = ("a_pool_free_recorder_records_what_the_service_records",
+            "dispatcher::checkout_measurement::measure_dispatch_checkout_and_connection_hold")
 PACKAGES = [
     "workspace-folder", "collab-storage", "database-blob", "collab-access",
     "collab-indexing", "collab-snapshot", "collab-history", "collab-realtime",
@@ -35,9 +40,14 @@ EXPIRED_GROUP = "dispatcher::tests::measure_expired_property_group_dispatch_tran
 class CloudMemberPreparationTest(unittest.TestCase):
     def invoke(self, mode, *, contracts=True, ignored=False, compile_exit=0, test_exit=0,
                inventory_exit=0, extra_args=(), automation_results=None, expired_group=False,
-               compiled_group=True, ignored_group=True, dispatcher_count=12, other_ignored=False):
+               compiled_group=True, ignored_group=True, dispatcher_count=12, other_ignored=False,
+               shard=None, outbound=False, host="x86_64-unknown-linux-gnu"):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
+            if outbound:
+                path = root / OUTBOUND
+                path.parent.mkdir(parents=True)
+                path.touch()
             if automation_results is not None:
                 path = root / "libs/automation-engine/src/dispatcher/checkout_measurement.rs"
                 path.parent.mkdir(parents=True)
@@ -80,7 +90,10 @@ class CloudMemberPreparationTest(unittest.TestCase):
 args = sys.argv[1:]
 with open("calls.jsonl", "a") as output:
     output.write(json.dumps({"args": args, "RUST_LOG": os.getenv("RUST_LOG"),
-                            "DISABLE_CI_TEST_LOG": os.getenv("DISABLE_CI_TEST_LOG")}) + "\\n")
+                            "DISABLE_CI_TEST_LOG": os.getenv("DISABLE_CI_TEST_LOG"),
+                            "runners": {name: value for name, value in os.environ.items()
+                                        if name.startswith("CARGO_TARGET_")
+                                        and name.endswith("_RUNNER")}}) + "\\n")
 if "--ignored" in args and "--exact" in args:
     assert os.environ["NOTIFICATION_TEST_DATABASE_URL"] == os.environ["DATABASE_URL"]
     print(pathlib.Path("postgres-results").read_text(), end="")
@@ -90,19 +103,34 @@ if "--list" in args:
     sys.exit(int(os.environ["INVENTORY_EXIT"]))
 if "--no-run" in args:
     sys.exit(int(os.environ["COMPILE_EXIT"]))
+if "--include-ignored" in args:
+    sys.exit(0)
 sys.exit(int(os.environ["TEST_EXIT"]))
 ''')
             cargo.chmod(0o755)
+            rustc = binary / "rustc"
+            rustc.write_text("#!/bin/sh\n"
+                             'echo "$*" >> rustc-calls\n'
+                             f'printf "rustc 1.98.1\\nbinary: rustc\\nhost: {host}\\n"\n')
+            rustc.chmod(0o755)
+            # Hermetic: no runner, shard or compiler choice leaks in from the caller.
+            inherited = {name: value for name, value in os.environ.items()
+                         if name not in {"CLOUD_MEMBER_SHARD", "RUSTC"}
+                         and not (name.startswith("CARGO_TARGET_") and name.endswith("_RUNNER"))}
             result = subprocess.run(
                 ["bash", str(HELPER), mode, *extra_args], cwd=root,
-                env={**os.environ, "PATH": f"{binary}:{os.environ['PATH']}",
+                env={**inherited, "PATH": f"{binary}:{os.environ['PATH']}",
                      "RUST_LOG": "inherited", "DISABLE_CI_TEST_LOG": "false",
                      "DATABASE_URL": "postgres://member-fixture/postgres",
+                     "APPFLOWY_TEST_REDIS_URL": "redis://127.0.0.1:6390",
                      "INVENTORY_EXIT": str(inventory_exit), "COMPILE_EXIT": str(compile_exit),
-                     "TEST_EXIT": str(test_exit)},
+                     "TEST_EXIT": str(test_exit),
+                     **({} if shard is None else {"CLOUD_MEMBER_SHARD": shard})},
                 text=True, capture_output=True, timeout=10, check=False,
             )
             calls = root / "calls.jsonl"
+            self.rustc_calls = ((root / "rustc-calls").read_text().splitlines()
+                                if (root / "rustc-calls").exists() else [])
             return result, ([json.loads(line) for line in calls.read_text().splitlines()]
                             if calls.exists() else [])
 
@@ -149,10 +177,88 @@ sys.exit(int(os.environ["TEST_EXIT"]))
         package_args = [part for package in PACKAGES for part in ("-p", package)]
         self.assertEqual(calls, [{
             "args": ["test", "--locked", "--no-fail-fast", *package_args, "--", "--test-threads=1"],
-            "RUST_LOG": "info", "DISABLE_CI_TEST_LOG": "true",
+            "RUST_LOG": "info", "DISABLE_CI_TEST_LOG": "true", "runners": {},
         }])
         for selector in ("--lib", "--bins", "--tests", "--doc", "--ignore", "--skip"):
             self.assertNotIn(selector, calls[0]["args"])
+        # Without a shard there is no runner and no host lookup.
+        self.assertEqual(self.rustc_calls, [])
+        self.assertNotIn("shard", result.stdout)
+
+    def shard_run(self, shard, **options):
+        """Runs `run` as one shard of a Cloud source with the PostgreSQL measurements and the
+        provider suite, both of which pass."""
+        passed = "".join(f"test {name} ... ok\n" for name in PG_CASES)
+        return self.invoke("run", shard=shard, automation_results=passed, outbound=True,
+                           **options)
+
+    def test_every_shard_runs_the_complete_selection_through_the_shard_runner(self):
+        _, unsharded = self.shard_run(None)
+        member = unsharded[0]
+        self.assertEqual(member["runners"], {})
+        for index in range(1, 5):
+            with self.subTest(shard=index):
+                result, calls = self.shard_run(f"{index}/4")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                # The same package selection, arguments and log settings as without shards: only
+                # the runner differs, so Cargo resolves the same features in every shard.
+                self.assertEqual({**calls[0], "runners": {}}, member)
+                self.assertEqual(calls[0]["runners"], {LINUX_RUNNER: str(SHARD_RUNNER)})
+                self.assertTrue(Path(calls[0]["runners"][LINUX_RUNNER]).is_absolute())
+                self.assertEqual(self.rustc_calls, ["-vV"])
+                self.assertIn(f"==> Shared libraries shard {index}/4", result.stdout)
+
+    def test_only_shard_one_runs_the_exact_suites_and_without_the_runner(self):
+        _, unsharded = self.shard_run(None)
+        self.assertEqual(len(unsharded), 3, "member run, PostgreSQL measurements, providers")
+        result, calls = self.shard_run("1/4")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # They select tests by exact name across binaries, so the runner must not skip any.
+        self.assertEqual([call["args"] for call in calls], [call["args"] for call in unsharded])
+        self.assertEqual([call["runners"] for call in calls[1:]], [{}, {}])
+        self.assertIn("--exact", calls[1]["args"])
+        self.assertIn("appflowy-cloud-integrations", calls[2]["args"])
+        for index in (2, 3, 4):
+            with self.subTest(shard=index):
+                result, calls = self.shard_run(f"{index}/4")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(len(calls), 1, calls)
+                self.assertIn("--no-fail-fast", calls[0]["args"])
+                self.assertIn("shard 1 runs the PostgreSQL measurements", result.stdout)
+
+    def test_a_shard_keeps_the_member_run_failure(self):
+        for index, expected_calls in [(1, 3), (2, 1), (4, 1)]:
+            with self.subTest(shard=index):
+                result, calls = self.shard_run(f"{index}/4", test_exit=43)
+                self.assertEqual(result.returncode, 43, result.stdout + result.stderr)
+                self.assertEqual(len(calls), expected_calls)
+
+    def test_the_runner_variable_names_the_host_target(self):
+        result, calls = self.shard_run("3/4", host="aarch64-apple-darwin")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls[0]["runners"],
+                         {"CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER": str(SHARD_RUNNER)})
+        result, calls = self.shard_run("3/4", host="")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot read the Rust host target", result.stderr)
+        self.assertEqual(calls, [])
+
+    def test_an_invalid_shard_stops_before_cargo(self):
+        for shard in ("0/4", "5/4", "1/0", "one/4", "1/4/4", " 1/4", "-1/4", "01/4"):
+            with self.subTest(shard=shard):
+                result, calls = self.shard_run(shard)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("::error::CLOUD_MEMBER_SHARD", result.stderr)
+                self.assertEqual(calls, [])
+
+    def test_preparation_is_the_same_in_every_shard(self):
+        _, unsharded = self.invoke("prepare", outbound=False)
+        for shard in ("1/4", "4/4", "invalid"):
+            with self.subTest(shard=shard):
+                result, calls = self.invoke("prepare", shard=shard)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(calls, unsharded)
+                self.assertEqual(self.rustc_calls, [])
 
     def test_a_failed_member_binary_still_runs_the_postgres_measurements(self):
         passed = "".join(f"test {name} ... ok\n" for name in (
@@ -232,14 +338,19 @@ sys.exit(int(os.environ["TEST_EXIT"]))
         checkout = next(step for step in steps if step.get("name") == "Checkout CI tools")
         prepare = next(step for step in steps
                        if step.get("name") == "Prepare shared library test binaries")
-        member = next(lane for lane in job["strategy"]["matrix"]["include"]
-                      if lane["test_service"] == "appflowy_cloud_member_packages")
-        # Match the actual member lane: it uses Cargo locally and never selects Ollama.
-        self.assertEqual(member["cache_group"], "members")
-        self.assertFalse(member.get("test_package_search", False))
-        self.assertFalse(member.get("test_package_ai", False))
-        self.assertFalse(member.get("test_targets"))
-        self.assertFalse(member.get("ollama", False))
+        members = [lane for lane in job["strategy"]["matrix"]["include"]
+                   if lane["test_service"] == "appflowy_cloud_member_packages"]
+        self.assertTrue(members)
+        # Match the actual member lanes: they use Cargo locally and never select Ollama.
+        for member in members:
+            self.assertEqual(member["cache_group"], "members")
+            self.assertFalse(member.get("test_package_search", False))
+            self.assertFalse(member.get("test_package_ai", False))
+            self.assertFalse(member.get("test_targets"))
+            self.assertFalse(member.get("ollama", False))
+        # Preparation does not depend on the shard.
+        self.assertNotIn("env", prepare)
+        self.assertNotIn("matrix.member_shard", prepare["run"])
         env = {"CLOUD_RUN_ROOT": "false", "AI_ON_OLLAMA": "false"}
 
         self.assertNotIn("if", checkout)
@@ -266,26 +377,32 @@ sys.exit(int(os.environ["TEST_EXIT"]))
     def test_workflow_bounds_member_preparation_and_execution_without_changing_other_lanes(self):
         job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["test"]
         lanes = job["strategy"]["matrix"]["include"]
-        member = next(lane for lane in lanes
-                      if lane["test_service"] == "appflowy_cloud_member_packages")
-        self.assertEqual(member["timeout_minutes"], 145)
-        self.assertEqual(member["test_timeout_minutes"], 90)
-        self.assertEqual([lane["test_service"] for lane in lanes
-                          if "test_timeout_minutes" in lane], [member["test_service"]])
-        for lane in lanes:
-            if lane != member:
-                self.assertEqual(lane.get("test_timeout_minutes", 50), 50)
+        members = [lane for lane in lanes
+                   if lane["test_service"] == "appflowy_cloud_member_packages"]
+        self.assertEqual(len(members), 4)
         steps = job["steps"]
         prepare = next(step for step in steps
                        if step.get("name") == "Prepare shared library test binaries")
         run = next(step for step in steps if step.get("name") == "Run Tests")
+        for member in members:
+            with self.subTest(topic=member["topic"]):
+                self.assertEqual(member["timeout_minutes"], 115)
+                self.assertEqual(member["test_timeout_minutes"], 60)
+                # The job budget covers both step deadlines plus setup and cleanup.
+                self.assertGreaterEqual(
+                    member["timeout_minutes"],
+                    prepare["timeout-minutes"] + member["test_timeout_minutes"] + 10)
+        self.assertEqual([lane for lane in lanes if "test_timeout_minutes" in lane], members)
+        for lane in lanes:
+            if lane not in members:
+                self.assertEqual(lane.get("test_timeout_minutes", 50), 50)
         self.assertEqual(prepare["if"], "matrix.test_service == 'appflowy_cloud_member_packages'")
         self.assertEqual(prepare["timeout-minutes"], 45)
         self.assertIn("bash ci-tools/.github/scripts/cloud_member_tests.sh prepare", prepare["run"])
         self.assertEqual(run["timeout-minutes"], "${{ matrix.test_timeout_minutes || 50 }}")
-        self.assertGreaterEqual(member["timeout_minutes"],
-                                prepare["timeout-minutes"] + member["test_timeout_minutes"] + 10)
         self.assertIn("bash ci-tools/.github/scripts/cloud_member_tests.sh run", run["run"])
+        # Each lane tells the helper which shard it runs.
+        self.assertEqual(run["env"]["CLOUD_MEMBER_SHARD"], "${{ matrix.member_shard }}")
         self.assertLess(steps.index(prepare), steps.index(run))
         self.assertEqual(job["timeout-minutes"], "${{ matrix.timeout_minutes || 60 }}")
 

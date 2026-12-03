@@ -120,7 +120,9 @@ jobs:
     # The outage shard runs the Cloud binary copied from its Ubuntu 24.04 image.
     runs-on: ${{ matrix.test_service == 'appflowy_cloud_license_outage' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     needs: setup
-    timeout-minutes: ${{ matrix.test_service == 'appflowy_cloud_license_outage' && 90 || 60 }}
+    # The commercial shard compiles its presentation contracts and its suite on the runner.
+    # From a cold Cargo cache that took 56 minutes, so it gets the outage shard's bound.
+    timeout-minutes: ${{ matrix.test_service == 'appflowy_cloud_whitelist' && 60 || 90 }}
     strategy:
       fail-fast: false
       matrix:

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Keep preparation and execution on the same complete package selection. Splitting -p lists
 # changes Cargo feature unification; splitting only time budgets preserves the existing graph.
+# Lanes split the execution instead: with CLOUD_MEMBER_SHARD=<index>/<count>, `run` keeps the
+# same selection and Cargo's target runner (cloud_member_shard_runner.sh) executes only that
+# shard's test executables. `prepare` ignores the variable and is the same in every shard.
 set -euo pipefail
 
 case "${1:-}" in
@@ -206,11 +209,35 @@ if [[ "$mode" == prepare ]]; then
   RUST_LOG="info" DISABLE_CI_TEST_LOG="true" cargo test --locked "${member_packages[@]}" --no-run
 else
   echo '==> Testing workspace member packages'
+  # Without CLOUD_MEMBER_SHARD, this run is the only shard.
+  shard_index=1
+  runner_variable=''
+  if [[ -n "${CLOUD_MEMBER_SHARD:-}" ]]; then
+    shard_runner="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cloud_member_shard_runner.sh"
+    shard_index=$("$shard_runner" --index)
+    # Cargo reads the runner of the target it builds for, the host: no --target is passed.
+    host=$("${RUSTC:-rustc}" -vV | awk '$1 == "host:" { print $2 }')
+    if [[ -z "$host" ]]; then
+      echo '::error::Cannot read the Rust host target for the shard runner' >&2
+      exit 1
+    fi
+    runner_variable="CARGO_TARGET_$(tr 'a-z.-' 'A-Z__' <<<"$host")_RUNNER"
+    echo "==> Shared libraries shard $CLOUD_MEMBER_SHARD"
+  fi
   # One failing test binary must not stop the binaries after it, or the suites below: their
   # results would be missing from CI. The lane still fails with the member run's exit status.
   member_status=0
-  RUST_LOG="info" DISABLE_CI_TEST_LOG="true" cargo test --locked --no-fail-fast \
-    "${member_packages[@]}" -- --test-threads=1 || member_status=$?
+  (
+    # Only this run goes through the shard runner. The suites below select exact tests across
+    # binaries, so each of them must see every binary.
+    [[ -z "$runner_variable" ]] || export "$runner_variable=$shard_runner"
+    RUST_LOG="info" DISABLE_CI_TEST_LOG="true" cargo test --locked --no-fail-fast \
+      "${member_packages[@]}" -- --test-threads=1
+  ) || member_status=$?
+  if [[ "$shard_index" != 1 ]]; then
+    echo '==> Shared libraries shard 1 runs the PostgreSQL measurements and provider tests'
+    exit "$member_status"
+  fi
   if (( ${#pg_cases[@]} )); then
     # Libtest exits successfully on an empty exact selection. Require every result.
     pg_results=$(mktemp)

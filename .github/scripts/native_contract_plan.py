@@ -63,9 +63,25 @@ def select(paths, source):
     return selected
 
 
+def matrix_entries(phases, shards):
+    """One cache-contracts job per phase, or per shard of a permission phase the source splits."""
+    entries = []
+    for phase in phases:
+        if phase == "permission" and shards:
+            entries += [{"phase": phase, "shard": f"{index}/{shards}"}
+                        for index in range(1, shards + 1)]
+        else:
+            entries.append({"phase": phase})
+    return entries
+
+
 def main():
     env = os.environ
     phases = json.loads(env["AVAILABLE_PHASES"])
+    # Sources before manifest schema 2 declare no shards.
+    shards = int(env.get("PERMISSION_SHARDS") or 0)
+    if shards and not (2 <= shards <= 8 and phases == ["cache", "permission"]):
+        raise ValueError(f"Unsupported permission shard count {shards} for phases {phases}")
     selected = ALL
     pr = env.get("SOURCE_PR", "")
     if (env["GITHUB_EVENT_NAME"] == "repository_dispatch" and phases == ["cache", "permission"]
@@ -79,10 +95,12 @@ def main():
         except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError):
             print("::notice::Private PR diff unavailable or incomplete. Running all native contracts.")
     matrix = phases if selected == ALL else [phase for phase in phases if phase in selected]
+    entries = matrix_entries(matrix or ["all"], shards)
     print("Selected native contracts: " + (", ".join(sorted(selected)) or "none"))
     with open(env["GITHUB_OUTPUT"], "a") as output:
         print(f"cache={str(bool(matrix)).lower()}", file=output)
         print(f"phases={json.dumps(matrix or ['all'])}", file=output)
+        print(f"matrix={json.dumps(entries)}", file=output)
         print(f"share={str(matrix == ['cache', 'permission']).lower()}", file=output)
         print(f"presentation={str('presentation' in selected).lower()}", file=output)
 
