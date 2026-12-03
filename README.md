@@ -405,10 +405,17 @@ builds after an ordinary test failure, so a failed contract does not automatical
 compilation work. It does not guarantee a save after cancellation, an abrupt timeout or runner loss,
 and no wall-clock speedup has been measured for this change.
 
+A Cloud ref can split the permission phase into owner shards (manifest schema 2, below). CI then
+runs **Permission contracts (1/N)** to **(N/N)** in place of one **Permission contracts** job. Each
+shard builds and runs only the owner packages the source assigns to it, with their own feature
+graphs, and receives its shard as `APPFLOWY_PERMISSION_OWNER_SHARD`. All shards restore the
+permission phase's one Cargo snapshot, and only the first shard saves it, so sharding does not
+multiply cache storage; the other shards still compile the dependencies that snapshot lacks.
+
 These phase caches keep the action's dependency-only cleanup: workspace crates and incremental
 build outputs are excluded, and no extra directories or binary archives are added. Distinct phase
 keys avoid parallel jobs competing to save one immutable cache entry. This permits reuse on later
-runs of each phase; it does not transfer compiled artifacts between the two jobs in the same run.
+runs of each phase; it does not transfer compiled artifacts between jobs in the same run.
 Dependency snapshots still consume GitHub cache storage and runner disk during restore. Cleaning
 the private build host does not clean these hosted-runner caches; review Actions cache usage
 separately and retain useful dependency snapshots when reclaiming disk space.
@@ -465,14 +472,19 @@ they cannot keep a failed image request running. The Rust runner first builds th
 library, then runs the selected cache and Worker tests.
 The dashboard job validates Prometheus queries and both CI Compose cache configurations.
 
-Cloud refs with `script/cache_test_phases.json` must advertise schema version 1 and exactly the
-`cache` and `permission` phases. CI runs them on separate runners with separate Cargo caches and
-a 180-minute cache budget. Two cold permission builds were still compiling before their first
-assertions at 180 minutes, so the permission phase has a 300-minute budget. The source runner
-owns each phase's selections and package feature graphs. Both matrix results feed the required
-`cache-contracts` result, and one failure does not cancel its sibling. Full-run completion within the bound still needs CI evidence.
+Cloud refs with `script/cache_test_phases.json` must advertise exactly the `cache` and
+`permission` phases, either as schema version 1 or as schema version 2 with an integer
+`permission_shards` from 2 to 8 and no other keys. CI runs the phases on separate runners with
+separate Cargo caches and a 180-minute cache budget. Two cold permission builds were still compiling
+before their first assertions at 180 minutes, so an unsharded permission phase has a 300-minute
+budget; each schema 2 permission shard builds only its owners and has 120 minutes. The source runner
+owns each phase's selections, its shard assignment and package feature graphs. The native contract
+plan keeps its diff-based phase selection and expands a selected sharded permission phase into one
+matrix entry per shard. All matrix results feed the required `cache-contracts` result, and one
+failure does not cancel its siblings. Full-run completion within the bound still needs CI evidence.
 Older refs without the manifest run their combined `all` gate once. An unsupported or incomplete
-manifest fails setup instead of skipping contracts or duplicating the full gate.
+manifest fails setup instead of skipping contracts or duplicating the full gate. CI revisions that
+predate schema 2 reject it, so this repository must accept schema 2 before a Cloud ref adopts it.
 
 Older Cloud refs with none of `script/test_encoded_cache.sh`,
 `script/test_encoded_cache_dashboard.py`, and `script/test_encoded_cache_compose.py` skip these

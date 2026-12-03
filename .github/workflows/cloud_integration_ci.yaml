@@ -170,7 +170,7 @@ jobs:
     outputs:
       encoded_cache_available: ${{ steps.encoded_cache.outputs.enabled }}
       run_cache: ${{ steps.plan.outputs.cache }}
-      encoded_cache_phases: ${{ steps.plan.outputs.phases }}
+      encoded_cache_matrix: ${{ steps.plan.outputs.matrix }}
       share_permission_owners: ${{ steps.plan.outputs.share }}
       run_presentation: ${{ steps.plan.outputs.presentation }}
       presentation_images: ${{ steps.presentation.outputs.images }}
@@ -217,18 +217,29 @@ jobs:
 
           # Older refs do not understand phase selection: run their combined gate once.
           phases = ['all']
+          # Schema 2 also splits the permission phase into owner shards; 0 keeps one job.
+          shards = 0
           if manifest_path.exists():
               manifest = json.loads(manifest_path.read_text())
-              expected = {'schema_version': 1, 'phases': ['cache', 'permission']}
-              if (manifest != expected or not isinstance(manifest, dict)
-                      or type(manifest.get('schema_version')) is not int):
-                  raise SystemExit('::error::Unsupported cache test phase manifest; expected schema 1 with cache and permission.')
+              legacy = {'schema_version': 1, 'phases': ['cache', 'permission']}
+              sharded = (isinstance(manifest, dict)
+                         and set(manifest) == {'schema_version', 'phases', 'permission_shards'}
+                         and type(manifest['schema_version']) is int
+                         and manifest['schema_version'] == 2
+                         and manifest['phases'] == ['cache', 'permission']
+                         and type(manifest['permission_shards']) is int
+                         and 2 <= manifest['permission_shards'] <= 8)
+              if not sharded and (manifest != legacy or not isinstance(manifest, dict)
+                                  or type(manifest.get('schema_version')) is not int):
+                  raise SystemExit('::error::Unsupported cache test phase manifest; expected schema 1 with cache and permission, or schema 2 that adds permission_shards from 2 to 8.')
               phases = manifest['phases']
+              shards = manifest['permission_shards'] if sharded else 0
           if present == 0:
               print('::notice::This Cloud ref predates the encoded cache suite; skipping its jobs.')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write(f'enabled={str(present == len(scripts)).lower()}\n')
               output.write(f'phases={json.dumps(phases, separators=(",", ":"))}\n')
+              output.write(f'permission_shards={shards}\n')
           PY
 
       - name: Detect presentation acceptance capability
@@ -260,6 +271,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
           AVAILABLE_PHASES: ${{ steps.encoded_cache.outputs.phases }}
+          PERMISSION_SHARDS: ${{ steps.encoded_cache.outputs.permission_shards }}
           SOURCE_EVENT: ${{ github.event.client_payload.event_type }}
           SOURCE_PR: ${{ github.event.client_payload.pr_number }}
           SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
@@ -273,26 +285,30 @@ jobs:
             --workflow appflowy-ci/.github/workflows/cloud_commercial_integration_ci.yaml
 
   cache-contracts:
-    name: ${{ matrix.phase == 'cache' && 'Cache and snapshot recovery' || matrix.phase == 'permission' && 'Permission contracts' || 'Cache, snapshot and permission contracts (all)' }}
+    name: ${{ matrix.phase == 'cache' && 'Cache and snapshot recovery' || matrix.shard && format('Permission contracts ({0})', matrix.shard) || matrix.phase == 'permission' && 'Permission contracts' || 'Cache, snapshot and permission contracts (all)' }}
     needs: [verify_test_module_coverage, image_source]
     if: >-
       needs.verify_test_module_coverage.outputs.encoded_cache_available == 'true' &&
       needs.verify_test_module_coverage.outputs.run_cache == 'true'
     runs-on: ubuntu-latest
-    # Source-owned phases split cold build cost without changing package feature graphs.
+    # Source-owned phases split cold build cost without changing package feature graphs. A source
+    # that declares permission shards gets one job per shard, each building its own owners.
     strategy:
       fail-fast: false
       matrix:
-        phase: ${{ fromJSON(needs.verify_test_module_coverage.outputs.encoded_cache_phases) }}
+        include: ${{ fromJSON(needs.verify_test_module_coverage.outputs.encoded_cache_matrix) }}
     # Two cold permission builds exhausted 180 minutes while compiling the Cloud graph.
-    # Keep the smaller cache phase and the legacy combined job at their existing bound.
-    timeout-minutes: ${{ matrix.phase == 'permission' && 300 || 180 }}
+    # Keep the smaller cache phase and the legacy combined job at their existing bound;
+    # a shard builds only part of the permission owners.
+    timeout-minutes: ${{ matrix.shard && 120 || matrix.phase == 'permission' && 300 || 180 }}
     env:
       DATABASE_URL: postgres://postgres:password@localhost:5432/postgres
       SQLX_OFFLINE: 'true'
       CARGO_BUILD_JOBS: '2'
       APPFLOWY_CACHE_TEST_THREADS: '4'
       APPFLOWY_CACHE_TEST_PHASE: ${{ matrix.phase }}
+      # Empty for unsharded jobs, which the source runner treats as unset.
+      APPFLOWY_PERMISSION_OWNER_SHARD: ${{ matrix.shard }}
       APPFLOWY_SHARE_PERMISSION_OWNERS: ${{ needs.verify_test_module_coverage.outputs.share_permission_owners }}
       RUST_LOG: warn
       DISABLE_CI_TEST_LOG: 'true'
@@ -327,6 +343,9 @@ jobs:
           # Retain compiled dependencies if a later contract fails. Keep separate
           # snapshots so concurrent phases do not race to save the same cache key.
           cache-on-failure: true
+          # Permission shards restore the phase's one snapshot; only the first saves it, so
+          # shards neither race nor multiply the repository's cache storage.
+          save-if: ${{ !matrix.shard || startsWith(matrix.shard, '1/') }}
       - name: Install required test dependencies
         run: |
           sudo apt-get update

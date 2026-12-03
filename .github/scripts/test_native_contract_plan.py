@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -64,8 +66,63 @@ class NativeContractPlanTests(unittest.TestCase):
                     plan.main()
                     outputs = dict(line.split("=", 1) for line in path.read_text().splitlines())
                     self.assertEqual(json.loads(outputs["phases"]), json.loads(phases))
+                    self.assertEqual(json.loads(outputs["matrix"]),
+                                     [{"phase": phase} for phase in json.loads(phases)])
                     self.assertEqual(outputs["share"], str(expected).lower())
                     self.assertEqual(outputs["presentation"], "true")
+
+    def run_plan(self, phases, shards=None, paths=None):
+        """Plan a PR whose diff is `paths`, or unavailable when None."""
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "outputs"
+            output.write_text("")
+            env = {"GITHUB_OUTPUT": str(output), "AVAILABLE_PHASES": phases,
+                   "GITHUB_EVENT_NAME": "repository_dispatch", "SOURCE_EVENT": "pr_sync",
+                   "SOURCE_PR": "123", "SOURCE_SHA": "1" * 40}
+            diff = {"side_effect": OSError} if paths is None else {"return_value": paths}
+            with patch.dict(os.environ, env), patch.object(plan, "changed_paths", **diff), \
+                    redirect_stdout(io.StringIO()):
+                os.environ.pop("PERMISSION_SHARDS", None)
+                if shards is not None:
+                    os.environ["PERMISSION_SHARDS"] = shards
+                plan.main()
+            return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+    def test_sharded_permission_phase_runs_one_job_per_shard_with_the_same_selection(self):
+        shards = [{"phase": "permission", "shard": f"{index}/4"} for index in range(1, 5)]
+        for paths, cache, phases, entries, share in (
+                (None, "true", ["cache", "permission"], [{"phase": "cache"}, *shards], "true"),
+                (["script/permission_model_test_runner.py"], "true", ["permission"], shards, "false"),
+                (["script/test_durable_recovery_services.py"], "true", ["cache"],
+                 [{"phase": "cache"}], "false"),
+                (["doc/context/ci/README.md"], "false", ["all"], [{"phase": "all"}], "false")):
+            with self.subTest(paths=paths):
+                outputs = self.run_plan('["cache","permission"]', "4", paths)
+                self.assertEqual(outputs["cache"], cache)
+                self.assertEqual(json.loads(outputs["phases"]), phases)
+                self.assertEqual(json.loads(outputs["matrix"]), entries)
+                self.assertEqual(outputs["share"], share)
+        outputs = self.run_plan('["cache","permission"]', "8")
+        self.assertEqual([entry.get("shard") for entry in json.loads(outputs["matrix"])],
+                         [None, *(f"{index}/8" for index in range(1, 9))])
+
+    def test_sources_without_shards_keep_one_job_per_phase(self):
+        for shards in (None, "", "0"):
+            with self.subTest(shards=shards):
+                outputs = self.run_plan('["cache","permission"]', shards)
+                self.assertEqual(json.loads(outputs["matrix"]),
+                                 [{"phase": "cache"}, {"phase": "permission"}])
+                self.assertEqual(outputs["share"], "true")
+                outputs = self.run_plan('["all"]', shards)
+                self.assertEqual(json.loads(outputs["matrix"]), [{"phase": "all"}])
+                self.assertEqual(outputs["share"], "false")
+
+    def test_unsupported_shard_counts_fail_the_plan(self):
+        for phases, shards in (('["cache","permission"]', "1"), ('["cache","permission"]', "9"),
+                               ('["cache","permission"]', "-4"), ('["cache","permission"]', "four"),
+                               ('["all"]', "4")):
+            with self.subTest(phases=phases, shards=shards), self.assertRaises(ValueError):
+                self.run_plan(phases, shards)
 
 
 class PublishedImageTests(unittest.TestCase):
