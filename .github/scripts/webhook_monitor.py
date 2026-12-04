@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Observe the child runs linked by the webhook before reviewing the private PR."""
+
+import json
+import os
+import re
+import sys
+import time
+
+from ci_run_lifecycle import (
+    ACTIVE, CHILD_WORKFLOWS, CI_REPO, CLIENT_REPO, CLOUD_REPO, dispatched_since, identity,
+)
+from request_image_build import GitHubAPIError, ObservationUnavailable, api_once, read_with_retry
+
+
+CONCLUSIONS = {"success", "failure", "cancelled", "timed_out", "action_required", "neutral",
+               "skipped", "stale", "startup_failure"}
+
+
+def matches_request(run, name, source, pr, event, parent):
+    expected_pr = int(pr) if pr and event in {"pr_opened", "pr_sync"} else None
+    expected_parent = parent if name == "integration" else None
+    return (isinstance(run, dict) and run.get("event") == "repository_dispatch"
+            and run.get("path") == f".github/workflows/{CHILD_WORKFLOWS[name]}"
+            and identity(run) == (source, expected_pr, expected_parent))
+
+
+def discover_runs(names, source, pr, event, parent, started, *, request=None,
+                  wait=time.sleep, now=time.monotonic, wall_time=time.time, timeout=180):
+    # The list endpoint returns all requested workflows together. Use the dispatch
+    # step's actual start so queued webhook runs do not select older children.
+    deadline = now() + timeout
+    paths = {f".github/workflows/{CHILD_WORKFLOWS[name]}": name for name in names
+             if name in CHILD_WORKFLOWS}
+    found = {}
+
+    def read(_method, path):
+        return read_with_retry(request, path, deadline, wait, now, wall_time)
+
+    while now() < deadline:
+        candidates = {name: set() for name in names}
+        try:
+            for run in dispatched_since(started, read):
+                name = paths.get(run.get("path"))
+                if name and matches_request(run, name, source, pr, event, parent):
+                    candidates[name].add(run["id"])
+        except (GitHubAPIError, ObservationUnavailable) as error:
+            print(f"Child run discovery unavailable: {error}", flush=True)
+            break
+        found = {name: next(iter(ids)) for name, ids in candidates.items() if len(ids) == 1}
+        ambiguous = [name for name, ids in candidates.items() if len(ids) > 1]
+        if ambiguous:
+            print(f"Multiple matching child runs for {', '.join(ambiguous)}; omitting their links")
+        if all(candidates.values()):
+            break
+        wait(min(10, max(0, deadline - now())))
+    for name in names:
+        if name not in found:
+            print(f"No unique run link found for {name}", flush=True)
+    return found
+
+
+def requested_runs(workflows, urls):
+    runs = {}
+    for raw in workflows.split(","):
+        name = raw.strip()
+        if name not in CHILD_WORKFLOWS or name in runs:
+            raise ValueError(f"Unknown or duplicate requested workflow: {name!r}")
+        url = urls.get(f"{name}_run_url")
+        match = re.fullmatch(rf"https://github\.com/{CI_REPO}/actions/runs/([1-9][0-9]*)", url or "")
+        if not match:
+            raise ValueError(f"Missing or invalid {CI_REPO} run URL for {name}")
+        run_id = int(match[1])
+        if run_id in runs.values():
+            raise ValueError(f"Duplicate child run ID for {name}: {run_id}")
+        runs[name] = run_id
+    return runs
+
+
+def observe_children(runs, source, pr, event, parent, *, request=api_once,
+                     wait=time.sleep, now=time.monotonic, wall_time=time.time, timeout=7200):
+    if source not in {CLIENT_REPO, CLOUD_REPO} or not re.fullmatch(r"[1-9][0-9]*", pr):
+        raise ValueError("Expected a supported source repository and positive PR number")
+    deadline = now() + timeout
+    completed = {}
+    backoff_attempt = 0
+
+    def remaining():
+        seconds = deadline - now()
+        if seconds <= 0:
+            raise TimeoutError("Observation deadline reached before confirming every child run")
+        return seconds
+
+    while True:
+        # A rerun keeps its ID. Recheck the latest attempt for every sibling together
+        # before publishing a result, even if it finished hours ago.
+        verifying = len(completed) == len(runs)
+        targets = runs if verifying else [name for name in runs if name not in completed]
+        delay = 60
+        try:
+            for name in targets:
+                run_id = runs[name]
+                path = f"repos/{CI_REPO}/actions/runs/{run_id}"
+                run = request("GET", path, timeout=min(30, remaining()))
+                if (not matches_request(run, name, source, pr, event, parent)
+                        or run.get("id") != run_id):
+                    raise ValueError(f"Linked {name} run {run_id} does not match this webhook")
+                status, attempt = run.get("status"), run.get("run_attempt")
+                if type(attempt) is not int or attempt < 1:
+                    raise ValueError(f"Missing attempt for {name} run {run_id}")
+                if status == "completed" and run.get("conclusion") in CONCLUSIONS:
+                    completed[name] = run["conclusion"]
+                    print(f"{name} run {run_id} attempt {attempt}: {completed[name]}", flush=True)
+                elif status in ACTIVE:
+                    completed.pop(name, None)
+                    print(f"{name} run {run_id} attempt {attempt}: {status}", flush=True)
+                else:
+                    raise ValueError(f"Missing or unknown status/conclusion for {name} run {run_id}")
+            remaining()
+            backoff_attempt = 0
+            if len(completed) == len(runs):
+                if verifying:
+                    return all(result == "success" for result in completed.values())
+                continue
+        except GitHubAPIError as error:
+            if not error.retryable:
+                raise
+            # All children share one API quota. Pause the whole sweep on the first throttle.
+            delay = max(delay, error.retry_delay(backoff_attempt, wall_time()))
+            backoff_attempt = min(backoff_attempt + 1, 5)
+            print(f"GitHub observation delayed by {delay:.0f}s: {error}", flush=True)
+        wait(min(delay, remaining()))
+
+
+def main():
+    workflows = os.environ["WORKFLOWS"]
+    source, pr, event = os.environ["SOURCE_REPO"], os.environ["PR_NUMBER"], os.environ["EVENT_TYPE"]
+    parent = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["DISPATCH_ATTEMPT"])
+    if sys.argv[1:] == ["--find-children"]:
+        found = discover_runs([name.strip() for name in workflows.split(",")], source, pr, event,
+                              parent, os.environ["DISPATCH_STARTED"])
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            for name, run_id in found.items():
+                url = f"https://github.com/{CI_REPO}/actions/runs/{run_id}"
+                print(f"{name}_run_url={url}", file=output)
+                print(f"{name}: {url}")
+        return
+    runs = requested_runs(workflows, json.loads(os.environ["RUN_URLS"]))
+    try:
+        passed = observe_children(runs, source, pr, event, parent)
+    except TimeoutError:
+        with open(os.environ["GITHUB_ENV"], "a") as output:
+            print("webhook_observation_timed_out=true", file=output)
+        raise
+    with open(os.environ["GITHUB_ENV"], "a") as output:
+        print(f"all_workflows_passed={'true' if passed else 'false'}", file=output)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (GitHubAPIError, ValueError, TimeoutError) as error:
+        sys.exit(f"Cannot confirm CI results: {error}")

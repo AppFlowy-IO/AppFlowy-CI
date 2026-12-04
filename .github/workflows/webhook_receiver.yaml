@@ -12,7 +12,7 @@ on:
     inputs:
       event_type:
         description: "Event type (pr_opened, pr_sync, push)"
-        required: true
+        required: false
         type: choice
         options:
           - pr_opened
@@ -51,9 +51,17 @@ concurrency:
 
 jobs:
   dispatch-workflows:
+    permissions:
+      actions: read
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
+      source_repo: ${{ steps.parse.outputs.source_repo }}
+      event_type: ${{ steps.parse.outputs.event_type }}
+      pr_number: ${{ steps.parse.outputs.pr_number }}
+      workflows: ${{ steps.parse.outputs.workflows }}
+      dispatch_attempt: ${{ steps.parse.outputs.dispatch_attempt }}
       cloud_source_sha: ${{ steps.parse.outputs.cloud_source_sha }}
       cloud_image_run_id: ${{ steps.parse.outputs.cloud_image_run_id }}
       flutter_run_url: ${{ steps.get_run_urls.outputs.flutter_run_url }}
@@ -134,6 +142,8 @@ jobs:
             echo "workflows=$WORKFLOWS"
             echo "cloud_source_sha=$CLOUD_SOURCE_SHA"
             echo "cloud_image_run_id=$CLOUD_IMAGE_RUN_ID"
+            echo "dispatch_attempt=$GITHUB_RUN_ATTEMPT"
+            echo "dispatch_started=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "execution_id=exec-$(date +%s)-$RECEIVER_RUN_ID"
           } >> "$GITHUB_OUTPUT"
 
@@ -362,148 +372,23 @@ jobs:
               "workflow_type": "commercial"
             }
 
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
       - name: Wait for workflows to start and get run URLs
         id: get_run_urls
         env:
-          ADMIN_GITHUB_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           WORKFLOWS: ${{ steps.parse.outputs.workflows }}
-        run: |
-          echo "⏳ Waiting for workflows to start and fetching run URLs..."
-
-
-          declare -A workflow_files=(
-            ["flutter"]="flutter_ci.yaml"
-            ["rust"]="rust_ci.yaml"
-            ["mobile"]="mobile_ci.yml"
-            ["ios"]="ios_ci.yaml"
-            ["rust_coverage"]="rust_coverage.yml"
-            ["docker"]="docker_ci.yml"
-            ["commit_lint"]="commit_lint.yml"
-            ["backend"]="cloud_backend_ci.yaml"
-            ["frontend"]="cloud_frontend_ci.yaml"
-            ["e2e"]="cloud_e2e_ci.yaml"
-            ["cloud_docker"]="cloud_docker_ci.yaml"
-            ["rustlint"]="cloud_rustlint_ci.yaml"
-            ["integration"]="cloud_integration_ci.yaml"
-            ["commercial"]="cloud_commercial_integration_ci.yaml"
-          )
-
-
-          IFS=',' read -ra WORKFLOW_ARRAY <<< "$WORKFLOWS"
-
-
-          sleep 10
-
-
-          flutter_run_url=""
-          rust_run_url=""
-          mobile_run_url=""
-          ios_run_url=""
-          rust_coverage_run_url=""
-          docker_run_url=""
-          commit_lint_run_url=""
-          backend_run_url=""
-          frontend_run_url=""
-          e2e_run_url=""
-          cloud_docker_run_url=""
-          rustlint_run_url=""
-          integration_run_url=""
-          commercial_run_url=""
-
-          for workflow in "${WORKFLOW_ARRAY[@]}"; do
-            workflow_file="${workflow_files[$workflow]}"
-            if [ -n "$workflow_file" ]; then
-              echo "Fetching latest run for workflow: $workflow_file"
-
-
-              response=$(curl -s -H "Authorization: token $ADMIN_GITHUB_TOKEN" \
-                "https://api.github.com/repos/AppFlowy-IO/AppFlowy-CI/actions/workflows/$workflow_file/runs?per_page=5")
-
-
-              for i in {0..4}; do
-                run_event=$(echo "$response" | jq -r --arg i "$i" '.workflow_runs[$i | tonumber].event // "null"')
-                run_created=$(echo "$response" | jq -r --arg i "$i" '.workflow_runs[$i | tonumber].created_at // "null"')
-                run_url=$(echo "$response" | jq -r --arg i "$i" '.workflow_runs[$i | tonumber].html_url // "null"')
-
-                if [ "$run_event" = "null" ]; then
-                  break
-                fi
-
-
-                if [ "$run_event" = "repository_dispatch" ]; then
-                  run_created_timestamp=$(date -d "$run_created" +%s 2>/dev/null || echo "0")
-                  current_timestamp=$(date +%s)
-                  time_diff=$((current_timestamp - run_created_timestamp))
-
-
-                  if [ $time_diff -le 300 ]; then
-                    case $workflow in
-                      "flutter")
-                        flutter_run_url="$run_url"
-                        ;;
-                      "rust")
-                        rust_run_url="$run_url"
-                        ;;
-                      "mobile")
-                        mobile_run_url="$run_url"
-                        ;;
-                      "ios")
-                        ios_run_url="$run_url"
-                        ;;
-                      "rust_coverage")
-                        rust_coverage_run_url="$run_url"
-                        ;;
-                      "docker")
-                        docker_run_url="$run_url"
-                        ;;
-                      "commit_lint")
-                        commit_lint_run_url="$run_url"
-                        ;;
-                      "backend")
-                        backend_run_url="$run_url"
-                        ;;
-                      "frontend")
-                        frontend_run_url="$run_url"
-                        ;;
-                      "e2e")
-                        e2e_run_url="$run_url"
-                        ;;
-                      "cloud_docker")
-                        cloud_docker_run_url="$run_url"
-                        ;;
-                      "rustlint")
-                        rustlint_run_url="$run_url"
-                        ;;
-                      "integration")
-                        integration_run_url="$run_url"
-                        ;;
-                      "commercial")
-                        commercial_run_url="$run_url"
-                        ;;
-                    esac
-                    echo "Found run URL for $workflow: $run_url"
-                    break
-                  fi
-                fi
-              done
-            fi
-          done
-
-
-          echo "flutter_run_url=$flutter_run_url" >> $GITHUB_OUTPUT
-          echo "rust_run_url=$rust_run_url" >> $GITHUB_OUTPUT
-          echo "mobile_run_url=$mobile_run_url" >> $GITHUB_OUTPUT
-          echo "ios_run_url=$ios_run_url" >> $GITHUB_OUTPUT
-          echo "rust_coverage_run_url=$rust_coverage_run_url" >> $GITHUB_OUTPUT
-          echo "docker_run_url=$docker_run_url" >> $GITHUB_OUTPUT
-          echo "commit_lint_run_url=$commit_lint_run_url" >> $GITHUB_OUTPUT
-          echo "backend_run_url=$backend_run_url" >> $GITHUB_OUTPUT
-          echo "frontend_run_url=$frontend_run_url" >> $GITHUB_OUTPUT
-          echo "e2e_run_url=$e2e_run_url" >> $GITHUB_OUTPUT
-          echo "cloud_docker_run_url=$cloud_docker_run_url" >> $GITHUB_OUTPUT
-          echo "rustlint_run_url=$rustlint_run_url" >> $GITHUB_OUTPUT
-          echo "integration_run_url=$integration_run_url" >> $GITHUB_OUTPUT
-          echo "commercial_run_url=$commercial_run_url" >> $GITHUB_OUTPUT
+          SOURCE_REPO: AppFlowy-IO/${{ steps.parse.outputs.source_repo }}
+          PR_NUMBER: ${{ steps.parse.outputs.pr_number }}
+          EVENT_TYPE: ${{ steps.parse.outputs.event_type }}
+          DISPATCH_STARTED: ${{ steps.parse.outputs.dispatch_started }}
+          DISPATCH_ATTEMPT: ${{ steps.parse.outputs.dispatch_attempt }}
+        run: python3 -B .github/scripts/webhook_monitor.py --find-children
 
   create-pr-comment:
     runs-on: ubuntu-latest
@@ -756,156 +641,38 @@ jobs:
 
   auto-approve-pr:
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     needs: [dispatch-workflows, create-pr-comment]
-    if: github.event.client_payload.pr_number || github.event.inputs.pr_number
+    # The Cloud push sender includes a merged PR number to link its post-merge test runs.
+    if: >-
+      (github.event.client_payload.pr_number || inputs.pr_number) &&
+      !(github.event_name == 'repository_dispatch' && github.event.action == 'cloud-premium-webhook' &&
+        github.event.client_payload.event_type == 'push')
+    env:
+      SOURCE_REPO: AppFlowy-IO/${{ needs.dispatch-workflows.outputs.source_repo }}
+      PR_NUMBER: ${{ needs.dispatch-workflows.outputs.pr_number }}
     steps:
-      - name: Parse event data
-        id: parse
-        run: |
-
-          if [ "${{ github.event.action }}" = "cloud-premium-webhook" ]; then
-            echo "source_repo=AppFlowy-Cloud-Premium" >> $GITHUB_OUTPUT
-          elif [ "${{ github.event.action }}" = "private-repo-webhook" ]; then
-            echo "source_repo=AppFlowy-Premium" >> $GITHUB_OUTPUT
-          else
-
-            echo "source_repo=${{ github.event.inputs.source_repo || 'AppFlowy-Premium' }}" >> $GITHUB_OUTPUT
-          fi
-
-
-          if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
-            echo "pr_number=${{ github.event.client_payload.pr_number }}" >> $GITHUB_OUTPUT
-            echo "workflows=${{ github.event.client_payload.workflows }}" >> $GITHUB_OUTPUT
-            echo "pr_ref=${{ github.event.client_payload.pr_ref }}" >> $GITHUB_OUTPUT
-          else
-            echo "pr_number=${{ github.event.inputs.pr_number }}" >> $GITHUB_OUTPUT
-            echo "workflows=${{ github.event.inputs.workflows }}" >> $GITHUB_OUTPUT
-            echo "pr_ref=${{ github.event.inputs.pr_ref }}" >> $GITHUB_OUTPUT
-          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
 
       - name: Wait for CI workflows to complete
         env:
-          ADMIN_GITHUB_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          WORKFLOWS: ${{ steps.parse.outputs.workflows }}
-          PR_NUMBER: ${{ steps.parse.outputs.pr_number }}
-          FLUTTER_RUN_URL: ${{ needs.dispatch-workflows.outputs.flutter_run_url }}
-          RUST_RUN_URL: ${{ needs.dispatch-workflows.outputs.rust_run_url }}
-          MOBILE_RUN_URL: ${{ needs.dispatch-workflows.outputs.mobile_run_url }}
-          IOS_RUN_URL: ${{ needs.dispatch-workflows.outputs.ios_run_url }}
-          RUST_COVERAGE_RUN_URL: ${{ needs.dispatch-workflows.outputs.rust_coverage_run_url }}
-          DOCKER_RUN_URL: ${{ needs.dispatch-workflows.outputs.docker_run_url }}
-          COMMIT_LINT_RUN_URL: ${{ needs.dispatch-workflows.outputs.commit_lint_run_url }}
-          BACKEND_RUN_URL: ${{ needs.dispatch-workflows.outputs.backend_run_url }}
-          FRONTEND_RUN_URL: ${{ needs.dispatch-workflows.outputs.frontend_run_url }}
-          E2E_RUN_URL: ${{ needs.dispatch-workflows.outputs.e2e_run_url }}
-          CLOUD_DOCKER_RUN_URL: ${{ needs.dispatch-workflows.outputs.cloud_docker_run_url }}
-          RUSTLINT_RUN_URL: ${{ needs.dispatch-workflows.outputs.rustlint_run_url }}
-          INTEGRATION_RUN_URL: ${{ needs.dispatch-workflows.outputs.integration_run_url }}
-          COMMERCIAL_RUN_URL: ${{ needs.dispatch-workflows.outputs.commercial_run_url }}
-        run: |
-          echo "⏳ Waiting for CI workflows to complete for PR $PR_NUMBER..."
-
-          # Map workflow names to their run URLs
-          declare -A workflow_run_urls=(
-            ["flutter"]="$FLUTTER_RUN_URL"
-            ["rust"]="$RUST_RUN_URL"
-            ["mobile"]="$MOBILE_RUN_URL"
-            ["ios"]="$IOS_RUN_URL"
-            ["rust_coverage"]="$RUST_COVERAGE_RUN_URL"
-            ["docker"]="$DOCKER_RUN_URL"
-            ["commit_lint"]="$COMMIT_LINT_RUN_URL"
-            ["backend"]="$BACKEND_RUN_URL"
-            ["frontend"]="$FRONTEND_RUN_URL"
-            ["e2e"]="$E2E_RUN_URL"
-            ["cloud_docker"]="$CLOUD_DOCKER_RUN_URL"
-            ["rustlint"]="$RUSTLINT_RUN_URL"
-            ["integration"]="$INTEGRATION_RUN_URL"
-            ["commercial"]="$COMMERCIAL_RUN_URL"
-          )
-
-          IFS=',' read -ra WORKFLOW_ARRAY <<< "$WORKFLOWS"
-
-          echo "Monitoring workflows for PR $PR_NUMBER: $WORKFLOWS"
-
-          # Wait 30 seconds for workflows to be dispatched and show up in API
-          echo "⏳ Waiting 30 seconds for workflows to initialize..."
-          sleep 30
-
-          max_wait=7200
-          wait_interval=30
-          elapsed=0
-
-          while [ $elapsed -lt $max_wait ]; do
-            all_complete=true
-            all_success=true
-            workflow_status_summary=""
-
-            for workflow in "${WORKFLOW_ARRAY[@]}"; do
-              run_url="${workflow_run_urls[$workflow]}"
-
-              if [ -z "$run_url" ]; then
-                echo "  No run URL found for $workflow, skipping"
-                continue
-              fi
-
-              # Extract run ID from URL (format: https://github.com/AppFlowy-IO/AppFlowy-CI/actions/runs/12345)
-              run_id=$(echo "$run_url" | grep -oE '[0-9]+$')
-
-              if [ -z "$run_id" ]; then
-                echo "  Could not extract run ID from URL: $run_url"
-                all_complete=false
-                continue
-              fi
-
-              echo "Checking status of workflow: $workflow (run ID: $run_id)"
-
-              # Query the specific run by ID
-              response=$(curl -s -H "Authorization: token $ADMIN_GITHUB_TOKEN" \
-                "https://api.github.com/repos/AppFlowy-IO/AppFlowy-CI/actions/runs/$run_id")
-
-              status=$(echo "$response" | jq -r '.status // "unknown"')
-              conclusion=$(echo "$response" | jq -r '.conclusion // "null"')
-
-              echo "  Status: $status, Conclusion: $conclusion"
-              workflow_status_summary="$workflow_status_summary\n- $workflow: $status ($conclusion)"
-
-              if [ "$status" != "completed" ]; then
-                all_complete=false
-              fi
-
-              if [ "$conclusion" != "success" ] && [ "$conclusion" != "unknown" ] && [ "$conclusion" != "null" ]; then
-                all_success=false
-              fi
-            done
-
-            if [ "$all_complete" = true ]; then
-              if [ "$all_success" = true ]; then
-                echo "✅ All workflows completed successfully for PR $PR_NUMBER"
-                echo "all_workflows_passed=true" >> $GITHUB_ENV
-                break
-              else
-                echo "❌ Some workflows failed for PR $PR_NUMBER"
-                echo "all_workflows_passed=false" >> $GITHUB_ENV
-                break
-              fi
-            fi
-
-            echo "⏳ Workflows still running for PR $PR_NUMBER..."
-            echo -e "Current status:$workflow_status_summary"
-            sleep $wait_interval
-            elapsed=$((elapsed + wait_interval))
-          done
-
-          if [ $elapsed -ge $max_wait ]; then
-            echo "⏰ Timeout reached waiting for workflows for PR $PR_NUMBER"
-            echo "all_workflows_passed=false" >> $GITHUB_ENV
-          fi
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOWS: ${{ needs.dispatch-workflows.outputs.workflows }}
+          RUN_URLS: ${{ toJSON(needs.dispatch-workflows.outputs) }}
+          EVENT_TYPE: ${{ needs.dispatch-workflows.outputs.event_type }}
+          DISPATCH_ATTEMPT: ${{ needs.dispatch-workflows.outputs.dispatch_attempt }}
+        run: python3 -B .github/scripts/webhook_monitor.py
 
       - name: Auto-approve PR if all tests pass
         if: env.all_workflows_passed == 'true'
         env:
           ADMIN_GITHUB_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          PR_NUMBER: ${{ steps.parse.outputs.pr_number }}
         run: |
           echo "🎉 All CI tests passed! Auto-approving PR $PR_NUMBER..."
 
@@ -914,7 +681,7 @@ jobs:
             -H "Authorization: token $ADMIN_GITHUB_TOKEN" \
             -H "Accept: application/vnd.github.v3+json" \
             -H "Content-Type: application/json" \
-            https://api.github.com/repos/AppFlowy-IO/${{ steps.parse.outputs.source_repo }}/pulls/$PR_NUMBER/reviews \
+            "https://api.github.com/repos/$SOURCE_REPO/pulls/$PR_NUMBER/reviews" \
             -d '{
               "event": "APPROVE",
               "body": "✅ **All CI tests passed!** PR '"$PR_NUMBER"' has been automatically approved and is ready for merge."
@@ -922,11 +689,19 @@ jobs:
 
           echo "✅ PR $PR_NUMBER auto-approved successfully!"
 
+      - name: Report observation timeout
+        if: failure() && env.webhook_observation_timed_out == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+        run: |
+          gh api --method POST "repos/$SOURCE_REPO/issues/$PR_NUMBER/comments" \
+            -f body="CI status monitoring reached its two-hour deadline before it could confirm all results. See the [webhook run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) and the linked child runs."
+
       - name: Report failed tests
         if: env.all_workflows_passed == 'false'
         env:
+          CI_READ_TOKEN: ${{ github.token }}
           ADMIN_GITHUB_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          PR_NUMBER: ${{ steps.parse.outputs.pr_number }}
           FLUTTER_RUN_URL: ${{ needs.dispatch-workflows.outputs.flutter_run_url }}
           RUST_RUN_URL: ${{ needs.dispatch-workflows.outputs.rust_run_url }}
           IOS_RUN_URL: ${{ needs.dispatch-workflows.outputs.ios_run_url }}
@@ -975,7 +750,7 @@ jobs:
             echo "Checking workflow: $workflow (run ID: $run_id)"
 
             # Get workflow run details
-            run_response=$(curl -s -H "Authorization: token $ADMIN_GITHUB_TOKEN" \
+            run_response=$(curl -s -H "Authorization: token $CI_READ_TOKEN" \
               "https://api.github.com/repos/AppFlowy-IO/AppFlowy-CI/actions/runs/$run_id")
 
             run_conclusion=$(echo "$run_response" | jq -r '.conclusion // "null"')
@@ -992,7 +767,7 @@ jobs:
             FAILURE_REPORT+="**$workflow_name**: $run_url (PR $PR_NUMBER)\n"
 
             # Get all jobs for this workflow run
-            jobs_response=$(curl -s -H "Authorization: token $ADMIN_GITHUB_TOKEN" \
+            jobs_response=$(curl -s -H "Authorization: token $CI_READ_TOKEN" \
               "https://api.github.com/repos/AppFlowy-IO/AppFlowy-CI/actions/runs/$run_id/jobs?per_page=100")
 
             # Count failed jobs
@@ -1022,7 +797,7 @@ jobs:
                 FAILURE_REPORT+="- **Job**: $JOB_NAME ($JOB_RUNNER) - [View Job]($JOB_URL)\n"
 
                 # Get job details including steps
-                job_details=$(curl -s -H "Authorization: token $ADMIN_GITHUB_TOKEN" \
+                job_details=$(curl -s -H "Authorization: token $CI_READ_TOKEN" \
                   "https://api.github.com/repos/AppFlowy-IO/AppFlowy-CI/actions/jobs/$JOB_ID")
 
                 # Find failed steps
@@ -1040,7 +815,7 @@ jobs:
 
                 # Try to fetch logs and extract test failures
                 echo "Attempting to fetch logs for job $JOB_ID..."
-                job_logs=$(curl -s -L -H "Authorization: token $ADMIN_GITHUB_TOKEN" \
+                job_logs=$(curl -s -L -H "Authorization: token $CI_READ_TOKEN" \
                   "https://api.github.com/repos/AppFlowy-IO/AppFlowy-CI/actions/jobs/$JOB_ID/logs" 2>/dev/null || true)
 
                 if [ -n "$job_logs" ]; then
@@ -1133,7 +908,7 @@ jobs:
             -H "Authorization: token $ADMIN_GITHUB_TOKEN" \
             -H "Accept: application/vnd.github.v3+json" \
             -H "Content-Type: application/json" \
-            https://api.github.com/repos/AppFlowy-IO/${{ steps.parse.outputs.source_repo }}/issues/$PR_NUMBER/comments \
+            "https://api.github.com/repos/$SOURCE_REPO/issues/$PR_NUMBER/comments" \
             -d "{\"body\": $(jq -Rs . < failure_report.md)}"
 
-          echo "ℹ️  Failure notification posted to ${{ steps.parse.outputs.source_repo }} PR $PR_NUMBER"
+          echo "ℹ️  Failure notification posted to $SOURCE_REPO PR $PR_NUMBER"

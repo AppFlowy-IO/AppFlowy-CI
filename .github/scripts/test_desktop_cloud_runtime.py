@@ -753,7 +753,11 @@ class WorkflowWiringTest(unittest.TestCase):
         job = self.workflow("webhook_receiver")["jobs"]["dispatch-workflows"]
         steps = job["steps"]
         self.assertFalse(any("request_image_build.py" in step.get("run", "") for step in steps))
-        self.assertFalse(any(step.get("uses", "").startswith("actions/checkout@") for step in steps))
+        # Discovery may check out the trusted CI helpers, never private source or build tools.
+        checkout, = [step["with"] for step in steps if step.get("uses", "").startswith("actions/checkout@")]
+        self.assertEqual(checkout["ref"], "${{ github.event.repository.default_branch }}")
+        self.assertEqual(checkout["sparse-checkout"], ".github/scripts")
+        self.assertFalse(checkout["persist-credentials"])
         self.assertLessEqual(job["timeout-minutes"], 20)
         self.assertEqual(job["outputs"]["cloud_image_run_id"], "${{ steps.parse.outputs.cloud_image_run_id }}")
         inputs = self.workflow("webhook_receiver")[True]["workflow_dispatch"]["inputs"]

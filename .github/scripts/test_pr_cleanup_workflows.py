@@ -207,6 +207,45 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
             self.assertNotEqual(group(action, "pr_sync"), group(action, "push"))
             self.assertNotEqual(group(action, "pr_sync"), group(action, "pr_sync", "42"))
 
+    def test_approval_skips_only_an_identified_cloud_post_merge_push(self):
+        workflow = self.workflows["webhook_receiver.yaml"]
+        job = workflow["jobs"]["auto-approve-pr"]
+
+        def enabled(**event):
+            return bool(evaluate_expression(job["if"], event_context(workflow, **event)))
+
+        for kind in ("pr_opened", "pr_sync", ""):
+            self.assertTrue(enabled(action="cloud-premium-webhook",
+                                    payload={"event_type": kind, "pr_number": 42}))
+        self.assertFalse(enabled(action="cloud-premium-webhook",
+                                 payload={"event_type": "push", "pr_number": 42}))
+        self.assertTrue(enabled(action="private-repo-webhook",
+                                payload={"event_type": "push", "pr_number": 42}))
+        self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["event_type"]["required"], "false")
+        self.assertTrue(enabled(event="workflow_dispatch", inputs={"pr_number": "42"}))
+        self.assertFalse(enabled(event="workflow_dispatch", inputs={}))
+        for job_name in ("dispatch-workflows", "create-pr-comment"):
+            self.assertNotIn("event_type", workflow["jobs"][job_name].get("if", ""))
+
+    def test_approval_reads_public_actions_with_the_repo_token(self):
+        jobs = self.workflows["webhook_receiver.yaml"]["jobs"]
+        self.assertEqual(jobs["auto-approve-pr"]["permissions"],
+                         {"actions": "read", "contents": "read"})
+        steps = jobs["auto-approve-pr"]["steps"]
+        self.assertEqual(steps[0]["with"]["ref"], "${{ github.event.repository.default_branch }}")
+        self.assertEqual(steps[0]["with"]["persist-credentials"], "false")
+        monitor = next(step for step in steps if "webhook_monitor.py" in step.get("run", ""))
+        self.assertEqual(monitor["env"]["GH_TOKEN"], "${{ github.token }}")
+        self.assertNotIn("ADMIN_GITHUB_TOKEN", str(monitor))
+        discover = next(step for step in jobs["dispatch-workflows"]["steps"]
+                        if step.get("id") == "get_run_urls")
+        self.assertEqual(discover["env"]["GH_TOKEN"], "${{ github.token }}")
+        actions = [step for step in jobs["dispatch-workflows"]["steps"]
+                   if "repository-dispatch@" in step.get("uses", "")]
+        self.assertTrue(actions)
+        self.assertTrue(all(step["with"]["token"] == "${{ secrets.ADMIN_GITHUB_TOKEN }}"
+                            for step in actions))
+
     def test_cleanup_trigger_requires_a_merge_and_only_trusted_source_notifications(self):
         workflow = self.workflows["cancel_obsolete_ci.yaml"]
         self.assertEqual(workflow["on"]["pull_request_target"]["types"], ["closed"])
