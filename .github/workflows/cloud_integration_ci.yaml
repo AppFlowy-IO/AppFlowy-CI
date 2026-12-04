@@ -485,6 +485,8 @@ jobs:
       CLOUD_CACHE_GROUP: ${{ matrix.cache_group || 'root' }}
       CLOUD_CACHE_WRITER: ${{ matrix.cache_writer == true }}
       CLOUD_MEMBER_PREBUILT: ${{ matrix.member_shard && needs.request_member_tests.result != 'skipped' && 'true' || 'false' }}
+      # The prebuilt third shard owns only pdf-exporter. Local Cargo runs retain the full fixture.
+      CLOUD_NEEDS_SERVICES: ${{ matrix.member_shard != '3/4' || needs.request_member_tests.result != 'success' }}
       SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
       CI_TOOLS_SHA: ${{ github.sha }}
       CLOUD_RUN_ROOT: ${{ (matrix.cache_group || 'root') == 'root' || matrix.test_package_search == true || matrix.test_package_ai == true || matrix.test_targets == '*' }}
@@ -883,6 +885,10 @@ jobs:
         run: |
           echo "Disk usage before cleanup:"
           df -h
+          if [[ "$CLOUD_NEEDS_SERVICES" == false ]] && (( $(df -Pk . | awk 'END {print $4}') >= 64*1024*1024 )); then
+            echo "At least 64 GiB available for the prebuilt PDF tests."
+            exit 0
+          fi
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /usr/local/lib/android
           sudo rm -rf /opt/hostedtoolcache/CodeQL
@@ -909,6 +915,7 @@ jobs:
           rm "$RUNNER_TEMP/cloud-test-binaries/cloud-tests.tar.gz"
 
       - name: Download Docker Images
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         timeout-minutes: 21
         env:
           GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
@@ -916,6 +923,7 @@ jobs:
         run: python3 ci-tools/.github/scripts/download_cloud_build_artifacts.py images
 
       - name: Load Docker Images
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         working-directory: ${{ runner.temp }}/private-cloud-images
         run: |
           set -euo pipefail
@@ -941,9 +949,11 @@ jobs:
         run: rm -rf -- "$RUNNER_TEMP/private-cloud-images"
 
       - name: Copy and rename deploy.env to .env
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         run: cp deploy.env .env
 
       - name: Replace values in .env
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         run: |
           # log level
           # appflowy_search + search targets included so the search service's
@@ -1040,6 +1050,7 @@ jobs:
         shell: bash
 
       - name: Disable historical keyword warm-up in CI
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         run: |
           # The restored CI database marks many historical workspaces as recent. Rebuilding
           # those indexes competes with the integration test's explicit keyword tasks and makes
@@ -1048,6 +1059,7 @@ jobs:
           grep -q 'APPFLOWY_SEARCH_REPAIR_RECENT_WORKSPACE_WARMUP_LIMIT=0' docker-compose-ci.yml
 
       - name: Update Nginx Configuration
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         # the wasm-pack headless tests will run on random ports, so we need to allow all origins
         run: |
           sed -i 's/http:\/\/127\.0\.0\.1:8000/http:\/\/127.0.0.1/g' nginx/nginx.conf
@@ -1056,7 +1068,7 @@ jobs:
       - name: Install isolated test Redis
         if: >-
           matrix.test_service == 'appflowy_worker' ||
-          matrix.test_service == 'appflowy_cloud_member_packages' ||
+          (matrix.test_service == 'appflowy_cloud_member_packages' && env.CLOUD_NEEDS_SERVICES == 'true') ||
           matrix.test_service == 'appflowy_cloud_directory_self_host' ||
           matrix.test_package_search == true
         run: |
@@ -1069,7 +1081,7 @@ jobs:
       - name: Start Search admission test Redis
         if: >-
           matrix.test_service == 'appflowy_worker' ||
-          matrix.test_service == 'appflowy_cloud_member_packages' ||
+          (matrix.test_service == 'appflowy_cloud_member_packages' && env.CLOUD_NEEDS_SERVICES == 'true') ||
           matrix.test_service == 'appflowy_cloud_directory_self_host' ||
           matrix.test_package_search == true
         run: |
@@ -1092,6 +1104,7 @@ jobs:
           exit 1
 
       - name: Download the dependency manifest from the private build
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         timeout-minutes: 21
         env: &cloud_published_image_inputs
           GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
@@ -1099,12 +1112,14 @@ jobs:
           PRIVATE_MANIFEST_NAME: ${{ needs.published_images.outputs.artifact }}
         run: &cloud_download_manifest python3 ci-tools/.github/scripts/download_cloud_build_artifacts.py manifest
       - name: Pull published dependencies with temporary registry credentials
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         env:
           REGISTRY_USER: ${{ secrets.DOCKER_HUB_USERNAME }}
           REGISTRY_TOKEN: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
         run: python3 -I -B ci-tools/.github/scripts/published_cloud_images.py --lock "$RUNNER_TEMP/private-dependencies/published-images.json"
 
       - name: Run Docker-Compose
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         timeout-minutes: 15
         run: |
           export APPFLOWY_WORKER_VERSION=latest-amd64
@@ -1138,6 +1153,7 @@ jobs:
         run: docker compose -f docker-compose-ci.yml ps --format '{{.Service}} {{.Status}}' appflowy_search
 
       - name: Wait for appflowy cloud to be ready
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         run: |
           echo "Waiting for services to be ready..."
           for i in {1..60}; do
@@ -1151,6 +1167,7 @@ jobs:
           echo "Health check timeout after 300 seconds - proceeding anyway"
 
       - name: Wait for Gateway admission
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         run: |
           if docker compose -f docker-compose-ci.yml config --services | grep -qx appflowy_gateway; then
             timeout 300 bash -c 'until curl -fsS http://localhost:8100/health >/dev/null; do sleep 3; done'
@@ -1183,32 +1200,43 @@ jobs:
           echo "OpenLDAP ready."
 
       - name: Wait for MinIO to be ready
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         run: |
           echo "Waiting for MinIO to be ready..."
           for i in {1..30}; do
-            if curl -sf http://localhost:9000/minio/health/ready 2>/dev/null; then
-              echo "MinIO ready after $((i*3)) seconds"
+            if curl --max-time 3 -fsS http://localhost:9000/minio/health/ready >/dev/null 2>&1; then
+              echo "MinIO readiness endpoint answered."
               break
             fi
             echo "Attempt $i: MinIO not ready, waiting 3 seconds..."
             sleep 3
           done
 
-          # Verify bucket is accessible via S3 API
-          echo "Verifying MinIO bucket access..."
+          # A fresh stack can have zero buckets until Cloud creates one. Check the
+          # signed S3 ListBuckets operation using credentials from the running server.
+          list_buckets() {
+            timeout 6 docker compose -f docker-compose-ci.yml exec -T minio sh -eu -s <<'PROBE'
+          config=$(mktemp -d)
+          trap 'rm -rf "$config"' EXIT
+          mc --config-dir "$config" alias set ci http://127.0.0.1:9000 \
+            "${MINIO_ROOT_USER:-${MINIO_ACCESS_KEY:-minioadmin}}" \
+            "${MINIO_ROOT_PASSWORD:-${MINIO_SECRET_KEY:-minioadmin}}" --api S3v4
+          mc --config-dir "$config" ls ci/
+          PROBE
+          }
           for i in {1..10}; do
-            if docker compose -f docker-compose-ci.yml exec -T minio mc ls local/ 2>/dev/null; then
+            if list_buckets >/dev/null 2>&1; then
               echo "MinIO bucket listing succeeded"
               exit 0
             fi
-            if curl -sf http://localhost:9000/appflowy/ 2>/dev/null; then
+            # Historical installations can also expose this public bucket.
+            if curl --max-time 3 -fsS http://localhost:9000/appflowy/ >/dev/null 2>&1; then
               echo "MinIO bucket accessible via HTTP"
               exit 0
             fi
-            echo "Attempt $i: Bucket not accessible, waiting 3 seconds..."
-            sleep 3
+            if (( i < 10 )); then sleep 3; fi
           done
-          echo "::warning::MinIO bucket check did not confirm access - dumping MinIO logs"
+          echo "::warning::MinIO bucket check did not confirm access"
           docker compose -f docker-compose-ci.yml ps --format '{{.Service}} {{.Status}}' minio
 
       # Cloud serves the Admin AI API under /ai, which the stack's nginx does not route (it sends

@@ -10,7 +10,7 @@ import unittest
 
 import yaml
 
-from test_pr_cleanup_workflows import event_context, render_expression
+from test_pr_cleanup_workflows import evaluate_expression, event_context, render_expression
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -120,6 +120,42 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
 
   def lane(self, service):
     return next(lane for lane in self.lanes if lane["test_service"] == service)
+
+  def test_minio_readiness_authenticates_and_preserves_optional_bucket(self):
+    probe = next(step["run"] for step in self.job["steps"] if step.get("name") == "Wait for MinIO to be ready")
+    mocks = """
+      sleep() { :; }
+      curl() { [[ "$*" == *minio/health/ready || "$PUBLIC_BUCKET" == yes ]]; }
+      timeout() { shift; "$@"; }
+      docker() {
+        [[ "$*" == *"exec -T minio"* ]] || return 0
+        echo attempt >> attempts
+        bash -eu -s
+      }
+      mc() {
+        # An authenticated empty listing succeeds. Keep command output out of the runner log.
+        echo private-storage-data
+        case "$*" in
+          *"alias set ci http://127.0.0.1:9000 fixture private-password --api S3v4") return 0 ;;
+          *"ls ci/") [[ $(wc -l < attempts) -ge "$READY_AFTER" ]] ;;
+          *) return 1 ;;
+        esac
+      }
+      export -f mc
+    """
+    for ready_after, public, calls, expected in (
+        (1, "no", 1, "MinIO bucket listing succeeded"), (3, "no", 3, "MinIO bucket listing succeeded"),
+        (11, "yes", 1, "MinIO bucket accessible via HTTP"), (11, "no", 10, "::warning::")):
+      with self.subTest(ready_after=ready_after, public=public), tempfile.TemporaryDirectory() as directory:
+        result = subprocess.run(
+          ["bash", "-e", "-c", mocks + probe], cwd=directory, capture_output=True, text=True,
+          env={**os.environ, "READY_AFTER": str(ready_after), "PUBLIC_BUCKET": public,
+               "MINIO_ROOT_USER": "fixture", "MINIO_ROOT_PASSWORD": "private-password"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len((Path(directory) / "attempts").read_text().splitlines()), calls)
+        self.assertIn(expected, result.stdout)
+        self.assertNotIn("private-", result.stdout + result.stderr)
 
   def test_sql_job_budget_includes_artifact_transfer_without_relaxing_test_deadline(self):
     self.assertEqual(self.job["timeout-minutes"],
@@ -564,7 +600,7 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     flag on in place, append it only to a deploy.env without it (a Cloud source from before the
     engine) and fail on a deploy.env that defines it twice. The test runs those steps on each of
     the three deploy.env files for lanes with and without Ollama, so they and every step that sets
-    the flag must run in every lane (no `if:`), and no later step may touch .env before "Run
+    the flag must run whenever Compose runs, and no later step may touch .env before "Run
     Docker-Compose" starts the stack.
     docker-compose-ci.yml gives Worker the 21 connections the engine needs and 10 runs per
     automation per minute through CI-only names. Neither the resolved .env nor any value the
@@ -587,7 +623,8 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     # The test runs these steps whatever a condition would say. CI must run them too, or a lane
     # could start the stack with deploy.env's false.
     for index in sorted({*range(copy, replace + 1), *writers}):
-      self.assertNotIn("if", steps[index], f"{names[index]} must run in every lane")
+      self.assertEqual(steps[index].get("if"), steps[compose].get("if"),
+                       f"{names[index]} must run whenever the stack starts")
       self.assertIn("run", steps[index], f"{names[index]} must be a script this test can run")
     # Compose reads .env as the steps above leave it, so a later change would go unchecked.
     for step in steps[replace + 1:compose + 1]:
@@ -742,6 +779,29 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
       if "appflowy_cloud_member_packages" in str(step.get("if", "")):
         self.assertNotIn("member_shard", step["if"])
         self.assertNotIn("topic", step["if"])
+
+  def test_prebuilt_pdf_runs_without_application_services(self):
+    steps = {step.get("name"): step for step in self.job["steps"]}
+    condition = self.job["env"]["CLOUD_NEEDS_SERVICES"]
+    for lane in self.lanes:
+      for compiler in ("success", "skipped"):
+        with self.subTest(topic=lane["topic"], compiler=compiler):
+          context = {"matrix": lane, "needs": {"request_member_tests": {"result": compiler}}}
+          needs_services = lane.get("member_shard") != "3/4" or compiler != "success"
+          self.assertEqual(evaluate_expression(condition[3:-2], context), needs_services)
+          context["env"] = {"CLOUD_NEEDS_SERVICES": str(needs_services).lower()}
+          for name in ("Download Docker Images", "Load Docker Images", "Run Docker-Compose",
+                       "Download the dependency manifest from the private build",
+                       "Pull published dependencies with temporary registry credentials",
+                       "Wait for Gateway admission", "Wait for MinIO to be ready"):
+            self.assertEqual(evaluate_expression(steps[name]["if"], context), needs_services, name)
+          if lane.get("member_shard"):
+            for name in ("Install isolated test Redis", "Start Search admission test Redis"):
+              self.assertEqual(evaluate_expression(steps[name]["if"], context), needs_services, name)
+            self.assertTrue(evaluate_expression(steps["Prepare shared library test binaries"]["if"], context))
+    self.assertNotIn("if", steps["Run Tests"])
+    for name in ("Download the shared member test archive", "Restore the shared member test binaries"):
+      self.assertEqual(steps[name]["if"], "env.CLOUD_MEMBER_PREBUILT == 'true'")
 
   def test_permission_and_space_suites_are_partitioned_without_drops(self):
     lanes = [
