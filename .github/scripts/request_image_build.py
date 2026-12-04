@@ -16,6 +16,11 @@ API_ROOT = f"repos/{REPOSITORY}/actions"
 ARTIFACTS = {f"docker-image-{service}" for service in ("cloud", "worker", "search", "mcp")}
 
 
+def private_run_poll_interval(elapsed, initial_interval):
+    """Keep quick results responsive while long builds share the private repository's API quota."""
+    return initial_interval if elapsed < 180 else 90
+
+
 def safe_diagnostic(value):
     """Keep only a bounded, single-line diagnostic; never print response headers wholesale."""
     text = str(value)
@@ -280,7 +285,7 @@ def request_build(source_sha, request_id, request=None, wait=time.sleep,
                 break
             if current >= deadline:
                 raise BuildWaitTimeout(f"Timed out waiting for {url}")
-            wait(min(15, deadline - current))
+            wait(min(private_run_poll_interval(current - started, 15), deadline - current))
             if now() >= deadline:
                 raise BuildWaitTimeout(f"Timed out waiting for {url}")
             observed = read(f"{API_ROOT}/runs/{run_id}")

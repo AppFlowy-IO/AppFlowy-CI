@@ -7,7 +7,8 @@ import time
 from pathlib import Path
 
 from request_image_build import (
-    API_ROOT, REPOSITORY, GitHubAPIError, ObservationUnavailable, api_once, read_with_retry,
+    API_ROOT, REPOSITORY, GitHubAPIError, ObservationUnavailable, api_once, private_run_poll_interval,
+    read_with_retry,
 )
 
 
@@ -60,7 +61,8 @@ def run_contract(inputs, *, request=api_once, wait=time.sleep, now=time.monotoni
                     raise RuntimeError(f"Private contract concluded {run['conclusion']}: {url}")
                 print(f"AF_TEST_SOURCE_SHA={inputs['source_sha']}", flush=True)
                 return
-            wait(min(30, max(0, deadline - now())))
+            current = now()
+            wait(min(private_run_poll_interval(current - start, 30), max(0, deadline - current)))
         raise TimeoutError(f"Timed out waiting for the private contract: {url}")
     finally:
         for sig, handler in old.items():

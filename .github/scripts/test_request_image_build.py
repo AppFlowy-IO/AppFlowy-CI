@@ -68,6 +68,12 @@ class FakeGitHub:
 
 
 class RequestTests(unittest.TestCase):
+    def test_long_private_runs_leave_quota_for_artifact_downloads(self):
+        for initial in (15, 30):
+            self.assertEqual(build.private_run_poll_interval(179, initial), initial)
+            self.assertEqual(build.private_run_poll_interval(180, initial), 90)
+            self.assertEqual(build.private_run_poll_interval(3600, initial), 90)
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
