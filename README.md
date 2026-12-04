@@ -213,9 +213,10 @@ reviewing the PR. API rate limits pause the whole monitor.
 Integration result notifications use `!cancelled()`: successful and failed runs report results,
 while cancelled runs release their PR concurrency slot without waiting for a notification runner.
 
-`cancel_obsolete_ci.yaml` checks every five minutes and after parent cancellations. For prompt PR-close
-cleanup, Cloud Premium sends `ci-pr-closed` with `source_repository=AppFlowy-IO/AppFlowy-Cloud-Premium`
-using `PUBLIC_REPO_TOKEN`. Cleanup uses `ADMIN_GITHUB_TOKEN` with Cloud Pull requests read and Actions
+`cancel_obsolete_ci.yaml` checks when this repository's main branch advances, every five minutes,
+and after parent cancellations. Main updates trigger a scan, and GitHub's verified PR state determines
+which runs qualify. Cloud Premium and Desktop Premium send `ci-pr-closed` with their source
+repository names using `PUBLIC_REPO_TOKEN`. Cleanup uses `ADMIN_GITHUB_TOKEN` with source PR read and Actions
 write on AppFlowy-CI and Cloud Premium, and executes only default-branch code. Post-merge branch
 builds and release publishing continue. Older integration dispatches without identity need manual
 cleanup; cleanup jobs can queue behind GitHub runner load.
