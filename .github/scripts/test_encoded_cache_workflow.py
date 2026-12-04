@@ -407,6 +407,12 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
         self.assertEqual(self.aggregate({"build_self_hosted": "failure", "test": "skipped"}),
                          "failure")
 
+    def test_manifest_failure_survives_sibling_cancellations_and_skips(self):
+        for result in ("failure", "timed_out"):
+            with self.subTest(result=result):
+                self.assertEqual(self.aggregate({"published_images": result, "test": "skipped",
+                                                 "cache-contracts": "cancelled"}), "failure")
+
     def test_absent_legacy_suite_does_not_fail_successful_integration_tests(self):
         self.assertEqual(self.aggregate({job: "skipped" for job in CACHE_JOBS}), "success")
 

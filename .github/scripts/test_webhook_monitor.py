@@ -4,7 +4,7 @@ import unittest
 
 from ci_run_lifecycle import CHILD_WORKFLOWS, CI_REPO, CLIENT_REPO, CLOUD_REPO
 from request_image_build import GitHubAPIError
-from webhook_monitor import discover_runs, merged_before_dispatch, observe_children, requested_runs
+from webhook_monitor import discover_runs, observe_children, requested_runs, source_pr
 
 
 IDS = {"rustlint": 10, "integration": 20, "commercial": 30}
@@ -29,25 +29,38 @@ class WebhookMonitorTests(unittest.TestCase):
             return {"state": "closed", "merged": True}
         for source in (CLIENT_REPO, CLOUD_REPO):
             for kind in ("pr_opened", "pr_sync"):
-                self.assertTrue(merged_before_dispatch(source, "42", kind, verify))
+                self.assertTrue(source_pr(source, "42", kind, "", verify)[0])
                 self.assertEqual(calls.pop(), ("GET", f"repos/{source}/pulls/42"))
             for kind, number in [("push", "42"), ("push", ""), ("", ""), ("", "42")]:
-                self.assertFalse(merged_before_dispatch(source, number, kind, verify))
+                self.assertFalse(source_pr(source, number, kind, "", verify)[0])
         for source, number in [(CI_REPO, "42"), ("other/repo", "42"), (CLIENT_REPO, ""),
                                (CLOUD_REPO, "-1"), (CLIENT_REPO, "1/2")]:
             with self.assertRaises(ValueError):
-                merged_before_dispatch(source, number, "pr_sync", verify)
+                source_pr(source, number, "pr_sync", "", verify)
         self.assertEqual(calls, [])
 
     def test_open_closed_unmerged_and_failed_reads_cannot_report_a_merge(self):
         for state in ("open", "closed"):
-            self.assertFalse(merged_before_dispatch(CLOUD_REPO, "42", "pr_opened",
-                             lambda *_: {"state": state, "merged": False, "merged_at": None}))
+            self.assertFalse(source_pr(CLOUD_REPO, "42", "pr_opened", "",
+                             lambda *_: {"state": state, "merged": False, "merged_at": None})[0])
         for status in (403, 404, 503):
             def unavailable(method, path):
                 raise GitHubAPIError(method, path, status=status)
             with self.subTest(status=status), self.assertRaises(GitHubAPIError):
-                merged_before_dispatch(CLOUD_REPO, "42", "pr_sync", unavailable)
+                source_pr(CLOUD_REPO, "42", "pr_sync", "", unavailable)
+
+    def test_pin_the_cloud_pr_head_once_and_preserve_explicit_other_refs(self):
+        sha = "a" * 40
+        pr = {"state": "open", "head": {"sha": sha, "ref": "feature"}}
+        reads = []
+        def request(method, path):
+            reads.append((method, path))
+            return pr
+        for ref in ("feature", "refs/heads/feature", "refs/pull/42/head", sha, "other-ref"):
+            self.assertEqual(source_pr(CLOUD_REPO, "42", "pr_sync", ref, request),
+                             (False, "" if ref == "other-ref" else sha))
+        self.assertEqual(reads, [("GET", f"repos/{CLOUD_REPO}/pulls/42")] * 5)
+        self.assertEqual(source_pr(CLIENT_REPO, "42", "pr_opened", "feature", request), (False, ""))
 
     def observe(self, responses, *, event="pr_sync", timeout=7200, parent=(90, 1)):
         self.reads, self.sleeps = [], []
@@ -94,6 +107,14 @@ class WebhookMonitorTests(unittest.TestCase):
                                   request=request, wait=lambda seconds: self.assertEqual(seconds, 10))
         self.assertEqual(found, IDS)
         self.assertEqual(len(reads), 2)
+
+    def test_new_cloud_peer_discovery_requires_both_original_receiver_and_pinned_revision(self):
+        from test_manifest_peers import SHA, run as tagged
+        rows = [tagged(10, "cloud_rustlint_ci"), tagged(12, "cloud_rustlint_ci", sha="c" * 40),
+                tagged(14, "cloud_rustlint_ci", parent="90-2"), tagged(16, "cloud_rustlint_ci", sha="")]
+        found = discover_runs(["rustlint"], CLOUD_REPO, "42", "pr_sync", (90, 1), "now", revision=SHA,
+                              request=lambda *_: {"workflow_runs": rows})
+        self.assertEqual(found, {"rustlint": 10})
 
     def test_ambiguous_unparented_runs_keep_other_links(self):
         first = run("rustlint", "success")

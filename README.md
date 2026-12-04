@@ -159,6 +159,14 @@ and original manifest. If the selected private producer also failed, a public re
 attempt requests only the failed private jobs once. A private retry already in progress is observed
 in place. Prior successful private jobs and their artifacts remain available under the same run ID.
 
+For Cloud PR validations, the receiver pins the PR head before starting its workflows.
+The shared library compiler and native test suites wait for the dependency manifest.
+Once it is published, those jobs can start while the application images are still building.
+If the manifest job fails, its integration workflow reports the original failure. CI cancels
+the remaining validation work for that PR revision, including its commercial and Rust lint
+jobs and their private build requests. The cleanup checks ownership and attempt numbers
+before cancelling jobs. The webhook and execution audit can finish reporting the result.
+
 Use **Re-run all jobs** on the public workflow if the selected artifacts expired, or if a cancelled
 public attempt owned a private build that still needs restarting. This resolves the source again
 and requests a fresh build and dependency manifest together. A failed API observation preserves
