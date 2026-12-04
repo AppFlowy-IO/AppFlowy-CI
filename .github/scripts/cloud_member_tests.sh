@@ -1,20 +1,15 @@
 #!/usr/bin/env bash
-# Keep preparation and execution on the same complete package selection. Splitting -p lists
-# changes Cargo feature unification; splitting only time budgets preserves the existing graph.
-# Lanes split the execution instead: with CLOUD_MEMBER_SHARD=<index>/<count>, `run` keeps the
-# same selection and Cargo's target runner (cloud_member_shard_runner.sh) executes only that
-# shard's test executables. `prepare` ignores the variable and is the same in every shard.
+# Compile member packages together to preserve feature unification. The private producer
+# archives Cargo's native harnesses after validating the full inventories. Each shard runs
+# its owned packages. Shard 1 also owns all doctests, measurements and provider fixtures.
+# Historical workflows can still prepare and execute their complete graph locally.
 set -euo pipefail
 
-case "${1:-}" in
-  prepare|run) mode="$1" ;;
-  *) echo 'Usage: cloud_member_tests.sh prepare|run' >&2; exit 2 ;;
+mode="${1:-}"
+case "$mode:$#" in
+  prepare:1|run:1|archive:2) ;;
+  *) echo 'Usage: cloud_member_tests.sh prepare|run|archive <path>' >&2; exit 2 ;;
 esac
-if [[ $# -ne 1 ]]; then
-  echo 'Usage: cloud_member_tests.sh prepare|run' >&2
-  exit 2
-fi
-
 member_packages=(
   -p workspace-folder
   -p collab-storage
@@ -73,6 +68,23 @@ fi
 openapi_crate=libs/appflowy-openapi/Cargo.toml
 if [[ -f "$openapi_crate" ]]; then
   member_packages+=(-p appflowy-openapi)
+fi
+
+# The producer and all four consumers derive their feature graph from this same list.
+prebuilt="${CLOUD_MEMBER_PREBUILT:-false}"
+member_helper="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cloud_member_binaries.py"
+if [[ "$mode" == archive || "$prebuilt" == true ]]; then
+  package_names=()
+  for ((i=1; i<${#member_packages[@]}; i+=2)); do
+    package_names+=("${member_packages[i]}")
+  done
+fi
+if [[ "$mode" == archive ]]; then
+  # These source-gated inventory, ignored-case and provider checks belong to the artifact.
+  CLOUD_MEMBER_PREBUILT=false bash "${BASH_SOURCE[0]}" prepare
+  exec python3 "$member_helper" pack "$2" "${package_names[@]}"
+elif [[ "$mode" == prepare && "$prebuilt" == true ]]; then
+  exec python3 "$member_helper" check "${package_names[@]}" --
 fi
 
 # Roadmap sources include the native outbound adapters; earlier Cloud refs do not.
@@ -227,13 +239,24 @@ else
   # One failing test binary must not stop the binaries after it, or the suites below: their
   # results would be missing from CI. The lane still fails with the member run's exit status.
   member_status=0
-  (
-    # Only this run goes through the shard runner. The suites below select exact tests across
-    # binaries, so each of them must see every binary.
-    [[ -z "$runner_variable" ]] || export "$runner_variable=$shard_runner"
-    RUST_LOG="info" DISABLE_CI_TEST_LOG="true" cargo test --locked --no-fail-fast \
-      "${member_packages[@]}" -- --test-threads=1
-  ) || member_status=$?
+  if [[ "$prebuilt" == true ]]; then
+    RUST_LOG=info DISABLE_CI_TEST_LOG=true \
+      python3 "$member_helper" run "${package_names[@]}" -- || member_status=$?
+    if [[ "$shard_index" == 1 ]]; then
+      # Cargo owns doctest discovery, compile-fail cases and should-panic semantics. Run
+      # the complete graph once with the live fixtures and without a target runner filter.
+      RUST_LOG=info DISABLE_CI_TEST_LOG=true cargo test --locked --doc --no-fail-fast \
+        "${member_packages[@]}" -- --test-threads=1 || member_status=$?
+    fi
+  else
+    (
+      # Only this run goes through the shard runner. The suites below select exact tests across
+      # binaries, so each of them must see every binary.
+      [[ -z "$runner_variable" ]] || export "$runner_variable=$shard_runner"
+      RUST_LOG="info" DISABLE_CI_TEST_LOG="true" cargo test --locked --no-fail-fast \
+        "${member_packages[@]}" -- --test-threads=1
+    ) || member_status=$?
+  fi
   if [[ "$shard_index" != 1 ]]; then
     echo '==> Shared libraries shard 1 runs the PostgreSQL measurements and provider tests'
     exit "$member_status"
@@ -242,9 +265,15 @@ else
     # Libtest exits successfully on an empty exact selection. Require every result.
     pg_results=$(mktemp)
     trap 'rm -f "$pg_results"' EXIT
+    if [[ "$prebuilt" == true ]]; then
+      pg_mode=postgres-lib
+      [[ ${#pg_targets[@]} -eq 1 ]] || pg_mode=postgres-delivery
+      pg_command=(python3 "$member_helper" "$pg_mode" "${package_names[@]}" --)
+    else
+      pg_command=(cargo test --locked "${member_packages[@]}" "${pg_targets[@]}" --)
+    fi
     NOTIFICATION_TEST_DATABASE_URL="${DATABASE_URL:?member PostgreSQL is required}" \
-      cargo test --locked "${member_packages[@]}" "${pg_targets[@]}" -- \
-        --exact --ignored "${pg_cases[@]}" --test-threads=1 --show-output | tee "$pg_results"
+      "${pg_command[@]}" --exact --ignored "${pg_cases[@]}" --test-threads=1 --show-output | tee "$pg_results"
     for test_name in "${pg_cases[@]}"; do
       if ! grep -Fxq "test $test_name ... ok" "$pg_results"; then
         echo "::error::Missing PostgreSQL test result for $test_name"
@@ -255,9 +284,10 @@ else
   if [[ -f "$outbound_contract" ]]; then
     # The integrations tests create temporary PostgreSQL tables, use only the dedicated
     # loopback Redis fixture, and receive provider traffic on their own loopback listeners.
+    receipt_args+=(--test-threads=1)
     INTEGRATIONS_TEST_DATABASE_URL="${DATABASE_URL:?member PostgreSQL is required}" \
       INTEGRATIONS_TEST_REDIS_URL="${APPFLOWY_TEST_REDIS_URL:?member Redis is required}" \
-      "${provider_tests[@]}" -- --include-ignored "${receipt_args[@]}" --test-threads=1
+      "${provider_tests[@]}" -- --include-ignored "${receipt_args[@]}"
   fi
   exit "$member_status"
 fi

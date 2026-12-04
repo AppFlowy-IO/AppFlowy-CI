@@ -302,34 +302,37 @@ The separate **Directory self-host contracts** runner compiles and runs the dire
 suite with `self-host-af`, requiring all 12 status tests including the exact admin-audit rollback
 case in its nonignored inventory. Moving that feature graph to its own runner keeps its compilation
 out of the Shared libraries budget without changing the hosted member-package selection, features
-or unfiltered test/doc-test coverage. Each feature graph runs once and owns a separate Cargo cache;
-these member binaries compile on their runner and do not use the root Cloud binary archive.
-The hosted member packages run in four lanes, **Shared libraries 1** to **4**, because their
-serial suites take far longer than any other lane. Each lane prepares and runs the same complete
-package selection, so Cargo feature unification is the same as with one lane. The matrix gives
-each lane a `member_shard` (`1/4` to `4/4`), which reaches the helper as `CLOUD_MEMBER_SHARD`; for
-the member run only, the helper sets Cargo's target runner to
-`.github/scripts/cloud_member_shard_runner.sh`. Cargo starts every unit, integration and doctest
-executable through it, and it runs only those of the packages its shard owns, by package
-directory: `database` and `collab-storage` in shard 1, `appflowy-cloud-pages` and `server-infra`
-in shard 2, `pdf-exporter` in shard 3, and every other package, including a new one, in shard 4.
-Shard 1 also runs the PostgreSQL measurements and the provider suite below, without the runner:
-they select tests by exact name across binaries. Every shard still compiles all doctests, and
-rustdoc reports the doctests of another shard's packages as passed without running them. The
-four lanes restore one Cargo cache, which shard 1 saves. Without `CLOUD_MEMBER_SHARD`, the
-helper runs every executable as before.
-Each shard has a separate 45-minute preparation step for its ordinary and ignored library
-inventories, required coverage checks, and a full-target `cargo test --no-run`. Its Cargo
-execution has a separate 60-minute deadline and uses `--no-fail-fast`: a failing test binary does
-not hide the binaries and PostgreSQL/provider suites after it, and the lane still fails with the
-member run's exit status. One helper owns both phases' complete package selection, preserving
-Cargo feature unification. Only these lanes override the default 50-minute execution limit, and
-each has a 115-minute job budget for preparation, execution, setup and cleanup. In job
-`124147400988`, cold preparation took about 28 minutes; the separate step keeps that build cost
-out of the test deadline without reducing coverage.
+or unfiltered test and doctest coverage.
+
+Four **Shared libraries** lanes execute the complete hosted member-package selection. The private
+Ubuntu compiler runs the source-dependent inventory checks, then records each native Cargo
+test executable with its package directory, runtime paths and test arguments. It uploads the
+executables and required runtime files as a private artifact for the exact Cloud and CI commits.
+The consumers verify the compiler, OS, architecture and absolute workspace path before execution.
+
+The original package routing assigns `database` and `collab-storage` to shard 1,
+`appflowy-cloud-pages` and `server-infra` to shard 2, `pdf-exporter` to shard 3, and all other
+packages to shard 4. Every executable runs serially in its package directory. A failing binary
+is reported after the remaining binaries have run. Shard 1 runs all Cargo doctests with the full
+package selection and live fixtures. It also runs the exact ignored PostgreSQL cases and the
+separately compiled provider tests. Checks that use local compilation retain their source-gated
+inventories and the original Cargo shard runner.
 Older Cloud revisions still run their full package suites without guards for missing features.
 The SQL fixtures use the job's PostgreSQL; MCP token fixtures use the isolated test Redis above.
 These native package tests use the same resolved Cloud SHA as that run's images and root tests.
+
+With shared member compilation enabled on CI `main`, the integration workflow dispatches one private member compiler alongside the
+image build. Each member shard downloads the SHA-specific artifact from that exact compiler
+run and checks its digest. Other integration lanes can start as soon as their images are ready.
+Failed-job reruns reuse the original compiler run ID. If the compiler itself failed, rerun that
+private run before retrying the public shards, or rerun the full public workflow for a fresh
+compiler. Manual CI branches and custom image-builder refs use local member compilation.
+
+To validate the rollout, merge both workflows, then dispatch the public integration workflow on
+`main` with `image_workflow_ref=main` and `shared_member_tests=true` for a pinned Cloud commit.
+After that run passes all four member shards, set the AppFlowy-CI repository Actions variable
+`CLOUD_SHARED_MEMBER_TESTS` to `true`. Set it to `false` to restore local compilation for later
+automatic runs. Manual canaries can still opt in independently.
 
 Automatic repository dispatch uses this repository's default-branch workflow. A CI pull request
 must merge before its coverage changes apply to ordinary Cloud PR runs; it may merge before the

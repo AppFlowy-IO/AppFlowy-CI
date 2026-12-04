@@ -27,6 +27,11 @@ on:
         required: false
         type: string
         default: main
+      shared_member_tests:
+        description: Use the private shared library compiler for this run on main
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' && format('manual-{0}', github.ref) || github.event.client_payload.event_type == 'push' && 'push' || 'validation' }}-${{ github.event.client_payload.pr_number || inputs.pr_number || github.run_id }}
@@ -133,6 +138,36 @@ jobs:
           PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number || '' }}
           SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
         run: python3 -B .github/scripts/private_image_lock.py
+
+  request_member_tests:
+    name: Request shared library test binaries
+    needs: image_source
+    # The private compiler accepts tools from CI main. Manual workflow branches and
+    # image-builder validation refs keep their original local compilation path.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_dispatch' || inputs.image_workflow_ref == 'main') &&
+      (vars.CLOUD_SHARED_MEMBER_TESTS == 'true' || (github.event_name == 'workflow_dispatch' && inputs.shared_member_tests))
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    outputs:
+      run_id: ${{ steps.compiler.outputs.run_id }}
+      builder_sha: ${{ steps.compiler.outputs.builder_sha }}
+      request_id: ${{ steps.compiler.outputs.request_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Dispatch the private member compiler
+        id: compiler
+        env:
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
+          CI_TOOLS_SHA: ${{ github.sha }}
+          RUST_TOOLCHAIN: ${{ needs.image_source.outputs.rust_toolchain }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number || '' }}
+        run: python3 -B .github/scripts/private_member_build.py dispatch
 
   build_self_hosted:
     name: Wait for self-hosted images and Cloud test binaries
@@ -438,19 +473,25 @@ jobs:
   test:
     name: Integration Tests (${{ matrix.topic }})
     runs-on: ubuntu-24.04
-    needs: [image_source, build_self_hosted, published_images]
+    needs: [image_source, build_self_hosted, published_images, request_member_tests]
     if: >-
       always() && !cancelled() &&
       needs.image_source.result == 'success' &&
       needs.build_self_hosted.result == 'success' && needs.published_images.result == 'success'
     # Keep each lane's execution deadline separate from its bounded preparation and transfer.
-    timeout-minutes: ${{ matrix.timeout_minutes || 60 }}
+    timeout-minutes: ${{ matrix.member_shard && needs.request_member_tests.result != 'skipped' && 300 || matrix.timeout_minutes || 60 }}
     env:
       MINIO_DATA_DIR: /tmp/minio-data
       CLOUD_CACHE_GROUP: ${{ matrix.cache_group || 'root' }}
       CLOUD_CACHE_WRITER: ${{ matrix.cache_writer == true }}
+      CLOUD_MEMBER_PREBUILT: ${{ matrix.member_shard && needs.request_member_tests.result != 'skipped' && 'true' || 'false' }}
+      SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
+      CI_TOOLS_SHA: ${{ github.sha }}
       CLOUD_RUN_ROOT: ${{ (matrix.cache_group || 'root') == 'root' || matrix.test_package_search == true || matrix.test_package_ai == true || matrix.test_targets == '*' }}
-      CLOUD_COMPILE_TESTS: ${{ matrix.cache_group != '' || matrix.test_package_search == true || matrix.test_targets == '*' }}
+      # Shared archive consumers only compile doctests and provider tests on shard 1.
+      CLOUD_COMPILE_TESTS: >-
+        ${{ (!matrix.member_shard || matrix.member_shard == '1/4' || needs.request_member_tests.result == 'skipped') &&
+            (matrix.cache_group != '' || matrix.test_package_search == true || matrix.test_targets == '*') }}
       # Search reads the Admin AI models at this interval. The image search tests wait one refresh
       # after adding or removing their vision model; the Compose Search service reads it too.
       APPFLOWY_AI_PROVIDER_REFRESH_INTERVAL_SECS: ${{ matrix.fake_vision == true && '2' || '15' }}
@@ -600,13 +641,9 @@ jobs:
             test_modules: >-
               sql_test
               test_pg_pool
-          # The serial member package suites are split over four lanes so that no single lane
-          # runs all of them. Every shard prepares and runs `cargo test` with the same complete
-          # package selection, so Cargo feature unification is unchanged; Cargo's target runner
-          # (cloud_member_shard_runner.sh) executes only the test binaries of the packages its
-          # shard owns, and shard 1 also runs the PostgreSQL measurements and provider tests.
-          # The shards restore one Cargo cache, which shard 1 saves. Each job budget covers the
-          # 45-minute preparation step, the shard's execution deadline, setup and cleanup.
+          # The four lanes run disjoint package selections from one privately compiled
+          # graph. Shard 1 also runs Cargo doctests, PostgreSQL measurements and providers.
+          # Local compilation uses the same graph and per-package runner on historical runs.
           - test_service: "appflowy_cloud_member_packages"
             topic: "Shared libraries 1"
             member_shard: "1/4"
@@ -773,10 +810,10 @@ jobs:
           path: ci-tools
           persist-credentials: false
       - &cloud_rust_toolchain
-        if: env.CLOUD_COMPILE_TESTS == 'true'
+        if: env.CLOUD_COMPILE_TESTS == 'true' || env.CLOUD_MEMBER_PREBUILT == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          toolchain: ${{ env.CLOUD_MEMBER_PREBUILT == 'true' && needs.image_source.outputs.rust_toolchain || env.RUST_TOOLCHAIN }}
 
       # Root suites have the same Cargo features. Keep package-only configurations
       # separate, and let one lane per group save each immutable snapshot.
@@ -1225,7 +1262,22 @@ jobs:
                   print(f"APPFLOWY_TEST_WEB_SEARCH_SOURCE_URL={url}", file=output)
           PYTHON
 
-      # Every Shared libraries shard prepares the same complete package selection.
+      - name: Download the shared member test archive
+        if: env.CLOUD_MEMBER_PREBUILT == 'true'
+        timeout-minutes: 182
+        env:
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number || '' }}
+          RUST_TOOLCHAIN: ${{ needs.image_source.outputs.rust_toolchain }}
+          MEMBER_REQUEST_ID: ${{ needs.request_member_tests.outputs.request_id }}
+          MEMBER_RUN_ID: ${{ needs.request_member_tests.outputs.run_id }}
+          MEMBER_BUILDER_SHA: ${{ needs.request_member_tests.outputs.builder_sha }}
+        run: python3 -B ci-tools/.github/scripts/private_member_build.py download
+
+      - name: Restore the shared member test binaries
+        if: env.CLOUD_MEMBER_PREBUILT == 'true'
+        run: python3 -B ci-tools/.github/scripts/cloud_member_binaries.py restore "$RUNNER_TEMP/cloud-member-tests.tar.gz"
+
       - name: Prepare shared library test binaries
         if: matrix.test_service == 'appflowy_cloud_member_packages'
         timeout-minutes: 45
@@ -1768,7 +1820,7 @@ jobs:
   notify-webhook:
     name: Notify Webhook
     runs-on: ubuntu-latest
-    needs: [image_source, build_self_hosted, published_images, verify_test_module_coverage, image_build_gate, test, cache-contracts, cache-observability, presentation-contracts, presentation-acceptance]
+    needs: [image_source, build_self_hosted, published_images, request_member_tests, verify_test_module_coverage, image_build_gate, test, cache-contracts, cache-observability, presentation-contracts, presentation-acceptance]
     # Report failures and skipped dependencies, but let cancelled runs release
     # their PR concurrency slot without waiting for a notification runner.
     if: ${{ !cancelled() }}
