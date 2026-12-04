@@ -775,6 +775,153 @@ class NativeCommitFallbackTests(unittest.TestCase):
         self.assertFalse(any(lifecycle.CLOUD_REPO in path for path in self.api.cancellations))
 
 
+class ManifestFailureTests(unittest.TestCase):
+    def setUp(self):
+        self.api = FakeGitHub()
+        self.sha = "a" * 40
+        self.owner = dict(run(90, parent=(80, 1), status="in_progress"), head_branch="main",
+                          head_sha="b" * 40, created_at="2026-12-04T09:01:00Z")
+        self.owner["display_title"] = self.owner["display_title"].replace("] Example", f"] [validation={self.sha}] Example")
+        self.api.parents[90, 1] = self.owner
+        self.api.current[90] = self.owner
+        self.api.current[80] = dict(run(80, workflow="webhook_receiver.yaml"), head_branch="main")
+        self.api.prs[lifecycle.CLOUD_REPO, 123] = {"state": "open", "head": {"sha": self.sha}}
+        self.image = dict(image(1, 90, pr_number=123), head_branch="main")
+        self.member = {**self.image, "id": 2, "path": ".github/workflows/build_ci_member_tests.yml",
+                       "display_title": self.image["display_title"].replace("CI images", "CI member tests")}
+        self.contract = {**self.image, "id": 3, "path": lifecycle.CONTRACT_WORKFLOW_PATH,
+                         "display_title": f"Native contract permission 2/4 · {self.sha} · 90-1"}
+        self.native = dict(native_run(4, pr=123, workflow="recovery-components.yml", base_repo=lifecycle.CLOUD_REPO),
+                           head_sha=self.sha, created_at="2026-12-04T09:00:00Z")
+        self.jobs = [{"run_id": 90, "run_attempt": 1, "name": lifecycle.MANIFEST_JOB,
+                      "status": "completed", "conclusion": "failure"},
+                     {"run_id": 90, "run_attempt": 1, "name": lifecycle.MANIFEST_CLEANUP_JOB,
+                      "status": "in_progress", "conclusion": None}]
+        self.pages = []
+        self.peer_calls = []
+        self.failed_runs = []
+
+    def peers(self, owner, request, **options):
+        self.peer_calls.append((owner["id"], options))
+        return []
+
+    def request(self, method, path):
+        if "/actions/workflows/cloud_integration_ci.yaml/runs?" in path:
+            self.assertIn("status=failure", path)
+            return {"workflow_runs": self.failed_runs}
+        if "/jobs?" in path:
+            self.assertIn("/actions/runs/90/attempts/1/jobs?", path)
+            page = int(parse_qs(path.partition("?")[2])["page"][0])
+            self.pages.append(page)
+            return {"jobs": self.jobs[(page - 1) * 100:page * 100]}
+        return self.api.request(method, path)
+
+    def stop(self, apply=True):
+        with redirect_stdout(io.StringIO()):
+            return lifecycle.stop_failed_manifest(90, 1, self.sha, self.request, apply=apply, peers=self.peers)
+
+    def test_requires_opted_in_current_attempt_and_an_actual_failed_manifest(self):
+        self.jobs = [{"name": "test"}] * 100 + self.jobs
+        self.assertTrue(lifecycle.failed_manifest(self.owner, self.request))
+        self.assertEqual(self.pages, [1, 2])
+        self.jobs[-2]["conclusion"] = "success"
+        self.jobs[-1]["conclusion"] = "skipped"
+        self.assertEqual(lifecycle.manifest_gate_state(self.owner, self.request), "success")
+        self.jobs[-2]["conclusion"] = "failure"
+        self.assertFalse(lifecycle.failed_manifest(self.owner, self.request))
+        self.jobs[-1]["conclusion"] = None
+        self.api.current[90] = {**self.owner, "run_attempt": 2}
+        self.assertFalse(lifecycle.failed_manifest(self.owner, self.request))
+        for change in ({"head_branch": "other"}, {"event": "workflow_dispatch"}, {"display_title": run(90)["display_title"]}):
+            self.assertIsNone(lifecycle.validation_sha({**self.owner, **change}))
+        self.assertEqual(self.api.cancellations, [])
+
+    def test_cancels_only_exact_owned_children_and_first_attempt_native_checks(self):
+        other = [dict(self.image, id=8, run_attempt=2), dict(image(9, 91), head_branch="main"),
+                 dict(self.image, id=10, display_title=self.image["display_title"].replace(self.sha, "c" * 40)),
+                 dict(self.native, id=11, event="push"), dict(self.native, id=12, run_attempt=2),
+                 dict(self.native, id=13, path=".github/workflows/test-execution-audit-dispatch.yml"),
+                 dict(self.native, id=14, head_sha="c" * 40),
+                 dict(self.native, id=15, created_at="2026-12-04T09:01:30Z"),
+                 dict(self.native, id=16, pull_requests=[])]
+        self.api.runs[lifecycle.CLOUD_REPO] = [self.image, self.member, self.contract, self.native, *other]
+        expected = [(lifecycle.CLOUD_REPO, i) for i in (1, 2, 3, 4)]
+        self.assertEqual(self.stop(False), expected)
+        self.assertEqual(self.api.cancellations, [])
+        self.assertEqual(self.stop(), expected)
+        self.assertEqual(len(self.api.cancellations), 4)
+
+    def test_source_native_skips_new_head_or_receiver_attempt_and_independent_associations(self):
+        self.api.runs[lifecycle.CLOUD_REPO] = [self.native]
+        self.api.prs[lifecycle.CLOUD_REPO, 123]["head"]["sha"] = "d" * 40
+        self.assertEqual(self.stop(), [])
+        self.api.prs[lifecycle.CLOUD_REPO, 123]["head"]["sha"] = self.sha
+        self.api.current[80]["run_attempt"] = 2
+        self.assertEqual(self.stop(), [])
+        self.api.current[80]["run_attempt"] = 1
+        self.api.current[4] = dict(self.native, pull_requests=native_run(4, pr=124, base_repo=lifecycle.CLOUD_REPO)["pull_requests"])
+        self.assertEqual(self.stop(), [])
+        self.assertEqual(self.api.cancellations, [])
+
+    def test_sweeper_recovers_late_children_with_one_job_listing(self):
+        self.api.runs[lifecycle.CLOUD_REPO] = [self.image, self.member, self.contract]
+        self.owner.update(status="completed", conclusion="failure")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(lifecycle.cleanup(self.request, apply=True), [(lifecycle.CLOUD_REPO, i) for i in (1, 2, 3)])
+        self.assertEqual(self.pages, [1])
+
+    def test_another_attempts_jobs_or_a_replaced_head_cannot_authorize_native_cleanup(self):
+        self.jobs[0]["run_attempt"] = 2
+        with self.assertRaises(ValueError):
+            self.stop()
+        self.jobs[0]["run_attempt"] = 1
+        with self.assertRaises(ValueError):
+            lifecycle.stop_failed_manifest(90, 1, "f" * 40, self.request, apply=True, peers=self.peers)
+        self.assertFalse(self.api.cancellations)
+        self.assertFalse(self.peer_calls)
+
+    def test_commercial_private_follows_only_its_current_exact_cancelled_commercial_owner(self):
+        commercial = dict(self.owner, id=91, status="completed", conclusion="cancelled",
+                          path=".github/workflows/cloud_commercial_integration_ci.yaml")
+        self.api.parents[91, 1] = self.api.current[91] = commercial
+        producer = dict(self.image, display_title=f"CI images 91-1 [{self.sha}] [PR #123]")
+        self.api.runs[lifecycle.CLOUD_REPO] = [producer, dict(producer, id=2, run_attempt=2),
+                                              dict(producer, id=3, display_title=producer["display_title"].replace(self.sha, "c" * 40))]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(lifecycle.cleanup(self.request, apply=True), [(lifecycle.CLOUD_REPO, 1)])
+        self.api.current[91] = dict(commercial, run_attempt=2, status="in_progress")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(lifecycle.cleanup(self.request, apply=True), [])
+
+    def test_terminal_sweep_discovers_late_public_peer_and_native_check_by_exact_validation(self):
+        self.owner.update(status="completed", conclusion="failure")
+        self.failed_runs = [self.owner, {**self.owner, "id": 95, "display_title": self.owner["display_title"].replace("a" * 40, "d" * 40)}]
+        receiver = dict(self.api.current[80], run_started_at="2026-12-04T09:00:10Z")
+        self.api.parents[80, 1] = receiver
+        self.api.runs[lifecycle.CI_REPO] = [{**self.owner, "id": 91, "status": "in_progress",
+                                             "path": ".github/workflows/cloud_commercial_integration_ci.yaml"}]
+        self.api.runs[lifecycle.CLOUD_REPO] = [self.native]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(lifecycle.cleanup(self.request, apply=True, peers=self.peers), [(lifecycle.CLOUD_REPO, 4)])
+        self.assertEqual(self.peer_calls, [(90, {"apply": True, "wait_for_dispatch": False})])
+        self.assertEqual(self.pages, [1])
+
+    def test_restarted_owner_or_private_child_is_preserved_before_cancellation(self):
+        self.api.runs[lifecycle.CLOUD_REPO] = [self.image, self.member]
+        self.api.current[1] = dict(self.image, run_attempt=2)
+        calls = 0
+        def race(method, path):
+            nonlocal calls
+            if path.endswith(f"/{lifecycle.CI_REPO}/actions/runs/90"):
+                calls += 1
+                if calls == 2:
+                    self.api.current[90] = {**self.owner, "run_attempt": 2}
+            return self.request(method, path)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(lifecycle.stop_failed_manifest(90, 1, self.sha, race, apply=True, peers=self.peers), [])
+        self.assertEqual(self.api.cancellations, [])
+
+
 class LegacyDispatcherTests(unittest.TestCase):
     def setUp(self):
         self.api = FakeGitHub()
