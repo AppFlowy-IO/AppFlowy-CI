@@ -735,7 +735,9 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     self.assertEqual(next(step for step in steps if step.get("name") == "Run Tests")["timeout-minutes"],
                      "${{ matrix.test_timeout_minutes || 50 }}")
     self.assertEqual(self_host.get("test_timeout_minutes", 50), 50)
-    self.assertEqual(steps[0]["with"]["ref"], "${{ needs.image_source.outputs.sha }}")
+    checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
+    self.assertEqual(checkout["with"]["repository"], "AppFlowy-IO/AppFlowy-Cloud-Premium")
+    self.assertEqual(checkout["with"]["ref"], "${{ needs.image_source.outputs.sha }}")
     self.assertIn("build_self_hosted", self.job["needs"])
     self.assertEqual(len([lane for lane in self.lanes
                          if lane.get("cache_group") == "directory-self-host"]), 1)
