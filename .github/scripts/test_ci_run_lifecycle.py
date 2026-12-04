@@ -53,7 +53,7 @@ def image(run_id, parent, *, attempt=1, pr_number=None, **kwargs):
     return result
 
 
-def native_run(run_id, *, pr=90, workflow="workflow_checks.yaml", **kwargs):
+def native_run(run_id, *, pr=90, workflow="workflow_checks.yaml", base_repo=lifecycle.CI_REPO, **kwargs):
     result = run(
         run_id, source=lifecycle.CI_REPO, pr=pr, workflow=workflow,
         event="pull_request", **kwargs,
@@ -61,8 +61,8 @@ def native_run(run_id, *, pr=90, workflow="workflow_checks.yaml", **kwargs):
     result["display_title"] = "An ordinary PR title, unrelated to lifecycle metadata"
     result["pull_requests"] = [{
         "number": pr,
-        "url": f"https://api.github.com/repos/{lifecycle.CI_REPO}/pulls/{pr}",
-        "base": {"repo": {"url": f"https://api.github.com/repos/{lifecycle.CI_REPO}"}},
+        "url": f"https://api.github.com/repos/{base_repo}/pulls/{pr}",
+        "base": {"repo": {"url": f"https://api.github.com/repos/{base_repo}"}},
     }]
     return result
 
@@ -295,6 +295,7 @@ class CleanupTests(unittest.TestCase):
         self.assertFalse(any("runs/11" in path for path in self.api.cancellations))
 
     def test_cancelled_attempt_does_not_cancel_retry(self):
+        self.api.prs[(lifecycle.CLOUD_REPO, 123)] = {"state": "open", "merged": False}
         self.api.parents[(9, 1)] = {"status": "completed", "conclusion": "cancelled"}
         self.api.parents[(9, 2)] = {
             **run(9, attempt=2, status="in_progress"), "conclusion": None,
@@ -337,7 +338,8 @@ class CleanupTests(unittest.TestCase):
         self.api.runs[lifecycle.CLOUD_REPO] = [image(10, 9)]
         self.assertEqual(self.cleanup(), [])
 
-    def test_member_compiler_cleanup_requires_its_own_workflow_and_cancelled_integration_parent(self):
+    def test_member_compiler_cleanup_for_open_pr_requires_its_own_workflow_and_cancelled_integration_parent(self):
+        self.api.prs[(lifecycle.CLOUD_REPO, 123)] = {"state": "open", "merged": False}
         self.api.parents[(9, 1)] = {
             **run(9, workflow="cloud_integration_ci.yaml", status="completed"),
             "conclusion": "cancelled",
@@ -357,6 +359,90 @@ class CleanupTests(unittest.TestCase):
             {**member(15, 9), "display_title": image(15, 9)["display_title"]},
         ]
         self.assertEqual(self.cleanup(), [(lifecycle.CLOUD_REPO, 12)])
+
+    def test_cloud_native_dispatcher_and_checks_require_own_merged_pr(self):
+        cloud = lifecycle.CLOUD_REPO
+        dispatcher = native_run(1, base_repo=cloud, pr=123, workflow="trigger_public_ci.yml")
+        check = native_run(2, base_repo=cloud, pr=123, workflow="recent-topic-contracts.yml")
+        self.api.runs[cloud] = [
+            dispatcher, check, native_run(3, base_repo=cloud, pr=124),
+            native_run(4, base_repo=lifecycle.CI_REPO, pr=123),
+            {**dispatcher, "id": 5, "event": "push"},
+            {**dispatcher, "id": 6, "event": "workflow_dispatch"},
+            {**dispatcher, "id": 7, "event": "pull_request_target"},
+        ]
+        self.api.prs[(cloud, 124)] = {"state": "open", "merged": False}
+        self.assertEqual(self.cleanup(apply=False), [(cloud, 1), (cloud, 2)])
+        self.assertEqual(self.api.cancellations, [])
+        self.api.current[1] = native_run(1, base_repo=cloud, pr=124, workflow="trigger_public_ci.yml")
+        self.api.current[2] = {**check, "run_attempt": 2}
+        self.assertEqual(self.cleanup(), [])
+        self.assertEqual(self.api.cancellations, [])
+
+    def test_cloud_native_empty_association_resolves_only_exact_head_in_cloud(self):
+        cloud = lifecycle.CLOUD_REPO
+        candidate, pr = merged_native_fixture()
+        number = pr["number"]
+        association = native_run(1, pr=number, base_repo=cloud)["pull_requests"][0]
+        self.api.runs[cloud] = [candidate]
+        self.api.commit_prs[(cloud, candidate["head_sha"])] = [{**pr, **association}]
+        self.api.prs[(cloud, number)] = {"state": "closed", "merged": True}
+        self.assertEqual(self.cleanup(), [(cloud, candidate["id"])])
+        lookups = [path for _, path in self.api.calls if "/commits/" in path]
+        self.assertEqual(lookups, [f"repos/{cloud}/commits/{candidate['head_sha']}/pulls?per_page=2"] * 2)
+        self.api.commit_prs[(cloud, candidate["head_sha"])] *= 2
+        self.assertEqual(self.cleanup(), [])
+
+    def test_private_children_of_finished_merged_parent_are_reclaimed(self):
+        cloud = lifecycle.CLOUD_REPO
+        parent = {**run(9, attempt=2, status="completed"), "conclusion": "failure"}
+        commercial = {**parent, "id": 8, "path": ".github/workflows/cloud_commercial_integration_ci.yaml"}
+        self.api.parents[(9, 2)] = parent
+        self.api.parents[(8, 2)] = commercial
+        hosted = image(1, 9, attempt=2)
+        member = {**hosted, "id": 2, "path": ".github/workflows/build_ci_member_tests.yml",
+                  "display_title": hosted["display_title"].replace("CI images", "CI member tests")}
+        contract = {**hosted, "id": 3, "head_branch": "main", "path": lifecycle.CONTRACT_WORKFLOW_PATH,
+                    "display_title": f"Native contract permission 2/4 · {'a' * 40} · 9-2"}
+        commercial_image = image(4, 8, attempt=2)
+        commercial_image["display_title"] = commercial_image["display_title"].replace("(", "[").replace(")", "]")
+        self.api.runs[cloud] = [hosted, member, contract, commercial_image]
+        for kind in ("permission 2/4", "permission ", "cache ", "presentation ", "all "):
+            with self.subTest(kind=kind):
+                contract["display_title"] = f"Native contract {kind} · {'a' * 40} · 9-2"
+                self.assertEqual(self.cleanup(), [(cloud, 1), (cloud, 2), (cloud, 3), (cloud, 4)])
+
+    def test_contract_requires_main_exact_requester_attempt_and_verified_merge(self):
+        cloud = lifecycle.CLOUD_REPO
+        child = run(1, event="workflow_dispatch", workflow="native_contract_self_hosted.yml")
+        child.update(head_branch="main", display_title=f"Native contract cache  · {'a' * 40} · 9-1")
+        self.api.runs[cloud] = [child]
+        parent = {**run(9, status="completed"), "conclusion": "cancelled"}
+        for change in [
+            {"id": 7}, {"run_attempt": 2}, {"event": "push"}, {"path": ".github/workflows/rust_ci.yaml"},
+            {"display_title": parent["display_title"].replace("pr=123", "pr=none")},
+            # Actual Cloud main push receiver's integration identity (request 47271071716-1).
+            {"display_title": "[ci-v2 source=AppFlowy-IO/AppFlowy-Cloud-Premium pr=none "
+                              "parent=47271057294-1] AppFlowy-Cloud Integration Tests"},
+            {"display_title": parent["display_title"].replace("ci-v2", "ci")},
+        ]:
+            with self.subTest(change=change):
+                self.api.parents[(9, 1)] = {**parent, **change}
+                self.assertEqual(self.cleanup(), [])
+        self.api.parents[(9, 1)] = parent
+        self.api.prs[(cloud, 123)] = {"state": "open", "merged": False}
+        self.assertEqual(self.cleanup(), [])
+        self.api.prs[(cloud, 123)] = {"state": "closed", "merged": True}
+        for change in [{"head_branch": "feature"}, {"event": "push"}, {"display_title": "unrelated"},
+                       {"path": ".github/workflows/a_different_workflow.yml"}]:
+            self.api.runs[cloud] = [{**child, **change}]
+            self.assertEqual(self.cleanup(), [])
+        self.api.runs[cloud] = [child]
+        for change in [{"display_title": child["display_title"] + " changed"},
+                       {"head_branch": "feature"}, {"run_attempt": 2},
+                       {"path": ".github/workflows/a_different_workflow.yml"}]:
+            self.api.current[child["id"]] = {**child, **change}
+            self.assertEqual(self.cleanup(), [])
 
     def test_all_active_statuses_and_pages_are_visited(self):
         self.api.runs[lifecycle.CI_REPO] = [run(n) for n in range(1, 102)]

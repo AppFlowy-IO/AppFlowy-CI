@@ -196,11 +196,12 @@ same Cloud SHA; the request rejects a moved branch and records the actual builde
 Automatic requests keep the builder on main. Manual runs on a CI branch have separate concurrency
 from automatic runs for the same Cloud PR; image request IDs and cleanup correlation stay intact.
 
-Automatic cleanup covers only `cloud_integration_ci.yaml` and its private laptop builds.
-The integration run title records the Cloud PR and parent run attempt. Closing or merging that PR,
-or cancelling its parent webhook, cancels the integration run and its image/test build. Cancelling the
-integration run also cancels its private build. Other workflows, including AppFlowy-Premium client
-CI, are outside this cleanup.
+A confirmed merge cancels the source PR's public receiver and suites, plus native pull-request
+checks and dispatchers in Cloud Premium and AppFlowy-CI. Native runs use GitHub's PR association
+or an unambiguous exact PR head. For private Cloud images, member-test compilers and native
+contracts, cleanup follows the public integration or commercial run ID and attempt. This can
+reclaim a queued child even if the public requester finished before its PR merged. Main pushes
+and PR-less manual runs can test the same commit and retain their independent work.
 
 The webhook links requested workflows created after dispatch began and checks their source PR.
 Cloud integration also records the specific parent dispatch attempt. Missing or ambiguous links
