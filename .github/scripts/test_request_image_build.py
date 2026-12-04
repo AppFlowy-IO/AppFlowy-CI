@@ -74,6 +74,12 @@ class RequestTests(unittest.TestCase):
             self.assertEqual(build.private_run_poll_interval(180, initial), 90)
             self.assertEqual(build.private_run_poll_interval(3600, initial), 90)
 
+    def test_rate_limited_403_without_optional_headers(self):
+        for message, retryable in (("API rate limit exceeded for user ID 42", True),
+                                   ("Resource not accessible by integration", False)):
+            error = build.GitHubAPIError("GET", "artifact", status=403, message=message)
+            self.assertEqual(error.retryable, retryable)
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)

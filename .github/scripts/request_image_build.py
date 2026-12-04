@@ -44,6 +44,7 @@ class GitHubAPIError(RuntimeError):
         self.rate_limited = status == 429 or (status == 403 and (
             self.headers.get("x-ratelimit-remaining") == "0"
             or "retry-after" in self.headers
+            or "api rate limit exceeded" in message.lower()
             or "secondary rate limit" in message.lower()
         ))
         self.retryable = self.rate_limited or transport or (
