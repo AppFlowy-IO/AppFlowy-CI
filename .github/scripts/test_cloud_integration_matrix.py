@@ -1173,7 +1173,14 @@ class PublishedGatewayWorkflowTests(unittest.TestCase):
         if "cache@" in step.get("uses", ""):
           paths = str(step.get("with", {}).get("path", ""))
           self.assertNotRegex(paths, r"\.docker|/var/lib/(docker|containerd)|RUNNER_TEMP|runner\.temp|\.tar")
-    self.assertEqual(set(jobs["published_images"]["outputs"]), {"artifact", "run_id"})
+    self.assertEqual(set(jobs["published_images"]["outputs"]),
+                     {"artifact", "run_id", "request_id", "builder_sha", "manifest_digest"})
+    self.assertIn("published_images", jobs["build_self_hosted"]["needs"])
+    waiter = next(step for step in jobs["build_self_hosted"]["steps"] if step.get("id") == "images")
+    for variable, output in (("PRIVATE_BUILD_RUN_ID", "run_id"), ("PRIVATE_MANIFEST_NAME", "artifact"),
+                             ("PRIVATE_BUILD_REQUEST", "request_id"), ("PRIVATE_BUILDER_SHA", "builder_sha"),
+                             ("PRIVATE_MANIFEST_DIGEST", "manifest_digest")):
+      self.assertEqual(waiter["env"][variable], "${{ needs.published_images.outputs." + output + " }}")
 
   @classmethod
   def setUpClass(cls):

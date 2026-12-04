@@ -138,6 +138,27 @@ class ClientWorkflowConcurrencyTest(unittest.TestCase):
                 self.assertEqual(groups[0], groups[1])
 
 
+class CloudContractConcurrencyTest(unittest.TestCase):
+    def test_only_private_merged_pushes_limit_cache_and_permission_fanout(self):
+        workflow = yaml.safe_load((WORKFLOWS / "cloud_integration_ci.yaml").read_text())
+        expression = workflow["jobs"]["cache-contracts"]["strategy"]["max-parallel"]
+        cases = (
+            ("repository_dispatch", "push", "1742", "true", 2),
+            ("repository_dispatch", "pr_opened", "1742", "true", 9),
+            ("repository_dispatch", "pr_sync", "1742", "true", 9),
+            ("repository_dispatch", "push", "", "true", 9),
+            ("repository_dispatch", "push", "1742", "false", 9),
+            ("workflow_dispatch", "push", "1742", "true", 9),
+        )
+        for event, kind, pr, private, expected in cases:
+            with self.subTest(event=event, kind=kind, pr=pr, private=private):
+                request = {"event_type": kind, "pr_number": pr}
+                argument = "inputs" if event == "workflow_dispatch" else "payload"
+                context = event_context(workflow, event=event, **{argument: request})
+                context["needs"] = {"verify_test_module_coverage": {"outputs": {"private_contracts": private}}}
+                self.assertEqual(int(render_expression(expression, context)), expected)
+
+
 class WorkflowChecksConcurrencyTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

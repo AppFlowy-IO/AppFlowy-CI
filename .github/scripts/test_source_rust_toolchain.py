@@ -40,8 +40,8 @@ class SourceToolchainTests(unittest.TestCase):
             self.assertEqual(output.read_text(), "rust_toolchain=1.98.1\n")
         self.assertEqual(source_job["outputs"]["rust_toolchain"],
                          "${{ steps.toolchain.outputs.rust_toolchain }}")
-        request = next(item for item in workflow["jobs"]["build_self_hosted"]["steps"]
-                       if item.get("name") == "Request one private build and wait for its artifacts")
+        request = next(item for item in workflow["jobs"]["published_images"]["steps"]
+                       if item.get("name") == "Request the private build and select its manifest")
         self.assertEqual(request["env"]["RUST_TOOLCHAIN"],
                          "${{ needs.image_source.outputs.rust_toolchain }}")
 

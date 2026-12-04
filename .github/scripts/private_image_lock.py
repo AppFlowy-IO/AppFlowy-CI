@@ -4,17 +4,22 @@ import os
 import re
 import time
 
-from request_image_build import API_ROOT, REPOSITORY, WORKFLOW, GitHubAPIError, ObservationUnavailable, read_with_retry
+from download_cloud_test_binaries import named_artifact
+from request_image_build import (
+    API_ROOT, REPOSITORY, WORKFLOW, BuildWaitTimeout,
+    GitHubAPIError, ManifestFailed, ObservationUnavailable, check_selection, read_with_retry,
+)
 
 
 def check_job_failure(read, path, name, url):
     response = read(path, newly_created=True)
     for job in response["jobs"] if response is not None else ():
         if job["name"] == name and job["status"] == "completed" and job["conclusion"] != "success":
-            raise RuntimeError(f"{name} concluded {job['conclusion']}: {url}")
+            raise ManifestFailed(f"{name} concluded {job['conclusion']}: {url}")
 
 
-def locate(source, parent, attempt, pr, *, request=None, now=time.monotonic, sleep=time.sleep):
+def find_manifest(source, parent, attempt, pr, *, request=None, now=time.monotonic, sleep=time.sleep,
+                  selection=None, deadline=None):
     if (not re.fullmatch(r"[a-f0-9]{40}", source) or not parent.isdecimal() or attempt < 1
             or (pr and not pr.isdecimal())):
         raise ValueError("Invalid private build correlation")
@@ -23,7 +28,7 @@ def locate(source, parent, attempt, pr, *, request=None, now=time.monotonic, sle
     # The sibling requester can itself queue before dispatching the 330-minute private build.
     # Leave ten minutes of the hosted job budget for setup, bounded API retries and teardown.
     start = now()
-    deadline = start + 350 * 60
+    deadline = deadline if deadline is not None else start + 350 * 60
     visibility = {}
     timeout_message = "The private image builder did not publish its dependency manifest in time"
 
@@ -41,20 +46,24 @@ def locate(source, parent, attempt, pr, *, request=None, now=time.monotonic, sle
                 raise
             except ObservationUnavailable as error:
                 if now() >= deadline:
-                    raise TimeoutError(timeout_message) from error
+                    if selection:
+                        raise
+                    raise BuildWaitTimeout(timeout_message) from error
                 print(f"GitHub manifest observation delayed: {error}", flush=True)
                 retry = error.__cause__
                 delay = max(60, retry.retry_delay(0, time.time())) if isinstance(retry, GitHubAPIError) else 60
                 sleep(min(delay, deadline - now()))
+                if selection and now() >= deadline:
+                    raise
                 continue
             if newly_created:
                 visibility[path] = 0
             return value
-        raise TimeoutError(timeout_message)
+        raise BuildWaitTimeout(timeout_message)
 
     if read(f"repos/{REPOSITORY}").get("private") is not True:
         raise RuntimeError("Dependency manifests require a private producer repository")
-    current = None
+    current = selection[0] if selection else None
     public_repo = os.environ.get("GITHUB_REPOSITORY", "AppFlowy-IO/AppFlowy-CI")
     while now() < deadline:
         if current is None:
@@ -63,6 +72,8 @@ def locate(source, parent, attempt, pr, *, request=None, now=time.monotonic, sle
         else:
             run = read(f"{API_ROOT}/runs/{current}", newly_created=True)
             expected = f"CI images {parent}-{attempt} ({source}){suffix}"
+            if run is not None and selection:
+                check_selection(run, current, expected, selection[1], selection[2])
             if run is not None and (run["id"] != current or run["display_title"] != expected):
                 raise RuntimeError("The private image build no longer matches the dependency manifest request")
             runs = [run] if run is not None else []
@@ -81,7 +92,10 @@ def locate(source, parent, attempt, pr, *, request=None, now=time.monotonic, sle
             items = listing["artifacts"]
             if any(a["name"] == name and not a["expired"] and a["workflow_run"]["id"] == run_id
                    for a in items):
-                return run_id, name
+                if selection:
+                    return named_artifact(items, name, run_id, require_digest=True)
+                return next(a for a in items if a["name"] == name and not a["expired"]
+                            and a["workflow_run"]["id"] == run_id)
             if run_id == current:
                 url = f"https://github.com/{REPOSITORY}/actions/runs/{run_id}"
                 if run["status"] == "completed":
@@ -95,7 +109,13 @@ def locate(source, parent, attempt, pr, *, request=None, now=time.monotonic, sle
                               "Wait for self-hosted images and Cloud test binaries",
                               f"https://github.com/{public_repo}/actions/runs/{parent}/attempts/{attempt}")
         sleep(min(15 if now() - start < 120 else 60, max(0, deadline - now())))
-    raise TimeoutError(timeout_message)
+    raise BuildWaitTimeout(timeout_message)
+
+
+def locate(source, parent, attempt, pr, **kwargs):
+    """Keep the original standalone observer available to pinned workflows."""
+    artifact = find_manifest(source, parent, attempt, pr, **kwargs)
+    return artifact["workflow_run"]["id"], artifact["name"]
 
 
 if __name__ == "__main__":

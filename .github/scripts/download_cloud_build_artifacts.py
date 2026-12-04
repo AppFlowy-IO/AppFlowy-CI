@@ -35,6 +35,9 @@ def main(mode):
         return read_with_retry(None, path, deadline, time.sleep, time.monotonic, time.time)
     items = run_artifacts(run_id, request)
     files = payloads(mode, run_id, items, os.environ.get("PRIVATE_MANIFEST_NAME"))
+    manifest_digest = os.environ.get("PRIVATE_MANIFEST_DIGEST")
+    if mode == "manifest" and manifest_digest and files[0][0]["digest"] != manifest_digest:
+        raise ValueError("The selected private dependency manifest changed")
     destination = Path(os.environ["RUNNER_TEMP"]) / (
         "private-cloud-images" if mode == "images" else "private-dependencies")
 

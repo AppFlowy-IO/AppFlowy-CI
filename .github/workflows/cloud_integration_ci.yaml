@@ -127,17 +127,26 @@ jobs:
     outputs:
       run_id: ${{ steps.images.outputs.run_id }}
       artifact: ${{ steps.images.outputs.artifact }}
+      manifest_digest: ${{ steps.images.outputs.manifest_digest }}
+      request_id: ${{ steps.images.outputs.request_id }}
+      builder_sha: ${{ steps.images.outputs.builder_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - id: images
+      # A failed-only rerun retains this successful job's exact private run and lock.
+      - name: Request the private build and select its manifest
+        id: images
         env:
           GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          RUST_TOOLCHAIN: ${{ needs.image_source.outputs.rust_toolchain }}
+          CI_TOOLS_SHA: ${{ github.sha }}
+          LOCK_PUBLISHED_IMAGES: 'true'
+          IMAGE_WORKFLOW_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.image_workflow_ref || 'main' }}
           PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number || '' }}
           SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
-        run: python3 -B .github/scripts/private_image_lock.py
+        run: python3 -B .github/scripts/selected_image_build.py manifest
 
   request_member_tests:
     name: Request shared library test binaries
@@ -171,7 +180,7 @@ jobs:
 
   build_self_hosted:
     name: Wait for self-hosted images and Cloud test binaries
-    needs: image_source
+    needs: [image_source, published_images]
     runs-on: ubuntu-latest
     timeout-minutes: 360
     outputs:
@@ -180,18 +189,22 @@ jobs:
       - name: Checkout CI tools
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Request one private build and wait for its artifacts
+      - name: Verify the selected private build and its artifacts
         id: images
         env:
           GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
           SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
-          RUST_TOOLCHAIN: ${{ needs.image_source.outputs.rust_toolchain }}
-          CI_TOOLS_SHA: ${{ github.sha }}
-          LOCK_PUBLISHED_IMAGES: 'true'
+          PRIVATE_BUILD_RUN_ID: ${{ needs.published_images.outputs.run_id }}
+          PRIVATE_BUILD_REQUEST: ${{ needs.published_images.outputs.request_id }}
+          PRIVATE_BUILDER_SHA: ${{ needs.published_images.outputs.builder_sha }}
+          PRIVATE_MANIFEST_NAME: ${{ needs.published_images.outputs.artifact }}
+          PRIVATE_MANIFEST_DIGEST: ${{ needs.published_images.outputs.manifest_digest }}
+          SOURCE_HAS_AI: ${{ needs.image_source.outputs.ai_available }}
           PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number || '' }}
           IMAGE_WORKFLOW_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.image_workflow_ref || 'main' }}
-        run: python3 .github/scripts/request_image_build.py
+        run: python3 -B .github/scripts/selected_image_build.py wait
 
   # The matrices below select test modules and standalone targets through
   # explicit allow-lists (or the deliberate wildcard target lane). Their
@@ -331,6 +344,13 @@ jobs:
     # that declares permission shards gets one job per shard, each building its own owners.
     strategy:
       fail-fast: false
+      # A burst of merges can fill both build machines with long-running contract VMs.
+      # Limit each merged push before dispatching its private jobs. The largest supported
+      # matrix otherwise has one cache phase and eight permission shards.
+      max-parallel: >-
+        ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.event_type == 'push' &&
+        github.event.client_payload.pr_number && needs.verify_test_module_coverage.outputs.private_contracts == 'true' &&
+        2 || 9 }}
       matrix:
         include: ${{ fromJSON(needs.verify_test_module_coverage.outputs.encoded_cache_matrix) }}
     # Two cold permission builds exhausted 180 minutes while compiling the Cloud graph.
@@ -1118,6 +1138,7 @@ jobs:
           GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
           PRIVATE_BUILD_RUN_ID: ${{ needs.published_images.outputs.run_id }}
           PRIVATE_MANIFEST_NAME: ${{ needs.published_images.outputs.artifact }}
+          PRIVATE_MANIFEST_DIGEST: ${{ needs.published_images.outputs.manifest_digest }}
         run: &cloud_download_manifest python3 ci-tools/.github/scripts/download_cloud_build_artifacts.py manifest
       - name: Pull published dependencies with temporary registry credentials
         if: env.CLOUD_NEEDS_SERVICES == 'true'
