@@ -152,7 +152,7 @@ jobs:
     name: Stop CI after a failed dependency manifest
     needs: [image_source, published_images]
     if: >-
-      !cancelled() && needs.published_images.result == 'failure' &&
+      !cancelled() && (needs.published_images.result == 'failure' || needs.published_images.result == 'timed_out') &&
       github.repository == 'AppFlowy-IO/AppFlowy-CI' && github.ref == 'refs/heads/main' &&
       github.event_name == 'repository_dispatch' && github.event.client_payload.pr_number &&
       (github.event.client_payload.event_type == 'pr_opened' || github.event.client_payload.event_type == 'pr_sync') &&
@@ -1920,7 +1920,7 @@ jobs:
               ('cache-contracts', 'encoded_cache_available', 'run_cache'),
               ('presentation-acceptance', 'presentation_available', 'run_presentation'),
           ) if plan.get(capability) == plan.get(selection) == 'true' and needs[job]['result'] == 'skipped']
-          if 'failure' in results:
+          if 'failure' in results or 'timed_out' in results:
               status = 'failure'
           elif 'cancelled' in results:
               status = 'cancelled'

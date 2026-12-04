@@ -1186,6 +1186,7 @@ class PublishedGatewayWorkflowTests(unittest.TestCase):
       return bool(evaluate_expression(job["if"], context))
     self.assertTrue(enabled())
     self.assertTrue(enabled(event="pr_opened"))
+    self.assertTrue(enabled(result="timed_out"))
     for change in ({"result": "success"}, {"result": "skipped"}, {"result": "cancelled"},
                    {"revision": ""}, {"revision": "d" * 40}, {"event": "push"}, {"number": None},
                    {"branch": "refs/heads/feature"}, {"cancelled": True}):
