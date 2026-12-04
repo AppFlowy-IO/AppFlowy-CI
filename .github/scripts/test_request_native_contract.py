@@ -3,6 +3,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 import yaml
+from request_image_build import GitHubAPIError
 from request_native_contract import run_contract
 
 
@@ -20,6 +21,32 @@ class NativeContractDispatchTests(unittest.TestCase):
         self.assertTrue(calls[0][2]["return_run_details"])
         self.assertEqual(calls[0][2]["ref"], "main")
         self.assertTrue(all(path.endswith("/runs/17") for _, path, _ in calls[1:]))
+
+    def test_new_run_can_be_temporarily_invisible_without_redispatch(self):
+        calls = []
+        def request(method, path, data=None):
+            calls.append(method)
+            if method == "POST":
+                return {"workflow_run_id": 17}
+            if len(calls) == 2:
+                raise GitHubAPIError(method, path, status=404)
+            return {"status": "completed", "conclusion": "success"}
+
+        run_contract({"source_sha": "b" * 40}, request=request, wait=lambda _: None)
+        self.assertEqual(calls, ["POST", "GET", "GET"])
+
+    def test_inaccessible_run_raises_after_initial_visibility_window(self):
+        clock = [0]
+        def request(method, path, data=None):
+            if method == "POST":
+                return {"workflow_run_id": 17}
+            raise GitHubAPIError(method, path, status=404)
+        def wait(seconds):
+            clock[0] += seconds
+
+        with self.assertRaises(GitHubAPIError):
+            run_contract({"source_sha": "b" * 40}, request=request, wait=wait, now=lambda: clock[0])
+        self.assertEqual(clock[0], 180)
 
     def test_child_failure_fails_the_parents_named_job(self):
         def request(method, path, data=None):
