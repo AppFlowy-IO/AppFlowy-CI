@@ -785,7 +785,8 @@ class ManifestFailureTests(unittest.TestCase):
         self.api.parents[90, 1] = self.owner
         self.api.current[90] = self.owner
         self.api.parents[80, 1] = self.api.current[80] = dict(run(80, workflow="webhook_receiver.yaml"),
-                                                             head_branch="main", run_started_at="2026-12-04T09:00:10Z")
+                                                             head_branch="main", head_sha=self.owner["head_sha"],
+                                                             created_at="2026-12-04T09:00:08Z", run_started_at="2026-12-04T09:00:10Z")
         self.api.prs[lifecycle.CLOUD_REPO, 123] = {"state": "open", "head": {"sha": self.sha}}
         self.image = dict(image(1, 90, pr_number=123), head_branch="main")
         self.member = {**self.image, "id": 2, "path": ".github/workflows/build_ci_member_tests.yml",
@@ -801,6 +802,14 @@ class ManifestFailureTests(unittest.TestCase):
         self.pages = []
         self.peer_calls = []
         self.failed_runs = []
+        public = {"full_name": lifecycle.CI_REPO}
+        private = {"full_name": lifecycle.CLOUD_REPO}
+        self.pushes = [{"head_sha": self.owner["head_sha"], "event": "push", "head_branch": "main",
+                        "path": ".github/workflows/cancel_obsolete_ci.yaml", "repository": public,
+                        "head_repository": public, "created_at": "2026-12-04T08:20:00Z"}]
+        self.triggers = [dict(self.native, id=5, path=".github/workflows/trigger_public_ci.yml",
+                              repository=private, head_repository=private)]
+        self.evidence_reads = []
 
     def peers(self, owner, request, **options):
         self.peer_calls.append((owner["id"], options))
@@ -808,8 +817,13 @@ class ManifestFailureTests(unittest.TestCase):
 
     def request(self, method, path):
         if "/actions/workflows/cloud_integration_ci.yaml/runs?" in path:
-            self.assertIn("status=failure", path)
-            return {"workflow_runs": self.failed_runs}
+            outcome = parse_qs(path.partition("?")[2])["status"][0]
+            self.assertIn(outcome, lifecycle.FATAL_MANIFEST)
+            return {"workflow_runs": [r for r in self.failed_runs if r["conclusion"] == outcome]}
+        for workflow, events in (("cancel_obsolete_ci.yaml", self.pushes), ("trigger_public_ci.yml", self.triggers)):
+            if f"/actions/workflows/{workflow}/runs?" in path:
+                self.evidence_reads.append(workflow)
+                return {"total_count": len(events), "workflow_runs": events}
         if "/jobs?" in path:
             self.assertIn("/actions/runs/90/attempts/1/jobs?", path)
             page = int(parse_qs(path.partition("?")[2])["page"][0])
@@ -946,6 +960,33 @@ class ManifestFailureTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(lifecycle.stop_failed_manifest(90, 1, self.sha, race, apply=True, peers=self.peers), [])
         self.assertEqual(self.api.cancellations, [])
+
+    def test_native_cleanup_excludes_pre_rollout_checks_and_ambiguous_dispatch_history(self):
+        self.api.runs[lifecycle.CLOUD_REPO] = [
+            dict(self.native, id=6, created_at="2026-12-04T08:19:59Z"),
+            dict(self.native, id=7, created_at=self.pushes[0]["created_at"]),
+            self.native, dict(self.native, id=8),
+        ]
+        self.assertEqual(self.stop(), [(lifecycle.CLOUD_REPO, 4), (lifecycle.CLOUD_REPO, 8)])
+        self.assertEqual(self.evidence_reads, ["cancel_obsolete_ci.yaml", "trigger_public_ci.yml"])
+        self.triggers.append(dict(self.triggers[0], id=9))
+        self.assertEqual(self.stop(), [])
+        self.triggers.pop()
+        self.pushes.clear()
+        self.assertEqual(self.stop(), [])
+
+    def test_timeout_is_fatal_and_can_reconcile_a_late_backend_only_after_its_owner_times_out(self):
+        for excluded in ("skipped", "cancelled", "neutral"):
+            self.jobs[0]["conclusion"] = excluded
+            self.assertFalse(lifecycle.failed_manifest(self.owner, self.request))
+        self.jobs[0]["conclusion"] = "timed_out"
+        self.owner.update(status="completed", conclusion="timed_out")
+        self.failed_runs = [self.owner]
+        self.api.runs[lifecycle.CI_REPO] = [{**self.owner, "id": 91, "status": "in_progress", "conclusion": None,
+                                             "path": ".github/workflows/cloud_backend_ci.yaml"}]
+        with redirect_stdout(io.StringIO()):
+            lifecycle.cleanup(self.request, apply=True, peers=self.peers)
+        self.assertEqual(self.peer_calls, [(90, {"apply": True, "wait_for_dispatch": False})])
 
 
 class LegacyDispatcherTests(unittest.TestCase):
