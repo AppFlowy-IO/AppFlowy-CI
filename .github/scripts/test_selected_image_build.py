@@ -6,9 +6,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 import selected_image_build as selected
-from request_image_build import API_ROOT, ARTIFACTS, REPOSITORY, WORKFLOW, GitHubAPIError
+from request_image_build import (
+    API_ROOT, ARTIFACTS, REPOSITORY, WORKFLOW, GitHubAPIError, ObservationUnavailable, request_build,
+)
 
 
 SOURCE = "a" * 40
@@ -182,6 +185,62 @@ class HandoffTests(unittest.TestCase):
                 self.verify(wait=stop)
             self.assertEqual(self.writes, [f"{PATH}/cancel"] if cancels else [])
             self.writes.clear()
+
+    def dispatch_then_select(self, observations, *, wait=None):
+        workflow = f"{API_ROOT}/workflows/{WORKFLOW}"
+        self.requests = []
+
+        def request(method, path, payload=None):
+            self.requests.append((method, path))
+            if path == f"repos/{REPOSITORY}":
+                return {"private": True}
+            if method == "POST" and path == f"{workflow}/dispatches":
+                return {"workflow_run_id": 42}
+            if path == f"{workflow}/runs?event=workflow_dispatch&per_page=100":
+                return {"workflow_runs": []}
+            if method == "GET" and path == PATH:
+                current = observations.pop(0) if len(observations) > 1 else observations[0]
+                if isinstance(current, Exception):
+                    raise current
+                return current
+            self.fail(f"Unexpected {method} {path}")
+
+        self.manifest = Mock(return_value={"name": LOCK, "digest": DIGEST})
+        with patch.dict(os.environ, self.env):
+            return request_build(SOURCE, "1234-1", request=request, now=lambda: self.elapsed,
+                                 wait=wait or self.sleep, lock_published_images=True, ci_tools_sha="c" * 40,
+                                 pr_number="21", test_features="ci-test", test_rust_toolchain="1.98.1",
+                                 select_manifest=self.manifest)
+
+    def test_new_run_waits_on_its_dispatch_id_until_github_finishes_populating_metadata(self):
+        provisional = [GitHubAPIError("GET", PATH, status=404), {"id": 42},
+                       dict(run(), display_title=WORKFLOW), dict(run(), head_repository=None),
+                       dict(run(), head_sha="0" * 40), dict(run(), run_attempt=0), run()]
+        self.assertEqual(self.dispatch_then_select(provisional), 42)
+        self.assertEqual(self.elapsed, 30)
+        self.assertEqual(self.requests.count(("GET", PATH)), 7)
+        self.assertEqual(sum(method == "POST" for method, _ in self.requests), 1)
+        self.assertEqual(self.manifest.call_args.kwargs["selection"], (42, BUILDER, "main"))
+
+    def test_unconfirmed_image_provenance_expires_without_mutation_or_outputs(self):
+        for field, value in (("display_title", "wrong"), ("head_branch", "wrong"),
+                             ("id", 12), ("path", None), ("repository", None)):
+            self.elapsed = 0
+            with self.subTest(field=field), self.assertRaisesRegex(ObservationUnavailable, field):
+                self.dispatch_then_select([dict(run("queued", None), **{field: value})])
+            self.assertEqual(self.elapsed, 180)
+            self.manifest.assert_not_called()
+            self.assertEqual(sum(method == "POST" for method, _ in self.requests), 1)
+            self.assertFalse((self.root / "output").exists())
+
+    def test_interrupted_discovery_cannot_cancel_unverified_run(self):
+        def interrupt(_):
+            raise InterruptedError()
+        with self.assertRaises(InterruptedError):
+            self.dispatch_then_select([{"id": 42}, run("queued", None)], wait=interrupt)
+        self.assertEqual(self.requests.count(("GET", PATH)), 1)
+        self.assertEqual(sum(method == "POST" for method, _ in self.requests), 1)
+        self.manifest.assert_not_called()
 
     def test_manifest_cli_releases_its_owned_build_when_manifest_job_failed(self):
         # Exercise the real CLI/module import path. Both stages must share exception types.
