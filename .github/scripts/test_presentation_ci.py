@@ -465,7 +465,11 @@ class PresentationWorkflowTest(unittest.TestCase):
                 self.assertLess(install["run"].index(script), install["run"].index("apt-get update"))
                 self.assertLess(install["run"].index("apt-get update"), install["run"].index("apt-get install"))
                 self.assertGreater(install["timeout-minutes"], 0)
-                self.assertLess(install["timeout-minutes"], WORKFLOW["jobs"][name]["timeout-minutes"])
+                limit = WORKFLOW["jobs"][name]["timeout-minutes"]
+                if name == "presentation-acceptance":
+                    self.assertIn("private_contracts == 'true' && 360 || 180", limit)
+                    limit = 180
+                self.assertLess(install["timeout-minutes"], limit)
 
     def test_ai_instruction_contracts_have_owned_bounded_redis_and_explicit_loopback_dsn(self):
         job = WORKFLOW["jobs"]["presentation-contracts"]

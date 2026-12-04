@@ -125,8 +125,9 @@ primary archive before its next 100 MB download exhausted the setup deadline.
 The configuration script refuses to run outside a GitHub Linux runner; its
 local tests use temporary files without root or network access.
 
-Cloud integration images and shared Cloud test binaries build on the ARM64 laptop through
-AppFlowy-Cloud-Premium's `build_ci_images_self_hosted.yml`. Ordinary integration tests and coverage
+Cloud Premium's `build_ci_images_self_hosted.yml` builds AMD64 integration images and shared
+Cloud test binaries. The shared compiler runs natively on AMD64 or cross-compiles on ARM64. The
+private workflow chooses an available builder and checks the pinned compiler's supported hosts. Ordinary integration tests and coverage
 run on GitHub runners; Backup restore qualification runs nightly in Cloud Premium (see **Backup**).
 The requested Cloud ref resolves to one SHA for both images and tests. Four AMD64 image artifacts
 are downloaded from the private Cloud Premium run with their existing `latest-amd64` tags.
@@ -139,7 +140,7 @@ Merge the Cloud Premium builder's `ci_tools_sha` support before enabling this ca
 (dispatch/cancel builds and download artifacts). The five runners are registered in
 `AppFlowy-IO/AppFlowy-Cloud-Premium`; AppFlowy-CI needs no registered runner.
 
-Every integration run uses the private ARM64 self-hosted build. The workflow dispatches one private
+Every integration run uses the private self-hosted image build. The workflow dispatches one private
 build and waits up to 330 minutes, reporting progress about once per minute. It links that build in
 its job summary. Status/discovery/artifact reads receive at most four attempts within that original
 wait budget. Rate limits honor `Retry-After` and primary-limit reset headers; secondary limits without
@@ -398,6 +399,12 @@ cleanup still cancels only private image builds, never a Backup run.
 The laptop keeps registry downloads, Git dependencies and the complete Cargo `target/` directory in
 the dedicated `appflowy-premium-ci-integration-tests` BuildKit cache. It uses the machine's available
 CPU and memory without Docker resource quotas. Its cache survives runner jobs and laptop restarts.
+
+On main, `APPFLOWY_PRIVATE_CONTRACTS=enabled` forwards cache recovery, the selected permission
+shards and presentation acceptance to the private Cloud Premium runner pool. Each public job
+links to its exact private execution and propagates its result. Each execution gets an isolated
+Ubuntu guest and Docker daemon. The source resolver, image waits and coverage check run on GitHub.
+Clearing the variable sends new contract executions to their GitHub-hosted paths.
 
 The separate **Cache and snapshot recovery** and **Permission contracts** jobs compile on
 GitHub-hosted runners with every core of the runner; neither they nor the presentation jobs set

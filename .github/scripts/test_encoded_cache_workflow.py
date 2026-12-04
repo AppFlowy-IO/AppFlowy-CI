@@ -40,9 +40,10 @@ def step_by_id(job, step_id):
     return next(step for step in job["steps"] if step.get("id") == step_id)
 
 
-def evaluate(expression, matrix):
+def evaluate(expression, matrix, private=False):
     """Evaluate a job's `${{ }}` matrix expression with GitHub's operators and functions."""
     source = re.fullmatch(r"\$\{\{(.*)\}\}", expression.strip(), re.DOTALL)[1]
+    source = source.replace("needs.verify_test_module_coverage.outputs.private_contracts", repr(str(private).lower()))
     source = re.sub(r"\bmatrix\.(\w+)", r"matrix.get('\1')", source)
     source = re.sub(r"!(?!=)", " not ", source.replace("&&", " and ").replace("||", " or "))
     functions = {
@@ -244,7 +245,8 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
 
     def test_parallel_cache_contracts_keep_database_locale_and_test_runner(self):
         job = self.jobs["cache-contracts"]
-        self.assertEqual(job["services"]["postgres"]["image"], "pgvector/pgvector:pg15")
+        self.assertEqual(evaluate(job["services"]["postgres"]["image"], {}), "pgvector/pgvector:pg15")
+        self.assertEqual(evaluate(job["services"]["postgres"]["image"], {}, private=True), "")
         self.assertIn("5432:5432", job["services"]["postgres"]["ports"])
         self.assertEqual(str(job["env"]["APPFLOWY_CACHE_TEST_THREADS"]), "4")
         self.assertEqual(str(job["env"]["SQLX_OFFLINE"]).lower(), "true")
@@ -303,6 +305,7 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
                 name, timeout, saves = expected[tuple(entry.items())]
                 self.assertEqual(evaluate(job["name"], entry), name)
                 self.assertEqual(evaluate(job["timeout-minutes"], entry), timeout)
+                self.assertEqual(evaluate(job["timeout-minutes"], entry, private=True), 360)
                 self.assertIs(evaluate(cache["with"]["save-if"], entry), saves)
                 self.assertEqual(evaluate(job["env"]["APPFLOWY_PERMISSION_OWNER_SHARD"], entry),
                                  entry.get("shard"))
@@ -334,7 +337,9 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
         self.assertNotIn("cache-directories", inputs)
         runner = next(step for step in job["steps"]
                       if "bash script/test_encoded_cache.sh" in step.get("run", ""))
-        self.assertNotIn("if", runner, "a dependency hit must not skip the contract runner")
+        self.assertEqual(runner["if"], "needs.verify_test_module_coverage.outputs.private_contracts != 'true'")
+        forwarded = next(step for step in job["steps"] if "request_native_contract.py" in step.get("run", ""))
+        self.assertEqual(forwarded["if"], "needs.verify_test_module_coverage.outputs.private_contracts == 'true'")
 
     def test_image_gate_requires_the_private_self_hosted_build(self):
         gate = self.jobs["image_build_gate"]

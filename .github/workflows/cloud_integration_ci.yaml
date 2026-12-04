@@ -168,6 +168,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
+      private_contracts: ${{ github.ref == 'refs/heads/main' && vars.APPFLOWY_PRIVATE_CONTRACTS == 'enabled' && 'true' || 'false' }}
       encoded_cache_available: ${{ steps.encoded_cache.outputs.enabled }}
       run_cache: ${{ steps.plan.outputs.cache }}
       encoded_cache_matrix: ${{ steps.plan.outputs.matrix }}
@@ -300,7 +301,7 @@ jobs:
     # Two cold permission builds exhausted 180 minutes while compiling the Cloud graph.
     # Keep the smaller cache phase and the legacy combined job at their existing bound;
     # a shard builds only part of the permission owners.
-    timeout-minutes: ${{ matrix.shard && 120 || matrix.phase == 'permission' && 300 || 180 }}
+    timeout-minutes: ${{ needs.verify_test_module_coverage.outputs.private_contracts == 'true' && 360 || matrix.shard && 120 || matrix.phase == 'permission' && 300 || 180 }}
     env:
       DATABASE_URL: postgres://postgres:password@localhost:5432/postgres
       SQLX_OFFLINE: 'true'
@@ -317,7 +318,7 @@ jobs:
     services:
       postgres:
         # SQLx creates disposable databases. Redis and S3 fixtures run private local servers.
-        image: pgvector/pgvector:pg15
+        image: ${{ needs.verify_test_module_coverage.outputs.private_contracts != 'true' && 'pgvector/pgvector:pg15' || '' }}
         env:
           POSTGRES_PASSWORD: password
         ports:
@@ -329,6 +330,7 @@ jobs:
           --health-retries 12
     steps:
       - name: Checkout Private Repo
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         uses: actions/checkout@v4
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
@@ -336,10 +338,13 @@ jobs:
           ref: ${{ needs.image_source.outputs.sha }}
           persist-credentials: false
       - name: Record Cloud test source
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         run: printf 'AF_TEST_SOURCE_SHA=%s\n' "$(git rev-parse HEAD)"
 
       - uses: dtolnay/rust-toolchain@1.98.1
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
       - uses: Swatinem/rust-cache@v2
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         with:
           key: encoded-cache-parallel-ci-${{ matrix.phase }}
           # Retain compiled dependencies if a later contract fails. Keep separate
@@ -349,6 +354,7 @@ jobs:
           # shards neither race nor multiply the repository's cache storage.
           save-if: ${{ !matrix.shard || startsWith(matrix.shard, '1/') }}
       - name: Install required test dependencies
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler redis-server locales
@@ -356,7 +362,23 @@ jobs:
           locale -a | grep -qi 'en_US.utf8'
           redis-server --version
       - name: Run the selected contract phase
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         run: bash script/test_encoded_cache.sh
+
+      - name: Checkout private dispatch helper
+        if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: contract-dispatch
+          persist-credentials: false
+      - name: Run the contract on the private runner pool
+        if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
+          PHASE: ${{ matrix.phase }}
+        run: python3 -B contract-dispatch/.github/scripts/request_native_contract.py
 
   cache-observability:
     name: Cache dashboard and CI configuration
@@ -1038,10 +1060,9 @@ jobs:
           echo 'Isolated Search test Redis did not become ready' >&2
           exit 1
 
-      - &cloud_published_image_lock
-        name: Download the dependency manifest from the private build
+      - name: Download the dependency manifest from the private build
         uses: actions/download-artifact@v4
-        with:
+        with: &cloud_published_image_inputs
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
           run-id: ${{ needs.published_images.outputs.run_id }}
           name: ${{ needs.published_images.outputs.artifact }}
@@ -1619,12 +1640,12 @@ jobs:
       needs.verify_test_module_coverage.outputs.presentation_available == 'true' &&
       needs.verify_test_module_coverage.outputs.run_presentation == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: ${{ needs.verify_test_module_coverage.outputs.private_contracts == 'true' && 360 || 180 }}
     # This target is intentionally excluded from the generic standalone wildcard. Missing
     # Service provenance fails this required lane instead of reporting 0 passed as green.
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: ${{ needs.verify_test_module_coverage.outputs.private_contracts != 'true' && 'pgvector/pgvector:pg16' || '' }}
         env:
           POSTGRES_PASSWORD: password
           POSTGRES_DB: presentation_ci
@@ -1642,7 +1663,7 @@ jobs:
       PRESENTATION_SERVICE_SHA: ${{ vars.PRESENTATION_SERVICE_SHA }}
     steps:
       - name: Require pinned Service acceptance prerequisites
-        if: needs.verify_test_module_coverage.outputs.presentation_images != 'true'
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images != 'true')
         shell: bash
         run: |
           if [[ ! "$PRESENTATION_SERVICE_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ||
@@ -1651,6 +1672,7 @@ jobs:
             exit 1
           fi
       - name: Checkout exact Cloud source
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         uses: actions/checkout@v4
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
@@ -1658,18 +1680,19 @@ jobs:
           ref: ${{ needs.image_source.outputs.sha }}
           persist-credentials: false
       - name: Checkout pinned CI tools
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           path: ci-tools
           persist-credentials: false
       - name: Resolve the Service revision for this Cloud bridge protocol
-        if: needs.verify_test_module_coverage.outputs.presentation_images != 'true'
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images != 'true')
         run: >-
           python3 -B ci-tools/.github/scripts/presentation_gateway_protocol.py
           --source "$GITHUB_WORKSPACE" --github-env "$GITHUB_ENV"
       - name: Checkout pinned Billing and Gateway source
-        if: needs.verify_test_module_coverage.outputs.presentation_images != 'true'
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images != 'true')
         uses: actions/checkout@v4
         with:
           repository: ${{ env.PRESENTATION_SERVICE_REPOSITORY }}
@@ -1678,13 +1701,17 @@ jobs:
           path: presentation-service
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.98.1
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
       - uses: Swatinem/rust-cache@v2
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         with:
           key: presentation-acceptance-ci-${{ env.PRESENTATION_SERVICE_SHA }}
           cache-on-failure: true
       - name: Free presentation compiler space
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - name: Install presentation test prerequisites
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         timeout-minutes: 20
         run: |
           sudo --preserve-env=GITHUB_ACTIONS,RUNNER_OS python3 "$GITHUB_WORKSPACE/ci-tools/.github/scripts/configure_flutter_apt.py" --network-only
@@ -1692,11 +1719,14 @@ jobs:
           sudo apt-get install -y protobuf-compiler postgresql-client redis-server ffmpeg poppler-utils locales
           sudo locale-gen en_US.UTF-8
       - name: Install SQLx CLI for the Service-owned migration ledgers
-        if: needs.verify_test_module_coverage.outputs.presentation_images != 'true'
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images != 'true')
         run: cargo install sqlx-cli --version 0.8.6 --locked --no-default-features --features rustls,postgres
-      - *cloud_published_image_lock
+      - name: Download the dependency manifest from the private build
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
+        uses: actions/download-artifact@v4
+        with: *cloud_published_image_inputs
       - name: Pull the published presentation dependencies
-        if: needs.verify_test_module_coverage.outputs.presentation_images == 'true'
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images == 'true')
         env:
           REGISTRY_USER: ${{ secrets.DOCKER_HUB_USERNAME }}
           REGISTRY_TOKEN: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
@@ -1705,7 +1735,7 @@ jobs:
           --lock "$RUNNER_TEMP/private-dependencies/published-images.json"
           appflowy_billing appflowy_gateway gotrue minio gateway_clickhouse
       - name: Fetch private Cargo dependencies for historical source fixtures
-        if: needs.verify_test_module_coverage.outputs.presentation_images != 'true'
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images != 'true')
         working-directory: ${{ runner.temp }}
         env:
           PRESENTATION_CARGO_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
@@ -1715,11 +1745,30 @@ jobs:
               cargo fetch --locked --manifest-path "$GITHUB_WORKSPACE/$manifest"
           done
       - name: Run native source ACL, private S3 and actual Gateway contracts
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         env:
           PUBLISHED_IMAGE_LOCK: ${{ runner.temp }}/private-dependencies/published-images.json
         run: >-
           python3 -B ci-tools/.github/scripts/presentation_acceptance_runner.py
           --source "$GITHUB_WORKSPACE" --service-source "$GITHUB_WORKSPACE/presentation-service"
+
+      - name: Checkout private dispatch helper
+        if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: contract-dispatch
+          persist-credentials: false
+      - name: Run the contract on the private runner pool
+        if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
+          PHASE: presentation
+          PRESENTATION_IMAGES: ${{ needs.verify_test_module_coverage.outputs.presentation_images }}
+          MANIFEST_RUN_ID: ${{ needs.published_images.outputs.run_id }}
+          MANIFEST_ARTIFACT: ${{ needs.published_images.outputs.artifact }}
+        run: python3 -B contract-dispatch/.github/scripts/request_native_contract.py
 
   notify-webhook:
     name: Notify Webhook
