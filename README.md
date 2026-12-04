@@ -125,8 +125,9 @@ primary archive before its next 100 MB download exhausted the setup deadline.
 The configuration script refuses to run outside a GitHub Linux runner; its
 local tests use temporary files without root or network access.
 
-Cloud integration images and shared Cloud test binaries build on the ARM64 laptop through
-AppFlowy-Cloud-Premium's `build_ci_images_self_hosted.yml`. Ordinary integration tests and coverage
+Cloud Premium's `build_ci_images_self_hosted.yml` builds AMD64 integration images and shared
+Cloud test binaries. The shared compiler runs natively on AMD64 or cross-compiles on ARM64. The
+private workflow chooses an available builder and checks the pinned compiler's supported hosts. Ordinary integration tests and coverage
 run on GitHub runners; Backup restore qualification runs nightly in Cloud Premium (see **Backup**).
 The requested Cloud ref resolves to one SHA for both images and tests. Four AMD64 image artifacts
 are downloaded from the private Cloud Premium run with their existing `latest-amd64` tags.

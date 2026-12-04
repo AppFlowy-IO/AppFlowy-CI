@@ -1,13 +1,17 @@
 # syntax=docker/dockerfile:1
+# Supported build hosts: linux/amd64, linux/arm64
 ARG RUST_TOOLCHAIN=1.98.1
-# Rust, proc macros and build scripts execute natively on the ARM64 laptop.
+# Rust, proc macros and build scripts execute on the build host; the archive always targets AMD64.
 FROM --platform=$BUILDPLATFORM rust:${RUST_TOOLCHAIN}-bookworm AS compiler
-RUN test "$(dpkg --print-architecture)" = arm64 \
-    && dpkg --add-architecture amd64 \
-    && apt-get update \
+RUN set -eu; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) compiler=g++ ;; \
+      arm64) dpkg --add-architecture amd64; compiler=g++-x86-64-linux-gnu ;; \
+      *) echo "Unsupported build host" >&2; exit 1 ;; \
+    esac; \
+    apt-get update \
     && apt-get install -y --no-install-recommends \
-        python3 clang libclang-dev lld protobuf-compiler pkg-config \
-        g++-x86-64-linux-gnu libssl-dev:arm64 libssl-dev:amd64 \
+        python3 clang libclang-dev lld protobuf-compiler pkg-config "$compiler" libssl-dev libssl-dev:amd64 \
     && rm -rf /var/lib/apt/lists/* \
     && rustup target add x86_64-unknown-linux-gnu \
     && ln -s /usr/bin/ld.lld /usr/local/bin/x86_64-linux-gnu-ld.lld
