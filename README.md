@@ -259,7 +259,7 @@ uses a published Service commit by default and rejects invalid overrides or miss
 ordinary package tests do not establish hosted Gateway or Billing coverage.
 See [Presentation CI coverage](docs/presentation-ci.md).
 
-The Search, Worker, Shared libraries and Directory self-host contracts lanes start a separate Redis
+The Search, Worker, service-backed Shared libraries and Directory self-host contracts lanes start a separate Redis
 on a random loopback port and export `APPFLOWY_TEST_REDIS_URL` only to tests. Application consumers use the Compose Redis,
 so they cannot drain admission-test streams and hide unexpected enqueueing. An always-run step
 removes this fixture, including failed jobs. Shared libraries also runs the MCP and generic Redis
@@ -314,7 +314,8 @@ The consumers verify the compiler, OS, architecture and absolute workspace path 
 
 The original package routing assigns `database` and `collab-storage` to shard 1,
 `appflowy-cloud-pages` and `server-infra` to shard 2, `pdf-exporter` to shard 3, and all other
-packages to shard 4. Every executable runs serially in its package directory. A failing binary
+packages to shard 4. The prebuilt PDF shard runs against its local fixtures and skips the Docker
+image downloads, admission Redis and Compose startup. Every executable runs serially in its package directory. A failing binary
 is reported after the remaining binaries have run. Shard 1 runs all Cargo doctests with the full
 package selection and live fixtures. It also runs the exact ignored PostgreSQL cases and the
 separately compiled provider tests. Checks that use local compilation retain their source-gated
