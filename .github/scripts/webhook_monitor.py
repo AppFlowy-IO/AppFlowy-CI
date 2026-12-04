@@ -8,13 +8,21 @@ import sys
 import time
 
 from ci_run_lifecycle import (
-    ACTIVE, CHILD_WORKFLOWS, CI_REPO, CLIENT_REPO, CLOUD_REPO, dispatched_since, identity,
+    ACTIVE, CHILD_WORKFLOWS, CI_REPO, CLIENT_REPO, CLOUD_REPO, dispatched_since, identity, pr_is_merged,
 )
-from request_image_build import GitHubAPIError, ObservationUnavailable, api_once, read_with_retry
+from request_image_build import GitHubAPIError, ObservationUnavailable, api, api_once, read_with_retry
 
 
 CONCLUSIONS = {"success", "failure", "cancelled", "timed_out", "action_required", "neutral",
                "skipped", "stale", "startup_failure"}
+
+
+def merged_before_dispatch(source, number, event, request=api):
+    if event not in {"pr_opened", "pr_sync"}:
+        return False
+    if source not in {CLIENT_REPO, CLOUD_REPO} or not re.fullmatch(r"[1-9][0-9]*", number):
+        raise ValueError("A PR validation request needs a supported source and positive PR number")
+    return pr_is_merged(source, int(number), request)
 
 
 def matches_request(run, name, source, pr, event, parent):
@@ -133,8 +141,15 @@ def observe_children(runs, source, pr, event, parent, *, request=api_once,
 
 
 def main():
-    workflows = os.environ["WORKFLOWS"]
     source, pr, event = os.environ["SOURCE_REPO"], os.environ["PR_NUMBER"], os.environ["EVENT_TYPE"]
+    if sys.argv[1:] == ["--check-source-pr"]:
+        merged = merged_before_dispatch(source, pr, event)
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"merged={'true' if merged else 'false'}", file=output)
+        if merged:
+            print(f"Skipping dispatch for merged {source} PR #{pr}")
+        return
+    workflows = os.environ["WORKFLOWS"]
     parent = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["DISPATCH_ATTEMPT"])
     if sys.argv[1:] == ["--find-children"]:
         found = discover_runs([name.strip() for name in workflows.split(",")], source, pr, event,
@@ -159,5 +174,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (GitHubAPIError, ValueError, TimeoutError) as error:
+    except (GitHubAPIError, ObservationUnavailable, ValueError, TimeoutError) as error:
         sys.exit(f"Cannot confirm CI results: {error}")

@@ -203,7 +203,10 @@ contracts, cleanup follows the public integration or commercial run ID and attem
 reclaim a queued child even if the public requester finished before its PR merged. Main pushes
 and PR-less manual runs can test the same commit and retain their independent work.
 
-The webhook links requested workflows created after dispatch began and checks their source PR.
+When a queued PR-open or PR-sync webhook obtains a runner, it checks the private source PR before
+dispatching any suites. If the PR has already merged, it skips the suites and PR notifications.
+Post-merge pushes continue to dispatch their own suites. The webhook links requested workflows
+created after dispatch began and checks their source PR.
 Cloud integration also records the specific parent dispatch attempt. Missing or ambiguous links
 prevent approval. On a Cloud push attributed to a merged PR, the suites still run and the webhook
 skips the PR approval monitor. For PR requests the monitor uses the CI repository's read-only

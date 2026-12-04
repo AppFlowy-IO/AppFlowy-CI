@@ -79,8 +79,29 @@ jobs:
       integration_run_url: ${{ steps.get_run_urls.outputs.integration_run_url }}
       commercial_run_url: ${{ steps.get_run_urls.outputs.commercial_run_url }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Check whether the source PR merged while queued
+        id: source_pr
+        if: >-
+          (github.event.client_payload.event_type || inputs.event_type) == 'pr_opened' ||
+          (github.event.client_payload.event_type || inputs.event_type) == 'pr_sync'
+        env:
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          SOURCE_REPO: AppFlowy-IO/${{ github.event.action == 'cloud-premium-webhook' && 'AppFlowy-Cloud-Premium' || inputs.source_repo || 'AppFlowy-Premium' }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
+          EVENT_TYPE: ${{ github.event.client_payload.event_type || inputs.event_type }}
+        run: python3 -B .github/scripts/webhook_monitor.py --check-source-pr
+
+      # Every child dispatch consumes this step's workflow list. A merged request
+      # leaves both the list and downstream PR number empty.
       - name: Parse event data
         id: parse
+        if: steps.source_pr.outputs.merged != 'true'
         env:
           EVENT_ACTION: ${{ github.event.action }}
           REQUEST_SOURCE_REPO: ${{ inputs.source_repo || 'AppFlowy-Premium' }}
@@ -148,6 +169,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Display event information
+        if: steps.parse.outcome == 'success'
         run: |
           echo "Source Repository: ${{ steps.parse.outputs.source_repo }}"
           echo "Event Type: ${{ steps.parse.outputs.event_type }}"
@@ -372,14 +394,9 @@ jobs:
               "workflow_type": "commercial"
             }
 
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          sparse-checkout: .github/scripts
-          persist-credentials: false
-
       - name: Wait for workflows to start and get run URLs
         id: get_run_urls
+        if: steps.parse.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           WORKFLOWS: ${{ steps.parse.outputs.workflows }}
@@ -393,7 +410,7 @@ jobs:
   create-pr-comment:
     runs-on: ubuntu-latest
     needs: [dispatch-workflows]
-    if: github.event.client_payload.pr_number || github.event.inputs.pr_number
+    if: needs.dispatch-workflows.outputs.pr_number
     steps:
       - name: Parse event data
         id: parse
