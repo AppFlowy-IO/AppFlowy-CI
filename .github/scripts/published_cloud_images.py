@@ -28,7 +28,7 @@ def pull_images(images, username, token):
     # Docker writes its login to this directory. Only trusted pulls run while it exists.
     # Child processes receive no registry secret variables. Never log Docker diagnostics
     # containing registry references, bearer URLs or authentication material.
-    env = {key: os.environ[key] for key in ("HOME", "PATH", "RUNNER_TEMP") if key in os.environ}
+    env = {key: os.environ[key] for key in ("HOME", "PATH", "RUNNER_TEMP", "DOCKER_DEFAULT_PLATFORM") if key in os.environ}
     with tempfile.TemporaryDirectory(prefix="cloud-registry-", dir=env["RUNNER_TEMP"]) as config:
         docker = ["docker", "--config", config]
         def invoke(command, stdin=None):
