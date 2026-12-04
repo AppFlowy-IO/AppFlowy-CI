@@ -1204,29 +1204,39 @@ jobs:
         run: |
           echo "Waiting for MinIO to be ready..."
           for i in {1..30}; do
-            if curl -sf http://localhost:9000/minio/health/ready 2>/dev/null; then
-              echo "MinIO ready after $((i*3)) seconds"
+            if curl --max-time 3 -fsS http://localhost:9000/minio/health/ready >/dev/null 2>&1; then
+              echo "MinIO readiness endpoint answered."
               break
             fi
             echo "Attempt $i: MinIO not ready, waiting 3 seconds..."
             sleep 3
           done
 
-          # Verify bucket is accessible via S3 API
-          echo "Verifying MinIO bucket access..."
+          # A fresh stack can have zero buckets until Cloud creates one. Check the
+          # signed S3 ListBuckets operation using credentials from the running server.
+          list_buckets() {
+            timeout 6 docker compose -f docker-compose-ci.yml exec -T minio sh -eu -s <<'PROBE'
+          config=$(mktemp -d)
+          trap 'rm -rf "$config"' EXIT
+          mc --config-dir "$config" alias set ci http://127.0.0.1:9000 \
+            "${MINIO_ROOT_USER:-${MINIO_ACCESS_KEY:-minioadmin}}" \
+            "${MINIO_ROOT_PASSWORD:-${MINIO_SECRET_KEY:-minioadmin}}" --api S3v4
+          mc --config-dir "$config" ls ci/
+          PROBE
+          }
           for i in {1..10}; do
-            if docker compose -f docker-compose-ci.yml exec -T minio mc ls local/ 2>/dev/null; then
+            if list_buckets >/dev/null 2>&1; then
               echo "MinIO bucket listing succeeded"
               exit 0
             fi
-            if curl -sf http://localhost:9000/appflowy/ 2>/dev/null; then
+            # Historical installations can also expose this public bucket.
+            if curl --max-time 3 -fsS http://localhost:9000/appflowy/ >/dev/null 2>&1; then
               echo "MinIO bucket accessible via HTTP"
               exit 0
             fi
-            echo "Attempt $i: Bucket not accessible, waiting 3 seconds..."
-            sleep 3
+            if (( i < 10 )); then sleep 3; fi
           done
-          echo "::warning::MinIO bucket check did not confirm access - dumping MinIO logs"
+          echo "::warning::MinIO bucket check did not confirm access"
           docker compose -f docker-compose-ci.yml ps --format '{{.Service}} {{.Status}}' minio
 
       # Cloud serves the Admin AI API under /ai, which the stack's nginx does not route (it sends

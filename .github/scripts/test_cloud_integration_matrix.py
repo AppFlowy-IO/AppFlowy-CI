@@ -121,6 +121,42 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
   def lane(self, service):
     return next(lane for lane in self.lanes if lane["test_service"] == service)
 
+  def test_minio_readiness_authenticates_and_preserves_optional_bucket(self):
+    probe = next(step["run"] for step in self.job["steps"] if step.get("name") == "Wait for MinIO to be ready")
+    mocks = """
+      sleep() { :; }
+      curl() { [[ "$*" == *minio/health/ready || "$PUBLIC_BUCKET" == yes ]]; }
+      timeout() { shift; "$@"; }
+      docker() {
+        [[ "$*" == *"exec -T minio"* ]] || return 0
+        echo attempt >> attempts
+        bash -eu -s
+      }
+      mc() {
+        # An authenticated empty listing succeeds. Keep command output out of the runner log.
+        echo private-storage-data
+        case "$*" in
+          *"alias set ci http://127.0.0.1:9000 fixture private-password --api S3v4") return 0 ;;
+          *"ls ci/") [[ $(wc -l < attempts) -ge "$READY_AFTER" ]] ;;
+          *) return 1 ;;
+        esac
+      }
+      export -f mc
+    """
+    for ready_after, public, calls, expected in (
+        (1, "no", 1, "MinIO bucket listing succeeded"), (3, "no", 3, "MinIO bucket listing succeeded"),
+        (11, "yes", 1, "MinIO bucket accessible via HTTP"), (11, "no", 10, "::warning::")):
+      with self.subTest(ready_after=ready_after, public=public), tempfile.TemporaryDirectory() as directory:
+        result = subprocess.run(
+          ["bash", "-e", "-c", mocks + probe], cwd=directory, capture_output=True, text=True,
+          env={**os.environ, "READY_AFTER": str(ready_after), "PUBLIC_BUCKET": public,
+               "MINIO_ROOT_USER": "fixture", "MINIO_ROOT_PASSWORD": "private-password"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len((Path(directory) / "attempts").read_text().splitlines()), calls)
+        self.assertIn(expected, result.stdout)
+        self.assertNotIn("private-", result.stdout + result.stderr)
+
   def test_sql_job_budget_includes_artifact_transfer_without_relaxing_test_deadline(self):
     self.assertEqual(self.job["timeout-minutes"],
                      "${{ matrix.member_shard && needs.request_member_tests.result != 'skipped' "
