@@ -115,6 +115,42 @@ class CoverageGuardsTest(unittest.TestCase):
                 runner.require_tests("template reuse", set(current["database"]) - {name},
                                      len(current["database"]), required=current["database"])
 
+    def test_retired_map_pointer_source_replaces_the_narrative_contracts(self):
+        package = "appflowy-cloud-ai"
+        original = json.loads(json.dumps(runner.POLICIES[package]))
+        update = original["source_updates"][2]
+        with tempfile.TemporaryDirectory() as directory:
+            owner = Path(directory)
+            binaries = [runner.Binary(owner / "libtest", owner)]
+            for earlier in original["source_updates"][:2]:
+                source = owner / earlier["when_file"]
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text(earlier.get("when_contains", "// production read authority") + "\n")
+
+            # This production file predates the retirement, so existence is insufficient: a
+            # source that still follows a saved mind map keeps its two narrative contracts.
+            service = owner / update["when_file"]
+            service.write_text("let narrative = request.narrative.as_ref();\n")
+            legacy = runner.policy_for_source(package, binaries)
+            self.assertEqual(len(legacy["database"]), 78)
+            self.assertTrue(set(update["remove_database"]).issubset(legacy["database"]))
+            self.assertFalse(set(update["database"]) & set(legacy["database"]))
+
+            service.write_text("let legacy_narrative = request.narrative.take();\n")
+            current = runner.policy_for_source(package, binaries)
+            self.assertEqual(len(update["remove_database"]), 2)
+            self.assertEqual(len(set(update["database"])), 16)
+            self.assertEqual(len(current["database"]), 92)
+            self.assertEqual(len(set(current["database"])), 92)
+            self.assertFalse(set(update["remove_database"]) & set(current["database"]))
+            self.assertTrue(set(update["database"]).issubset(current["database"]))
+            self.assertEqual(runner.POLICIES[package], original)
+            # Each replacement stays required while the production statement is present.
+            for name in update["database"]:
+                with self.subTest(missing=name), self.assertRaisesRegex(RuntimeError, name):
+                    runner.require_tests("retired map pointer", set(current["database"]) - {name},
+                                         len(current["database"]), required=current["database"])
+
     def test_content_markers_reject_package_binaries_from_inconsistent_sources(self):
         with tempfile.TemporaryDirectory() as directory:
             binaries = []

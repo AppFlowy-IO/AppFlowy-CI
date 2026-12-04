@@ -61,8 +61,28 @@ The production `reuse.rs` call to `validate_generated_template_layouts` requires
 contract, `template_reuse_skips_historical_results_without_layout_bindings`, for 78 Cloud-AI cases
 when both follow-ups apply. The optional `when_contains` source marker preserves older revisions
 whose `reuse.rs` already exists without this validation, while still rejecting a deleted test body.
-With all current source markers present, the three packages require 129 database cases: 78 Cloud-AI,
+With those markers present, the three packages required 129 database cases: 78 Cloud-AI,
 33 Presentation and 18 AI.
+
+The retired mind-map pointer and passage-citation follow-up (the backend half of Web #749)
+replaces two Cloud-AI contracts and adds sixteen, for 92. Deck generation no longer follows a
+saved mind map, so the production `service.rs` statement `request.narrative.take()`, which
+discards the pointer before validation, selects the updated inventory. It no longer requires
+`narratives_used_by_jobs_or_saved_decks_cannot_be_deleted` or
+`structural_narrative_accepts_supplemental_evidence_but_requires_native_revisions_and_citations`,
+whose behavior that source removes. It requires the fourteen `retired_narrative` contracts: the
+ignored pointer; pointers that cannot be read (missing, stale, another kind, undecodable, an
+earlier document revision) and a map of a page closed to the caller; the map that a new job no
+longer depends on; decks saved from a map, their regeneration from the documents and their
+listing and export beside the kept session pointer; a job queued with a pointer before the
+upgrade; every wire form of the pointer on `/generate` and `/reusable`; retries under either
+operation identity; results of an earlier prompt contract and results that cannot be compared
+with the current one; and a document-based result found behind eight newer map-planned decks. It
+also requires the two `passage_citations` contracts,
+`passage_citations_survive_generation_storage_and_regeneration` and
+`a_deck_made_before_passages_cites_them_once_a_slide_or_its_story_is_regenerated`. Sources that
+still follow a saved map keep their two narrative contracts. With all current source markers
+present, the three packages require 143 database cases: 92 Cloud-AI, 33 Presentation and 18 AI.
 
 The exact ignored names are in
 [`presentation_test_inventory.json`](../.github/scripts/presentation_test_inventory.json).
