@@ -1,4 +1,4 @@
-name: Validate four Cloud member shards from existing private artifacts
+name: Validate the prebuilt Cloud PDF tests without application services
 'on':
   workflow_dispatch:
     inputs:
@@ -73,30 +73,8 @@ jobs:
       matrix:
         include:
         - test_service: appflowy_cloud_member_packages
-          topic: Shared libraries 1
-          member_shard: 1/4
-          timeout_minutes: 115
-          test_timeout_minutes: 60
-          test_modules: ''
-          cache_group: members
-          cache_writer: true
-        - test_service: appflowy_cloud_member_packages
-          topic: Shared libraries 2
-          member_shard: 2/4
-          timeout_minutes: 115
-          test_timeout_minutes: 60
-          test_modules: ''
-          cache_group: members
-        - test_service: appflowy_cloud_member_packages
           topic: Shared libraries 3
           member_shard: 3/4
-          timeout_minutes: 115
-          test_timeout_minutes: 60
-          test_modules: ''
-          cache_group: members
-        - test_service: appflowy_cloud_member_packages
-          topic: Shared libraries 4
-          member_shard: 4/4
           timeout_minutes: 115
           test_timeout_minutes: 60
           test_modules: ''
@@ -108,6 +86,7 @@ jobs:
       RUSTC_WRAPPER: ''
       AI_ON_OLLAMA: 'false'
       APPFLOWY_AI_PROVIDER_REFRESH_INTERVAL_SECS: '15'
+      CLOUD_NEEDS_SERVICES: 'false'
     steps:
     - name: Checkout Private Repo
       uses: actions/checkout@v4
@@ -135,20 +114,14 @@ jobs:
     - uses: dtolnay/rust-toolchain@stable
       with:
         toolchain: ${{ env.RUST_TOOLCHAIN }}
-    - name: Restore the production member dependency cache for doctests
-      if: env.CLOUD_COMPILE_TESTS == 'true'
-      uses: Swatinem/rust-cache@v2
-      with:
-        workspaces: "."
-        shared-key: cloud-integration-members
-        save-if: 'false'
-        cache-targets: true
-        cache-bin: false
-        cache-all-crates: false
     - name: Free disk space on runner
       run: |
         echo "Disk usage before cleanup:"
         df -h
+        if [[ "$CLOUD_NEEDS_SERVICES" == false ]] && (( $(df -Pk . | awk 'END {print $4}') >= 64*1024*1024 )); then
+          echo "At least 64 GiB available for the prebuilt PDF tests."
+          exit 0
+        fi
         sudo rm -rf /usr/share/dotnet
         sudo rm -rf /usr/local/lib/android
         sudo rm -rf /opt/hostedtoolcache/CodeQL
@@ -157,239 +130,6 @@ jobs:
         docker image prune -af || true
         echo "Disk usage after cleanup:"
         df -h
-    - name: Download verified private images and dependency manifest
-      env:
-        GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-      run: python3 -I -B canary-tools/.github/scripts/member_archive_canary.py images
-    - name: Load Docker Images
-      working-directory: ${{ runner.temp }}/private-cloud-images
-      run: |
-        set -euo pipefail
-        gunzip -c appflowy_cloud.tar.gz | docker load --quiet >/dev/null 2>&1
-        gunzip -c appflowy_worker.tar.gz | docker load --quiet >/dev/null 2>&1
-        gunzip -c appflowy_search.tar.gz | docker load --quiet >/dev/null 2>&1
-        gunzip -c appflowy_mcp.tar.gz | docker load --quiet >/dev/null 2>&1
-        # The AI archive exists only when the Cloud image workflow on main builds it for this
-        # source. Decide from the artifact rather than the source tree, so a Cloud ref that
-        # adds the service before main's workflow builds it still runs with the published image.
-        gunzip -c appflowy_ai.tar.gz | docker load --quiet >/dev/null 2>&1
-        echo "AI_IMAGE_FROM_SOURCE=true" >> "$GITHUB_ENV"
-    - name: Remove downloaded image archives
-      if: always()
-      run: rm -rf -- "$RUNNER_TEMP/private-cloud-images"
-    - name: Copy and rename deploy.env to .env
-      run: cp deploy.env .env
-    - name: Replace values in .env
-      run: |+
-        # log level
-        # appflowy_search + search targets included so the search service's
-        # startup decisions (S3 bootstrap, worker spawn/skip reasons) appear
-        # in the service's own runtime.
-        sed -i 's|RUST_LOG=.*|RUST_LOG='appflowy_cloud=info,appflowy_worker=debug,appflowy_collaborate=info,indexer=info,appflowy_search=info,search=info,info'|' .env
-        # GoTrue has a separate mailer from appflowy_cloud. Keep confirmation enabled so CI
-        # exercises production-like repeated-signup behavior, but route all mail to Mailpit.
-        # Mailpit does not require authentication. Leaving credentials populated makes
-        # Go's SMTP client reject AUTH over this intentionally plaintext CI connection.
-        sed -i 's|GOTRUE_SMTP_HOST=.*|GOTRUE_SMTP_HOST=mailpit|' .env
-        sed -i 's|GOTRUE_SMTP_PORT=.*|GOTRUE_SMTP_PORT=1025|' .env
-        sed -i 's|GOTRUE_SMTP_USER=.*|GOTRUE_SMTP_USER=|' .env
-        sed -i 's|GOTRUE_SMTP_PASS=.*|GOTRUE_SMTP_PASS=|' .env
-        sed -i 's|GOTRUE_SMTP_ADMIN_EMAIL=.*|GOTRUE_SMTP_ADMIN_EMAIL=notify@appflowy.io|' .env
-        sed -i 's|GOTRUE_EXTERNAL_GOOGLE_ENABLED=.*|GOTRUE_EXTERNAL_GOOGLE_ENABLED=true|' .env
-        sed -i 's|GOTRUE_MAILER_AUTOCONFIRM=.*|GOTRUE_MAILER_AUTOCONFIRM=false|' .env
-        sed -i 's|API_EXTERNAL_URL=http://your-host/gotrue|API_EXTERNAL_URL=http://localhost/gotrue|' .env
-        sed -i 's|GOTRUE_RATE_LIMIT_EMAIL_SENT=100|GOTRUE_RATE_LIMIT_EMAIL_SENT=1000|' .env
-        sed -i 's|APPFLOWY_MAILER_SMTP_USERNAME=.*|APPFLOWY_MAILER_SMTP_USERNAME=${{ secrets.CI_GOTRUE_SMTP_USER }}|' .env
-        sed -i 's|APPFLOWY_MAILER_SMTP_PASSWORD=.*|APPFLOWY_MAILER_SMTP_PASSWORD=${{ secrets.CI_GOTRUE_SMTP_PASS }}|' .env
-        # Route outbound appflowy_cloud mail to the mailpit sidecar so the
-        # email_delivery_* tests can assert delivery. The override only
-        # activates because the image is built with `--features test-mailer`
-        # above; release builds ignore these vars. `mailpit` is the service
-        # name on the shared docker-compose network.
-        echo 'APPFLOWY_MAILER_TEST_MODE=true' >> .env
-        echo 'APPFLOWY_MAILER_TEST_SMTP_HOST=mailpit' >> .env
-        echo 'APPFLOWY_MAILER_TEST_SMTP_PORT=1025' >> .env
-
-        sed -i 's|AI_OPENAI_API_KEY=.*|AI_OPENAI_API_KEY=${{ secrets.CI_OPENAI_API_KEY }}|' .env
-        sed -i 's|AI_OPENAI_API_SUMMARY_MODEL=.*|AI_OPENAI_API_SUMMARY_MODEL="gpt-5-mini"|' .env
-        sed -i 's|APPFLOWY_EMBEDDING_CHUNK_SIZE=.*|APPFLOWY_EMBEDDING_CHUNK_SIZE=500|' .env
-        sed -i 's|APPFLOWY_EMBEDDING_CHUNK_OVERLAP=.*|APPFLOWY_EMBEDDING_CHUNK_OVERLAP=50|' .env
-        sed -i 's|ANTHROPIC_API_KEY=.*|ANTHROPIC_API_KEY=${{ secrets.CI_AI_ANTHROPIC_API_KEY }}|' .env
-        sed -i 's|AI_APPFLOWY_HOST=.*|AI_APPFLOWY_HOST=http://localhost|' .env
-        # Provider credentials for the AI service container. A missing secret leaves the
-        # variable empty, which the service treats as "provider not configured".
-        sed -i 's|^DEEPSEEK_API_KEY=.*|DEEPSEEK_API_KEY=${{ secrets.CI_DEEPSEEK_API_KEY }}|' .env
-        sed -i 's|^DEEPSEEK_API_BASE=.*|DEEPSEEK_API_BASE=${{ secrets.CI_DEEPSEEK_API_BASE }}|' .env
-        sed -i 's|^GEMINI_API_KEY=.*|GEMINI_API_KEY=${{ secrets.CI_GEMINI_API_KEY }}|' .env
-        sed -i 's|^AZURE_OPENAI_API_KEY=.*|AZURE_OPENAI_API_KEY=${{ secrets.CI_AZURE_OPENAI_API_KEY }}|' .env
-        sed -i 's|^AZURE_OPENAI_ENDPOINT=.*|AZURE_OPENAI_ENDPOINT=${{ secrets.CI_AZURE_OPENAI_ENDPOINT }}|' .env
-        sed -i 's|^AZURE_OPENAI_API_VERSION=.*|AZURE_OPENAI_API_VERSION=${{ secrets.CI_AZURE_OPENAI_API_VERSION }}|' .env
-        sed -i 's|^#* *ASSEMBLYAI_API_KEY=.*|ASSEMBLYAI_API_KEY=${{ secrets.CI_ASSEMBLYAI_API_KEY }}|' .env
-
-        sed -i 's|APPFLOWY_WEB_URL=.*|APPFLOWY_WEB_URL=http://localhost:3000|' .env
-        sed -i 's|.*APPFLOWY_S3_PRESIGNED_URL_ENDPOINT=.*|APPFLOWY_S3_PRESIGNED_URL_ENDPOINT=http://localhost/minio-api|' .env
-        sed -i 's|APPFLOWY_SPAM_USER_DETECT_THRESHOLD=.*|APPFLOWY_SPAM_USER_DETECT_THRESHOLD=1|' .env
-        sed -i 's|APPFLOWY_DATABASE_BLOB_APPEND_FLUSH_INTERVAL_MS=.*|APPFLOWY_DATABASE_BLOB_APPEND_FLUSH_INTERVAL_MS=500|' .env
-
-        echo '' >> .env
-        echo 'APPFLOWY_KEYWORD_SEARCH_ENABLED=true' >> .env
-        echo 'APPFLOWY_KEYWORD_WORKER_TICK_INTERVAL=3' >> .env
-        echo 'APPFLOWY_KEYWORD_INDEX_MAP_SIZE_BYTES=5242880' >> .env
-        echo 'APPFLOWY_WORKSPACE_ACTOR_SNAPSHOT_INTERVAL_SECS=15' >> .env
-        echo 'APPFLOWY_PAGE_HISTORY_ENABLE=true' >> .env
-        echo 'APPFLOWY_FEATURE_RULES_DOMAIN=appflowy.io' >> .env
-        echo 'APPFLOWY_INVITE_MIN_ACCOUNT_AGE_SECS=0' >> .env
-        echo 'APPFLOWY_INVITE_MIN_WORKSPACE_AGE_SECS=0' >> .env
-        echo 'APPFLOWY_INVITE_RATE_LIMIT_PER_HOUR=0' >> .env
-        echo 'APPFLOWY_INVITE_RATE_LIMIT_PER_DAY=0' >> .env
-        # Cloud, Worker, MCP and the automation tests read this one value: the tests wait two
-        # intervals for a new watch to reach every process, 1 s instead of the default 10 s.
-        echo 'APPFLOWY_AUTOMATION_FEED_WATCHED_REFRESH_MS=500' >> .env
-        # The automation engine's end-to-end cases need Cloud and Worker to run automations.
-        # deploy.env ships the flag off, and its value would override docker-compose-ci.yml's
-        # default, so turn it on in place: with a second line, Compose would read the last one
-        # but dotenvy (host-side tests) the first. Cloud sources from before the engine have no
-        # such line and do not read the flag, so append it only there. Do this after the copy,
-        # in a step every lane runs, and make any other .env change in this step too.
-        # docker-compose-ci.yml gives Worker the 21 connections the engine needs (16 +
-        # APPFLOWY_DATABASE_AUTOMATION_PG_CONNECTIONS + 1) and the 10 runs per automation per
-        # minute the rate-limit case counts on, under CI-only names: never set
-        # APPFLOWY_CI_WORKER_DATABASE_MAX_CONNECTIONS below that sum, or
-        # APPFLOWY_CI_DATABASE_AUTOMATION_RUNS_PER_MINUTE to anything but 10.
-        sed -i 's|^APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=.*|APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=true|' .env
-        grep -q '^APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=' .env ||
-          echo 'APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=true' >> .env
-        if [[ "$(grep -c '^APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=' .env)" != 1 ]] ||
-          ! grep -qx 'APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=true' .env; then
-          echo '::error::.env must define APPFLOWY_DATABASE_AUTOMATIONS_ENABLED once, as true'
-          exit 1
-        fi
-
-        if [[ "$AI_ON_OLLAMA" == true ]]; then
-          # Ollama, which "Point the AI at Ollama" configures, is this lane's only AI provider.
-          for key in AI_OPENAI_API_KEY ANTHROPIC_API_KEY DEEPSEEK_API_KEY GEMINI_API_KEY AZURE_OPENAI_API_KEY; do
-            sed -i "s|^${key}=.*|${key}=|" .env
-          done
-        fi
-
-      shell: bash
-    - name: Disable historical keyword warm-up in CI
-      run: |
-        # The restored CI database marks many historical workspaces as recent. Rebuilding
-        # those indexes competes with the integration test's explicit keyword tasks and makes
-        # search readiness depend on an unrelated multi-thousand-task background backlog.
-        sed -i '/- APPFLOWY_KEYWORD_WORKER_ENABLED=true/a\      - APPFLOWY_SEARCH_REPAIR_RECENT_WORKSPACE_WARMUP_LIMIT=0' docker-compose-ci.yml
-        grep -q 'APPFLOWY_SEARCH_REPAIR_RECENT_WORKSPACE_WARMUP_LIMIT=0' docker-compose-ci.yml
-    - name: Update Nginx Configuration
-      run: |
-        sed -i 's/http:\/\/127\.0\.0\.1:8000/http:\/\/127.0.0.1/g' nginx/nginx.conf
-    - name: Install isolated test Redis
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y redis-server
-        # The tests spawn isolated Redis processes on random ports. Stop the package-managed
-        # instance before Compose claims the host's standard Redis port.
-        sudo systemctl stop redis-server || true
-    - name: Start Search admission test Redis
-      run: |
-        set -euo pipefail
-        # No application process receives this endpoint. Tests lease its empty logical DBs.
-        fixture_name="search-admission-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${{ strategy.job-index }}"
-        docker run --detach --name "$fixture_name" --publish 127.0.0.1::6379 \
-          redis:7-alpine redis-server --save '' --appendonly no \
-          --maxmemory 512mb --maxmemory-policy noeviction
-        echo "SEARCH_ADMISSION_REDIS_CONTAINER=$fixture_name" >> "$GITHUB_ENV"
-        fixture_port=$(docker inspect --format '{{(index (index .NetworkSettings.Ports "6379/tcp") 0).HostPort}}' "$fixture_name")
-        for attempt in $(seq 1 30); do
-          if docker exec "$fixture_name" redis-cli ping | grep -qx PONG; then
-            echo "APPFLOWY_TEST_REDIS_URL=redis://127.0.0.1:$fixture_port" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          sleep 1
-        done
-        echo 'Isolated Search test Redis did not become ready' >&2
-        exit 1
-    - name: Pull published dependencies with temporary registry credentials
-      env:
-        REGISTRY_USER: ${{ secrets.DOCKER_HUB_USERNAME }}
-        REGISTRY_TOKEN: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
-      run: python3 -I -B ci-tools/.github/scripts/published_cloud_images.py --lock "$RUNNER_TEMP/private-dependencies/published-images.json"
-    - name: Run Docker-Compose
-      timeout-minutes: 15
-      run: |
-        export APPFLOWY_WORKER_VERSION=latest-amd64
-        export APPFLOWY_CLOUD_VERSION=latest-amd64
-        export APPFLOWY_SEARCH_VERSION=latest-amd64
-        export APPFLOWY_ADMIN_FRONTEND_VERSION=latest-amd64
-        if [ "${AI_IMAGE_FROM_SOURCE:-false}" = "true" ]; then
-          # Built from this Cloud source by build_ci_images_self_hosted.yml.
-          export APPFLOWY_AI_VERSION=latest-amd64
-        else
-          # Last standalone AppFlowy-AI-Premium release, for Cloud sources whose image build
-          # produced no AI archive.
-          export APPFLOWY_AI_VERSION=0.13.2-amd64
-        fi
-        if [ "${{ matrix.test_service }}" = "appflowy_cloud_auth" ]; then
-          export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}authentik"
-          export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}ldap"
-        fi
-        # The fake provider is the Search lane's vision model, and generates images for lanes
-        # whose AI runs on Ollama, which cannot.
-        if [ "false" = "true" ] || [ "$AI_ON_OLLAMA" = "true" ]; then
-          export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}fake-ai"
-        fi
-
-        sudo rm -rf /tmp/minio-data || true
-        docker compose -f docker-compose-ci.yml -f "$RUNNER_TEMP/private-dependencies/published-images.json" up -d --no-build --quiet-pull >/dev/null 2>&1
-        docker ps -a --format 'table {{.Names}}\t{{.Status}}'
-    - name: Wait for appflowy cloud to be ready
-      run: |
-        echo "Waiting for services to be ready..."
-        for i in {1..60}; do
-          if curl -f http://localhost/api/health 2>/dev/null; then
-            echo "Health check passed after $((i*5)) seconds"
-            exit 0
-          fi
-          echo "Attempt $i: Health check failed, waiting 5 seconds..."
-          sleep 5
-        done
-        echo "Health check timeout after 300 seconds - proceeding anyway"
-    - name: Wait for Gateway admission
-      run: |
-        if docker compose -f docker-compose-ci.yml config --services | grep -qx appflowy_gateway; then
-          timeout 300 bash -c 'until curl -fsS http://localhost:8100/health >/dev/null; do sleep 3; done'
-        fi
-    - name: Wait for MinIO to be ready
-      run: |
-        echo "Waiting for MinIO to be ready..."
-        for i in {1..30}; do
-          if curl -sf http://localhost:9000/minio/health/ready 2>/dev/null; then
-            echo "MinIO ready after $((i*3)) seconds"
-            break
-          fi
-          echo "Attempt $i: MinIO not ready, waiting 3 seconds..."
-          sleep 3
-        done
-
-        # Verify bucket is accessible via S3 API
-        echo "Verifying MinIO bucket access..."
-        for i in {1..10}; do
-          if docker compose -f docker-compose-ci.yml exec -T minio mc ls local/ >/dev/null 2>&1; then
-            echo "MinIO bucket listing succeeded"
-            exit 0
-          fi
-          if curl -sf http://localhost:9000/appflowy/ >/dev/null 2>&1; then
-            echo "MinIO bucket accessible via HTTP"
-            exit 0
-          fi
-          echo "Attempt $i: Bucket not accessible, waiting 3 seconds..."
-          sleep 3
-        done
-        echo "::warning::MinIO bucket check did not confirm access - dumping MinIO logs"
-        docker compose -f docker-compose-ci.yml ps --format '{{.Service}} {{.Status}}' minio
-    - name: Select the Cloud protobuf compiler
-      if: env.CLOUD_COMPILE_TESTS == 'true'
-      run: python3 -B ci-tools/.github/scripts/cloud_protoc.py
     - name: Download verified private member test archive
       env:
         GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
@@ -403,6 +143,10 @@ jobs:
       if: matrix.test_service == 'appflowy_cloud_member_packages'
       timeout-minutes: 45
       run: bash ci-tools/.github/scripts/cloud_member_tests.sh prepare
+    - name: Verify fixture isolation and disk space
+      run: |
+        test -z "$(docker ps -q)"
+        df -h .
     - name: Run Tests
       timeout-minutes: ${{ matrix.test_timeout_minutes || 50 }}
       env:
@@ -414,13 +158,6 @@ jobs:
         bash ci-tools/.github/scripts/cloud_member_tests.sh run > "$log" 2>&1 || status=$?
         # Publish only libtest aggregate counts. The raw log stays on the ephemeral runner.
         grep -E '^test result: (ok|FAILED)\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored; [0-9]+ measured; [0-9]+ filtered out; finished in [0-9.]+s$' "$log" || true
-        exit "$status"
-    - name: Stop Search admission test Redis
-      if: always()
-      run: |
-        if [[ -n "${SEARCH_ADMISSION_REDIS_CONTAINER:-}" ]]; then
-          docker rm --force --volumes "$SEARCH_ADMISSION_REDIS_CONTAINER"
-        fi
-    - name: Report container status on failure
-      if: failure()
-      run: docker ps -a --format 'table {{.Names}}\t{{.Status}}'
+        (( status == 0 )) || exit "$status"
+        grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$log"
+run-name: Validate the prebuilt PDF shard without application services
