@@ -246,17 +246,18 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
         self.assertTrue(all(step["with"]["token"] == "${{ secrets.ADMIN_GITHUB_TOKEN }}"
                             for step in actions))
 
-    def test_cleanup_trigger_requires_a_merge_and_only_trusted_source_notifications(self):
+    def test_cleanup_triggers_on_main_updates_and_only_trusted_source_notifications(self):
         workflow = self.workflows["cancel_obsolete_ci.yaml"]
-        self.assertEqual(workflow["on"]["pull_request_target"]["types"], ["closed"])
+        self.assertEqual(workflow["on"]["push"], {"branches": ["main"]})
+        self.assertNotIn("pull_request_target", workflow["on"])
+        self.assertNotIn("pull_request", workflow["on"])
         self.assertEqual(workflow["on"]["repository_dispatch"]["types"], ["ci-pr-closed"])
 
         def enabled(**event):
             return evaluate_expression(workflow["jobs"]["cancel"]["if"],
                                        event_context(workflow, **event))
 
-        self.assertTrue(enabled(event="pull_request_target", pull_request={"merged": True}))
-        self.assertFalse(enabled(event="pull_request_target", pull_request={"merged": False}))
+        self.assertTrue(enabled(event="push", ref="refs/heads/main"))
         for source in (DESKTOP_REPO, CLOUD_REPO):
             self.assertTrue(enabled(payload={"source_repository": source}))
         self.assertFalse(enabled(payload={"source_repository": "unrelated/repository"}))
