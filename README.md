@@ -475,12 +475,12 @@ commercial reset suite do not use this final fixture check. Older Cloud refs wit
 remain supported.
 
 The Cloud integration workflow also runs the encoded-collab cache contracts and cache dashboard
-checks from the requested private Cloud ref. These jobs use disposable PostgreSQL, private Redis
-and S3 fixtures, and four Rust test threads. They start only after the selected image builder and
-shared test-binary gate succeeds, and are skipped when image construction is cancelled or fails, so
-they cannot keep a failed image request running. The Rust runner first builds the ordinary indexing
-library, then runs the selected cache and Worker tests.
-The dashboard job validates Prometheus queries and both CI Compose cache configurations.
+checks from the requested private Cloud ref. Once source and coverage verification succeed, the
+dashboard job validates Prometheus queries and both CI Compose cache configurations while the
+private images build. The selected cache contracts use disposable PostgreSQL, private Redis
+and S3 fixtures, and four Rust test threads. The Rust runner first builds the ordinary indexing
+library, then runs the selected cache and Worker tests. The final integration result includes both
+the source checks and the private image build.
 
 Cloud refs with `script/cache_test_phases.json` must advertise exactly the `cache` and
 `permission` phases, either as schema version 1 or as schema version 2 with an integer

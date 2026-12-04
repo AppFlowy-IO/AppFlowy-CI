@@ -382,11 +382,8 @@ jobs:
 
   cache-observability:
     name: Cache dashboard and CI configuration
-    needs: [verify_test_module_coverage, image_source, image_build_gate]
-    if: >-
-      always() && !cancelled() &&
-      needs.verify_test_module_coverage.outputs.encoded_cache_available == 'true' &&
-      needs.image_build_gate.result == 'success'
+    needs: [verify_test_module_coverage, image_source]
+    if: needs.verify_test_module_coverage.outputs.encoded_cache_available == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -1559,10 +1556,8 @@ jobs:
 
   presentation-contracts:
     name: Presentation contracts (${{ matrix.package }})
-    needs: [verify_test_module_coverage, image_source, image_build_gate]
-    if: >-
-      !cancelled() && needs.verify_test_module_coverage.outputs.presentation_available == 'true' &&
-      needs.image_build_gate.result == 'success'
+    needs: [verify_test_module_coverage, image_source]
+    if: needs.verify_test_module_coverage.outputs.presentation_available == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     strategy:

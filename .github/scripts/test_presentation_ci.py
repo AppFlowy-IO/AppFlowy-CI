@@ -500,6 +500,8 @@ class PresentationWorkflowTest(unittest.TestCase):
 
     def test_four_packages_have_independent_default_feature_builds_and_owned_database(self):
         job = WORKFLOW["jobs"]["presentation-contracts"]
+        self.assertEqual(set(job["needs"]), {"image_source", "verify_test_module_coverage"})
+        self.assertEqual(job["if"], "needs.verify_test_module_coverage.outputs.presentation_available == 'true'")
         self.assertEqual(set(job["strategy"]["matrix"]["package"]), set(runner.POLICIES))
         self.assertFalse(job["strategy"]["fail-fast"])
         self.assertIn("presentation-contracts", WORKFLOW["jobs"]["notify-webhook"]["needs"])
