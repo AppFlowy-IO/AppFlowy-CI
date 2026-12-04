@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import yaml
 
 import private_member_build as member
+from test_pr_cleanup_workflows import evaluate_expression
 
 
 INPUTS = {"source_sha": "a" * 40, "ci_tools_sha": "b" * 40, "request_id": "123-2",
@@ -12,15 +13,52 @@ INPUTS = {"source_sha": "a" * 40, "ci_tools_sha": "b" * 40, "request_id": "123-2
 BUILDER = "c" * 40
 RUN = {"id": 81, "head_sha": BUILDER, "display_title": "CI member tests 123-2 (" + "a" * 40 + ") [PR #45]",
        "event": "workflow_dispatch", "head_branch": "main", "path": f".github/workflows/{member.WORKFLOW}",
-       "status": "completed", "conclusion": "success"}
+       "run_attempt": 1, "status": "completed", "conclusion": "success"}
 ART = {"name": "cloud-member-test-binaries-" + INPUTS["source_sha"], "id": 92, "workflow_run": {"id": 81},
        "expired": False, "size_in_bytes": 128, "digest": "sha256:" + "e" * 64}
 
 
 class PrivateMemberBuildTest(unittest.TestCase):
+    def test_exact_dispatch_waits_for_placeholder_metadata_without_redispatching(self):
+        for placeholder in ({"id": 81}, dict(RUN, display_title=member.WORKFLOW), dict(RUN, run_attempt=0),
+                            dict(RUN, head_sha="0" * 40), dict(RUN, path="")):
+            with self.subTest(placeholder=placeholder):
+                request = Mock(side_effect=[{"workflow_runs": []}, {"workflow_run_id": 81}, placeholder, RUN])
+                self.assertEqual(member.dispatch(INPUTS, request, sleep=lambda _: None), (81, BUILDER))
+                self.assertEqual([call.args[:2] for call in request.call_args_list[2:]],
+                                 [("GET", f"{member.API_ROOT}/runs/81")] * 2)
+
+    def test_existing_title_with_partial_list_record_is_hydrated_without_a_post(self):
+        found = {"display_title": RUN["display_title"], "id": 81}
+        request = Mock(side_effect=[{"workflow_runs": [{"id": 82}, found]}, RUN])
+        self.assertEqual(member.dispatch(INPUTS, request, sleep=lambda _: None), (81, BUILDER))
+        self.assertEqual([call.args[0] for call in request.call_args_list], ["GET", "GET"])
+
+    def test_persistent_invalid_metadata_expires_without_accepting_another_run(self):
+        for field, wrong in (("id", 82), ("display_title", "other request"), ("event", "push"),
+                             ("head_branch", "elsewhere"), ("path", "other.yml"), ("head_sha", ""), ("run_attempt", 0)):
+            with self.subTest(field=field):
+                elapsed = 0
+                def advance(seconds):
+                    nonlocal elapsed
+                    elapsed += seconds
+                def response(method, path, *_):
+                    if "?" in path:
+                        return {"workflow_runs": []}
+                    if method == "POST":
+                        return {"workflow_run_id": 81}
+                    self.assertEqual(path, f"{member.API_ROOT}/runs/81")
+                    return dict(RUN, **{field: wrong})
+                request = Mock(side_effect=response)
+                with self.assertRaisesRegex(ValueError, field):
+                    member.dispatch(INPUTS, request, now=lambda: elapsed, sleep=advance)
+                self.assertEqual(elapsed, 180)
+                self.assertEqual([call.args[0] for call in request.call_args_list].count("POST"), 1)
+
     def test_dispatch_returns_exact_id_with_sha_inputs_even_if_visibility_is_delayed(self):
         unseen = member.GitHubAPIError("GET", "run", status=404)
-        request = Mock(side_effect=[{"workflow_runs": []}, {"workflow_run_id": 81}, unseen, RUN])
+        overloaded = member.GitHubAPIError("GET", "run", status=503)
+        request = Mock(side_effect=[{"workflow_runs": []}, {"workflow_run_id": 81}, unseen, overloaded, RUN])
         self.assertEqual(member.dispatch(INPUTS, request, sleep=lambda _: None), (81, BUILDER))
         post = request.call_args_list[1].args
         self.assertEqual(post, ("POST", f"{member.API_ROOT}/workflows/{member.WORKFLOW}/dispatches",
@@ -38,6 +76,9 @@ class PrivateMemberBuildTest(unittest.TestCase):
         self.assertEqual([call.args[0] for call in lost.call_args_list].count("POST"), 1)
         with self.assertRaisesRegex(ValueError, "Ambiguous"):
             member.dispatch(INPUTS, Mock(return_value={"workflow_runs": [RUN, dict(RUN, id=82)]}))
+        for bad in (0, False, None, "81"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "run ID"):
+                member.dispatch(INPUTS, Mock(return_value={"workflow_runs": [dict(RUN, id=bad)]}))
 
     def test_invalid_pins_and_run_identity_fail_closed(self):
         for key, value in (("source_sha", "main"), ("ci_tools_sha", ""), ("request_id", "123"),
@@ -96,6 +137,21 @@ class PrivateMemberBuildTest(unittest.TestCase):
         self.assertEqual(download["env"]["MEMBER_REQUEST_ID"], "${{ needs.request_member_tests.outputs.request_id }}")
         self.assertNotIn("GH_TOKEN", restore.get("env", {}))
         self.assertLess(job["steps"].index(download), job["steps"].index(restore))
+
+    def test_failed_member_request_stops_enabled_shards_before_checkout(self):
+        job = yaml.safe_load((Path(__file__).resolve().parents[1] / "workflows/cloud_integration_ci.yaml").read_text())["jobs"]["test"]
+        guard = job["steps"][0]
+        self.assertEqual(guard["name"], "Require the shared member compiler request")
+        self.assertIn("exit 1", guard["run"])
+        outputs = dict(run_id="81", builder_sha=BUILDER, request_id="123-2")
+        for enabled, result, data, stops in (
+            (True, "success", outputs, False), (False, "skipped", {}, False),
+            (False, "failure", {}, False), (True, "failure", {}, True),
+            *((True, "success", dict(outputs, **{key: ""}), True) for key in outputs),
+        ):
+            context = {"env": {"CLOUD_MEMBER_PREBUILT": str(enabled).lower()},
+                       "needs": {"request_member_tests": {"result": result, "outputs": data}}}
+            self.assertEqual(bool(evaluate_expression(guard["if"], context)), stops)
 
 
 if __name__ == "__main__":
