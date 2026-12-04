@@ -179,13 +179,22 @@ def find_run(request, title):
 
 
 def check_selection(run, run_id, title, builder_sha, workflow_ref):
-    if (run.get("id") != run_id or run.get("display_title") != title
-            or run.get("head_sha") != builder_sha or not re.fullmatch(r"[0-9a-f]{40}", builder_sha or "")
-            or run.get("event") != "workflow_dispatch" or run.get("head_branch") != workflow_ref
-            or run.get("path") != f".github/workflows/{WORKFLOW}"
-            or run.get("repository", {}).get("full_name") != REPOSITORY
-            or run.get("head_repository", {}).get("full_name") != REPOSITORY):
-        raise BuildProvenanceError("Private build no longer matches the selected workflow, source or request")
+    expected = {"id": run_id, "display_title": title, "event": "workflow_dispatch",
+                "head_branch": workflow_ref, "path": f".github/workflows/{WORKFLOW}"}
+    mismatches = [key for key, value in expected.items() if run.get(key) != value]
+    if (not isinstance(builder_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", builder_sha)
+            or builder_sha == "0" * 40 or run.get("head_sha") != builder_sha):
+        mismatches.append("head_sha")
+    if type(run.get("run_attempt")) is not int or run["run_attempt"] < 1:
+        mismatches.append("run_attempt")
+    if not run.get("status"):
+        mismatches.append("status")
+    for key in ("repository", "head_repository"):
+        if not isinstance(run.get(key), dict) or run[key].get("full_name") != REPOSITORY:
+            mismatches.append(key)
+    if mismatches:
+        raise BuildProvenanceError(f"Private build {run_id} no longer matches the selected request "
+                                   f"in fields: {', '.join(mismatches)}")
 
 
 def wait_for_terminal(run, read, now, wait, started, deadline, *, minimum_attempt=0):
@@ -305,22 +314,34 @@ def request_build(source_sha, request_id, request=None, wait=time.sleep,
                 if type(dispatched_id) is not int or dispatched_id < 1:
                     raise RuntimeError("GitHub did not return the dispatched private build's run ID")
         discovery_deadline = min(deadline, now() + 180)
+        last_mismatch = None
         while run is None and now() < discovery_deadline:
             if dispatched_id is None:
                 run = find_run(lambda method, path: read(path, until=discovery_deadline), title)
             else:
                 try:
-                    run = read(f"{API_ROOT}/runs/{dispatched_id}", until=discovery_deadline)
+                    # GitHub can expose the ID before it fills in the title, workflow
+                    # path, repositories and attempt. Only a verified read owns cleanup.
+                    candidate = read(f"{API_ROOT}/runs/{dispatched_id}", until=discovery_deadline) or {}
+                    check_selection(candidate, dispatched_id, title, workflow_sha or candidate.get("head_sha"),
+                                    image_workflow_ref)
+                    run = candidate
+                except BuildProvenanceError as error:
+                    if last_mismatch is None:
+                        print(f"Waiting for GitHub to populate the dispatched image run. {error}", flush=True)
+                    last_mismatch = error
                 except GitHubAPIError as error:
                     if error.status != 404:
                         raise
             if run is None:
                 wait(min(5, max(0, discovery_deadline - now())))
         if run is None:
+            if dispatched_id is not None:
+                detail = last_mismatch or "run metadata was unavailable"
+                raise ObservationUnavailable(f"Could not verify private image run {dispatched_id} "
+                                             f"within 3 minutes: {detail}")
             raise BuildWaitTimeout("GitHub did not expose the dispatched image build within 3 minutes")
-        if select_manifest:
-            check_selection(run, dispatched_id, title, workflow_sha or run["head_sha"], image_workflow_ref)
-        elif workflow_sha is not None and run.get("head_sha") != workflow_sha:
+        if workflow_sha is not None and run.get("head_sha") != workflow_sha:
             raise BuildProvenanceError("Dispatched image-builder revision differs from the tested Cloud commit")
 
         run_id = int(run["id"])
@@ -361,8 +382,11 @@ def request_build(source_sha, request_id, request=None, wait=time.sleep,
             print(f"image_workflow_ref={image_workflow_ref}", file=output)
             print(f"image_workflow_sha={run['head_sha']}", file=output)
         return run_id
-    except (InterruptedError, BuildWaitTimeout, BuildProvenanceError, ManifestFailed):
-        cancel_owned = True
+    except BuildProvenanceError:
+        cancel_owned = not select_manifest
+        raise
+    except (InterruptedError, BuildWaitTimeout, ManifestFailed):
+        cancel_owned = not select_manifest or run is not None
         raise
     except (GitHubAPIError, ObservationUnavailable):
         if submitted:
@@ -376,11 +400,10 @@ def request_build(source_sha, request_id, request=None, wait=time.sleep,
             try:
                 cleanup_request = request or api_once
                 if select_manifest:
-                    run = (cleanup_request("GET", f"{API_ROOT}/runs/{dispatched_id}") if dispatched_id else None)
-                    if run is not None:
-                        check_selection(run, dispatched_id, title, workflow_sha or run["head_sha"], image_workflow_ref)
-                        # An independent private retry retains this ID and has its own lifecycle.
-                        run = run if run["run_attempt"] == 1 else None
+                    latest = cleanup_request("GET", f"{API_ROOT}/runs/{dispatched_id}")
+                    check_selection(latest, dispatched_id, title, run["head_sha"], image_workflow_ref)
+                    # An independent private retry retains this ID and has its own lifecycle.
+                    run = latest if latest["run_attempt"] == 1 else None
                 else:
                     run = run or find_run(cleanup_request, title)
                 if run is not None and run["status"] != "completed":
