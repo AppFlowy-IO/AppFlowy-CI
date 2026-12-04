@@ -261,9 +261,9 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
 
     def test_matrix_requires_both_phases_without_cancelling_or_combining_their_work(self):
         job = self.jobs["cache-contracts"]
-        self.assertEqual(job["strategy"], {
-            "fail-fast": False,
-            "matrix": {"include": "${{ fromJSON(needs.verify_test_module_coverage.outputs.encoded_cache_matrix) }}"},
+        self.assertIs(job["strategy"]["fail-fast"], False)
+        self.assertEqual(job["strategy"]["matrix"], {
+            "include": "${{ fromJSON(needs.verify_test_module_coverage.outputs.encoded_cache_matrix) }}",
         })
         self.assertEqual(job["env"]["APPFLOWY_CACHE_TEST_PHASE"], "${{ matrix.phase }}")
         self.assertEqual(job["env"]["APPFLOWY_PERMISSION_OWNER_SHARD"], "${{ matrix.shard }}")

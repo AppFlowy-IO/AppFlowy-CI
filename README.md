@@ -424,6 +424,9 @@ On main, `APPFLOWY_PRIVATE_CONTRACTS=enabled` forwards cache recovery, the selec
 shards and presentation acceptance to the private Cloud Premium runner pool. Each public job
 links to its exact private execution and propagates its result. Each execution gets an isolated
 Ubuntu guest and Docker daemon. The source resolver, image waits and coverage check run on GitHub.
+After a Cloud PR merges, its push runs up to two private cache or permission jobs at once.
+All selected shards still run. This leaves more runner capacity available for image builds
+when several merges land close together. Presentation is scheduled separately.
 Clearing the variable sends new contract executions to their GitHub-hosted paths.
 
 The separate **Cache and snapshot recovery** and **Permission contracts** jobs compile on

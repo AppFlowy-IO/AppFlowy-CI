@@ -331,6 +331,13 @@ jobs:
     # that declares permission shards gets one job per shard, each building its own owners.
     strategy:
       fail-fast: false
+      # A burst of merges can fill both build machines with long-running contract VMs.
+      # Limit each merged push before dispatching its private jobs. The largest supported
+      # matrix otherwise has one cache phase and eight permission shards.
+      max-parallel: >-
+        ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.event_type == 'push' &&
+        github.event.client_payload.pr_number && needs.verify_test_module_coverage.outputs.private_contracts == 'true' &&
+        2 || 9 }}
       matrix:
         include: ${{ fromJSON(needs.verify_test_module_coverage.outputs.encoded_cache_matrix) }}
     # Two cold permission builds exhausted 180 minutes while compiling the Cloud graph.
