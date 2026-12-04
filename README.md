@@ -151,15 +151,21 @@ Authentication/permission failures and malformed responses fail promptly. Diagno
 the HTTP status, a bounded redacted message, request ID and rate-limit headers.
 The delays follow [GitHub rate-limit guidance](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#handle-rate-limit-errors-appropriately).
 
-A failed observation never cancels a queued/running private build or dispatches another one. An
-ambiguous dispatch is also never repeated. Reinvoking the same exact request ID/source can reuse
-its correlated build; this is not permission to reuse another run attempt's artifacts. Explicit
-caller cancellation, the overall healthy-wait timeout, or a provenance mismatch still attempts to
-cancel only the correlated build. Exhausted API retries fail the waiter without publishing test
-outputs; an active builder can require later explicit recovery. If no self-hosted runner is
-available, the build remains queued or fails; it never silently moves compilation to a GitHub-hosted
-runner. The integration test matrix and its package-only Rust lanes still run on GitHub-hosted
-runners after the private images and shared Cloud test binaries are ready.
+The public dependency manifest job dispatches the private build and records its run ID, builder
+commit and manifest digest. Presentation tests can use the manifest as soon as it appears.
+**Re-run failed jobs** keeps that successful selection. The image waiter reuses the recorded run
+after verifying the source-specific test archive, images (including AI when built from source)
+and original manifest. If the selected private producer also failed, a public retry of a failed
+attempt requests only the failed private jobs once. A private retry already in progress is observed
+in place. Prior successful private jobs and their artifacts remain available under the same run ID.
+
+Use **Re-run all jobs** on the public workflow if the selected artifacts expired, or if a cancelled
+public attempt owned a private build that still needs restarting. This resolves the source again
+and requests a fresh build and dependency manifest together. A failed API observation preserves
+the build for recovery. Interrupting the original waiter can cancel its owned build.
+Reruns observing a producer selected by an earlier public attempt leave that producer running.
+The integration test matrix and its package-only Rust lanes run on GitHub after the private images
+and shared Cloud test binaries are ready.
 
 The Worker lane selects `-p 'appflowy-worker*'` through Cargo so extracted Worker libraries keep
 their unit tests in the service-backed lane. The quoted package pattern also supports older Cloud
