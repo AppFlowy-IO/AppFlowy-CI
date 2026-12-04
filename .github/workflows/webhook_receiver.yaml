@@ -62,6 +62,7 @@ jobs:
       pr_number: ${{ steps.parse.outputs.pr_number }}
       workflows: ${{ steps.parse.outputs.workflows }}
       dispatch_attempt: ${{ steps.parse.outputs.dispatch_attempt }}
+      validation_sha: ${{ steps.source_pr.outputs.validation_sha }}
       cloud_source_sha: ${{ steps.parse.outputs.cloud_source_sha }}
       cloud_image_run_id: ${{ steps.parse.outputs.cloud_image_run_id }}
       flutter_run_url: ${{ steps.get_run_urls.outputs.flutter_run_url }}
@@ -94,6 +95,7 @@ jobs:
           GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
           SOURCE_REPO: AppFlowy-IO/${{ github.event.action == 'cloud-premium-webhook' && 'AppFlowy-Cloud-Premium' || inputs.source_repo || 'AppFlowy-Premium' }}
           PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
+          PR_REF: ${{ github.event.client_payload.pr_ref || inputs.pr_ref }}
           EVENT_TYPE: ${{ github.event.client_payload.event_type || inputs.event_type }}
         run: python3 -B .github/scripts/webhook_monitor.py --check-source-pr
 
@@ -107,7 +109,7 @@ jobs:
           REQUEST_SOURCE_REPO: ${{ inputs.source_repo || 'AppFlowy-Premium' }}
           EVENT_TYPE: ${{ github.event.client_payload.event_type || inputs.event_type }}
           PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
-          PR_REF: ${{ github.event.client_payload.pr_ref || inputs.pr_ref }}
+          PR_REF: ${{ steps.source_pr.outputs.validation_sha || github.event.client_payload.pr_ref || inputs.pr_ref }}
           WORKFLOWS: ${{ github.event.client_payload.workflows || inputs.workflows }}
           RECEIVER_RUN_ID: ${{ github.run_id }}
           CLOUD_SOURCE_SHA: ${{ github.event.client_payload.cloud_source_sha || inputs.cloud_source_sha }}
@@ -299,6 +301,9 @@ jobs:
               "pr_ref": "${{ steps.parse.outputs.pr_ref }}",
               "event_type": "${{ steps.parse.outputs.event_type }}",
               "execution_id": "${{ steps.parse.outputs.execution_id }}",
+              "parent_run_id": "${{ steps.source_pr.outputs.validation_sha && github.run_id || '' }}",
+              "parent_run_attempt": "${{ steps.source_pr.outputs.validation_sha && github.run_attempt || '' }}",
+              "validation_sha": "${{ steps.source_pr.outputs.validation_sha }}",
               "workflow_type": "backend"
             }
 
@@ -314,6 +319,9 @@ jobs:
               "pr_ref": "${{ steps.parse.outputs.pr_ref }}",
               "event_type": "${{ steps.parse.outputs.event_type }}",
               "execution_id": "${{ steps.parse.outputs.execution_id }}",
+              "parent_run_id": "${{ steps.source_pr.outputs.validation_sha && github.run_id || '' }}",
+              "parent_run_attempt": "${{ steps.source_pr.outputs.validation_sha && github.run_attempt || '' }}",
+              "validation_sha": "${{ steps.source_pr.outputs.validation_sha }}",
               "workflow_type": "frontend"
             }
 
@@ -329,6 +337,9 @@ jobs:
               "pr_ref": "${{ steps.parse.outputs.pr_ref }}",
               "event_type": "${{ steps.parse.outputs.event_type }}",
               "execution_id": "${{ steps.parse.outputs.execution_id }}",
+              "parent_run_id": "${{ steps.source_pr.outputs.validation_sha && github.run_id || '' }}",
+              "parent_run_attempt": "${{ steps.source_pr.outputs.validation_sha && github.run_attempt || '' }}",
+              "validation_sha": "${{ steps.source_pr.outputs.validation_sha }}",
               "workflow_type": "e2e"
             }
 
@@ -344,6 +355,9 @@ jobs:
               "pr_ref": "${{ steps.parse.outputs.pr_ref }}",
               "event_type": "${{ steps.parse.outputs.event_type }}",
               "execution_id": "${{ steps.parse.outputs.execution_id }}",
+              "parent_run_id": "${{ steps.source_pr.outputs.validation_sha && github.run_id || '' }}",
+              "parent_run_attempt": "${{ steps.source_pr.outputs.validation_sha && github.run_attempt || '' }}",
+              "validation_sha": "${{ steps.source_pr.outputs.validation_sha }}",
               "workflow_type": "cloud_docker"
             }
 
@@ -359,6 +373,9 @@ jobs:
               "pr_ref": "${{ steps.parse.outputs.pr_ref }}",
               "event_type": "${{ steps.parse.outputs.event_type }}",
               "execution_id": "${{ steps.parse.outputs.execution_id }}",
+              "parent_run_id": "${{ steps.source_pr.outputs.validation_sha && github.run_id || '' }}",
+              "parent_run_attempt": "${{ steps.source_pr.outputs.validation_sha && github.run_attempt || '' }}",
+              "validation_sha": "${{ steps.source_pr.outputs.validation_sha }}",
               "workflow_type": "rustlint"
             }
 
@@ -376,6 +393,7 @@ jobs:
               "execution_id": "${{ steps.parse.outputs.execution_id }}",
               "parent_run_id": "${{ github.run_id }}",
               "parent_run_attempt": "${{ github.run_attempt }}",
+              "validation_sha": "${{ steps.source_pr.outputs.validation_sha }}",
               "workflow_type": "integration"
             }
 
@@ -391,6 +409,9 @@ jobs:
               "pr_ref": "${{ steps.parse.outputs.pr_ref }}",
               "event_type": "${{ steps.parse.outputs.event_type }}",
               "execution_id": "${{ steps.parse.outputs.execution_id }}",
+              "parent_run_id": "${{ steps.source_pr.outputs.validation_sha && github.run_id || '' }}",
+              "parent_run_attempt": "${{ steps.source_pr.outputs.validation_sha && github.run_attempt || '' }}",
+              "validation_sha": "${{ steps.source_pr.outputs.validation_sha }}",
               "workflow_type": "commercial"
             }
 
@@ -403,6 +424,7 @@ jobs:
           SOURCE_REPO: AppFlowy-IO/${{ steps.parse.outputs.source_repo }}
           PR_NUMBER: ${{ steps.parse.outputs.pr_number }}
           EVENT_TYPE: ${{ steps.parse.outputs.event_type }}
+          VALIDATION_SHA: ${{ steps.source_pr.outputs.validation_sha }}
           DISPATCH_STARTED: ${{ steps.parse.outputs.dispatch_started }}
           DISPATCH_ATTEMPT: ${{ steps.parse.outputs.dispatch_attempt }}
         run: python3 -B .github/scripts/webhook_monitor.py --find-children
@@ -684,6 +706,7 @@ jobs:
           RUN_URLS: ${{ toJSON(needs.dispatch-workflows.outputs) }}
           EVENT_TYPE: ${{ needs.dispatch-workflows.outputs.event_type }}
           DISPATCH_ATTEMPT: ${{ needs.dispatch-workflows.outputs.dispatch_attempt }}
+          VALIDATION_SHA: ${{ needs.dispatch-workflows.outputs.validation_sha }}
         run: python3 -B .github/scripts/webhook_monitor.py
 
       - name: Auto-approve PR if all tests pass

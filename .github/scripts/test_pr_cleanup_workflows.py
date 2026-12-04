@@ -177,6 +177,28 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
         })
         self.assertIn("parent=801-2]", title)
 
+    def test_cloud_dispatch_preserves_the_verified_revision_in_every_peer(self):
+        sha = "a" * 40
+        receiver = self.workflows["webhook_receiver.yaml"]["jobs"]["dispatch-workflows"]
+        parser = next(step for step in receiver["steps"] if step.get("id") == "parse")
+        self.assertIn("steps.source_pr.outputs.validation_sha ||", parser["env"]["PR_REF"])
+        names = ("backend", "frontend", "e2e", "cloud_docker", "rustlint", "integration", "commercial")
+        paths = ("cloud_backend_ci.yaml", "cloud_frontend_ci.yaml", "cloud_e2e_ci.yaml",
+                 "cloud_docker_ci.yaml", "cloud_rustlint_ci.yaml", "cloud_integration_ci.yaml",
+                 "cloud_commercial_integration_ci.yaml")
+        for name, workflow in zip(names, paths):
+            trigger = next(step for step in receiver["steps"] if f'"workflow_type": "{name}"'
+                           in step.get("with", {}).get("client-payload", ""))
+            args = json.loads(trigger["with"]["client-payload"])
+            self.assertEqual(args["validation_sha"], "${{ steps.source_pr.outputs.validation_sha }}")
+            self.assertEqual(args["pr_ref"], "${{ steps.parse.outputs.pr_ref }}")
+            self.assertIn("github.run_id", args["parent_run_id"])
+            self.assertIn("github.run_attempt", args["parent_run_attempt"])
+            title = self.assert_identity(workflow, CLOUD_REPO, 41, payload={
+                "event_type": "pr_sync", "pr_number": "41", "parent_run_id": "801",
+                "parent_run_attempt": "2", "validation_sha": sha, "pr_ref": sha})
+            self.assertIn(f"parent=801-2] [validation={sha}]", title)
+
     def test_receiver_titles_cover_both_sources_and_preserve_main_pushes(self):
         for source, action in ((DESKTOP_REPO, "private-repo-webhook"),
                                (CLOUD_REPO, "cloud-premium-webhook")):

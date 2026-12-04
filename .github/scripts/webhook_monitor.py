@@ -8,7 +8,8 @@ import sys
 import time
 
 from ci_run_lifecycle import (
-    ACTIVE, CHILD_WORKFLOWS, CI_REPO, CLIENT_REPO, CLOUD_REPO, dispatched_since, identity, pr_is_merged,
+    ACTIVE, CHILD_WORKFLOWS, CI_REPO, CLIENT_REPO, CLOUD_REPO, dispatched_since, identity,
+    is_merged, validation_sha,
 )
 from request_image_build import GitHubAPIError, ObservationUnavailable, api, api_once, read_with_retry
 
@@ -17,23 +18,36 @@ CONCLUSIONS = {"success", "failure", "cancelled", "timed_out", "action_required"
                "skipped", "stale", "startup_failure"}
 
 
-def merged_before_dispatch(source, number, event, request=api):
+def source_pr(source, number, event, ref, request=api):
     if event not in {"pr_opened", "pr_sync"}:
-        return False
+        return False, ""
     if source not in {CLIENT_REPO, CLOUD_REPO} or not re.fullmatch(r"[1-9][0-9]*", number):
         raise ValueError("A PR validation request needs a supported source and positive PR number")
-    return pr_is_merged(source, int(number), request)
+    pr = request("GET", f"repos/{source}/pulls/{number}")
+    if is_merged(pr):
+        return True, ""
+    if source == CLOUD_REPO and pr.get("state") == "open" and ref:
+        head = pr["head"]
+        sha, branch = head["sha"], head["ref"]
+        if not re.fullmatch(r"[0-9a-f]{40}", sha) or sha == "0" * 40:
+            raise ValueError("GitHub did not return an immutable Cloud PR head")
+        # Preserve manual requests for another ref. Only this PR's actual head can
+        # authorize cancellation of its siblings.
+        if ref in {sha, branch, f"refs/heads/{branch}", f"refs/pull/{number}/head"}:
+            return False, sha
+    return False, ""
 
 
-def matches_request(run, name, source, pr, event, parent):
+def matches_request(run, name, source, pr, event, parent, revision=""):
     expected_pr = int(pr) if pr and event in {"pr_opened", "pr_sync"} else None
-    expected_parent = parent if name == "integration" else None
+    expected_parent = parent if name == "integration" or revision else None
     return (isinstance(run, dict) and run.get("event") == "repository_dispatch"
             and run.get("path") == f".github/workflows/{CHILD_WORKFLOWS[name]}"
-            and identity(run) == (source, expected_pr, expected_parent))
+            and identity(run) == (source, expected_pr, expected_parent)
+            and (not revision or validation_sha(run) == revision))
 
 
-def discover_runs(names, source, pr, event, parent, started, *, request=None,
+def discover_runs(names, source, pr, event, parent, started, *, revision="", request=None,
                   wait=time.sleep, now=time.monotonic, wall_time=time.time, timeout=180):
     # The list endpoint returns all requested workflows together. Use the dispatch
     # step's actual start so queued webhook runs do not select older children.
@@ -50,7 +64,7 @@ def discover_runs(names, source, pr, event, parent, started, *, request=None,
         try:
             for run in dispatched_since(started, read):
                 name = paths.get(run.get("path"))
-                if name and matches_request(run, name, source, pr, event, parent):
+                if name and matches_request(run, name, source, pr, event, parent, revision):
                     candidates[name].add(run["id"])
         except (GitHubAPIError, ObservationUnavailable) as error:
             print(f"Child run discovery unavailable: {error}", flush=True)
@@ -85,7 +99,7 @@ def requested_runs(workflows, urls):
     return runs
 
 
-def observe_children(runs, source, pr, event, parent, *, request=api_once,
+def observe_children(runs, source, pr, event, parent, *, revision="", request=api_once,
                      wait=time.sleep, now=time.monotonic, wall_time=time.time, timeout=7200):
     if source not in {CLIENT_REPO, CLOUD_REPO} or not re.fullmatch(r"[1-9][0-9]*", pr):
         raise ValueError("Expected a supported source repository and positive PR number")
@@ -110,7 +124,7 @@ def observe_children(runs, source, pr, event, parent, *, request=api_once,
                 run_id = runs[name]
                 path = f"repos/{CI_REPO}/actions/runs/{run_id}"
                 run = request("GET", path, timeout=min(30, remaining()))
-                if (not matches_request(run, name, source, pr, event, parent)
+                if (not matches_request(run, name, source, pr, event, parent, revision)
                         or run.get("id") != run_id):
                     raise ValueError(f"Linked {name} run {run_id} does not match this webhook")
                 status, attempt = run.get("status"), run.get("run_attempt")
@@ -143,17 +157,19 @@ def observe_children(runs, source, pr, event, parent, *, request=api_once,
 def main():
     source, pr, event = os.environ["SOURCE_REPO"], os.environ["PR_NUMBER"], os.environ["EVENT_TYPE"]
     if sys.argv[1:] == ["--check-source-pr"]:
-        merged = merged_before_dispatch(source, pr, event)
+        merged, sha = source_pr(source, pr, event, os.environ.get("PR_REF", ""))
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print(f"merged={'true' if merged else 'false'}", file=output)
+            print(f"validation_sha={sha}", file=output)
         if merged:
             print(f"Skipping dispatch for merged {source} PR #{pr}")
         return
     workflows = os.environ["WORKFLOWS"]
+    revision = os.environ.get("VALIDATION_SHA", "")
     parent = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["DISPATCH_ATTEMPT"])
     if sys.argv[1:] == ["--find-children"]:
         found = discover_runs([name.strip() for name in workflows.split(",")], source, pr, event,
-                              parent, os.environ["DISPATCH_STARTED"])
+                              parent, os.environ["DISPATCH_STARTED"], revision=revision)
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             for name, run_id in found.items():
                 url = f"https://github.com/{CI_REPO}/actions/runs/{run_id}"
@@ -162,7 +178,7 @@ def main():
         return
     runs = requested_runs(workflows, json.loads(os.environ["RUN_URLS"]))
     try:
-        passed = observe_children(runs, source, pr, event, parent)
+        passed = observe_children(runs, source, pr, event, parent, revision=revision)
     except TimeoutError:
         with open(os.environ["GITHUB_ENV"], "a") as output:
             print("webhook_observation_timed_out=true", file=output)
