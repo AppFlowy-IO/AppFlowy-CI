@@ -784,7 +784,8 @@ class ManifestFailureTests(unittest.TestCase):
         self.owner["display_title"] = self.owner["display_title"].replace("] Example", f"] [validation={self.sha}] Example")
         self.api.parents[90, 1] = self.owner
         self.api.current[90] = self.owner
-        self.api.current[80] = dict(run(80, workflow="webhook_receiver.yaml"), head_branch="main")
+        self.api.parents[80, 1] = self.api.current[80] = dict(run(80, workflow="webhook_receiver.yaml"),
+                                                             head_branch="main", run_started_at="2026-12-04T09:00:10Z")
         self.api.prs[lifecycle.CLOUD_REPO, 123] = {"state": "open", "head": {"sha": self.sha}}
         self.image = dict(image(1, 90, pr_number=123), head_branch="main")
         self.member = {**self.image, "id": 2, "path": ".github/workflows/build_ci_member_tests.yml",
@@ -892,6 +893,31 @@ class ManifestFailureTests(unittest.TestCase):
         self.api.current[91] = dict(commercial, run_attempt=2, status="in_progress")
         with redirect_stdout(io.StringIO()):
             self.assertEqual(lifecycle.cleanup(self.request, apply=True), [])
+
+    def test_failed_commercial_sibling_releases_its_late_queued_private_image(self):
+        commercial = dict(self.owner, id=91, status="completed", conclusion="failure",
+                          path=".github/workflows/cloud_commercial_integration_ci.yaml")
+        self.api.parents[91, 1] = self.api.current[91] = commercial
+        different = dict(commercial, id=92, display_title=commercial["display_title"].replace("parent=80-1", "parent=81-1"))
+        self.api.parents[92, 1] = self.api.current[92] = different
+        self.api.parents[81, 1] = {**self.api.current[80], "id": 81}
+        producer = dict(self.image, display_title=f"CI images 91-1 [{self.sha}] [PR #123]")
+        self.api.runs[lifecycle.CLOUD_REPO] = [
+            producer, dict(producer, id=2, display_title=f"CI images 92-1 [{self.sha}] [PR #123]"),
+            dict(producer, id=3, run_attempt=2), dict(producer, id=4, display_title=f"CI images 91-2 [{self.sha}] [PR #123]"),
+        ]
+        self.assertEqual(self.stop(), [(lifecycle.CLOUD_REPO, 1)])
+        self.owner.update(status="completed", conclusion="failure")
+        self.failed_runs = [self.owner]
+        # Do not enumerate an unrelated manually retried commercial public owner in this fixture.
+        self.api.parents[91, 2] = dict(commercial, run_attempt=2, status="in_progress", conclusion=None)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(lifecycle.cleanup(self.request, apply=True, peers=self.peers), [(lifecycle.CLOUD_REPO, 1)])
+        self.api.current[91] = self.api.parents[91, 2]
+        self.assertEqual(self.stop(), [])
+        self.api.current[91] = commercial
+        self.api.current[80] = dict(self.api.current[80], run_attempt=2)
+        self.assertEqual(self.stop(), [])
 
     def test_terminal_sweep_discovers_late_public_peer_and_native_check_by_exact_validation(self):
         self.owner.update(status="completed", conclusion="failure")

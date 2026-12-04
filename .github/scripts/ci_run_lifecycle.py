@@ -345,7 +345,26 @@ def native_manifest_check(run, owner, request):
     return native_pr_number(run, request, base_repo=CLOUD_REPO) == pr
 
 
-def cancel_manifest_target(run, owner, request, *, apply, native=False, reason="dependency manifest failed"):
+def commercial_owner(run, load_owner):
+    """Resolve only a first-attempt commercial private producer to its exact public dispatch."""
+    parent = private_requester(run)
+    if (not parent or parent[0] != CHILD_WORKFLOWS["commercial"] or parent[1][1] != 1
+            or run.get("run_attempt") != 1 or run.get("head_branch") != "main"):
+        return None
+    public = load_owner(*parent[1])
+    if (validation_sha(public) and public.get("path") == ".github/workflows/cloud_commercial_integration_ci.yaml"
+            and (public.get("id"), public.get("run_attempt")) == parent[1]
+            and private_validation_child(run, public)):
+        return public
+    return None
+
+
+def commercial_sibling(gate, commercial):
+    return (commercial is not None and gate["run_attempt"] == 1
+            and validation_sha(gate) == validation_sha(commercial) and identity(gate) == identity(commercial))
+
+
+def cancel_manifest_target(run, owner, request, *, apply, native=False, gate=None, reason="dependency manifest failed"):
     """Re-read the actual target, public attempt and (for native checks) open source PR before POST."""
     def eligible(target):
         return (native_manifest_check(target, owner, request) if native
@@ -364,6 +383,8 @@ def cancel_manifest_target(run, owner, request, *, apply, native=False, reason="
         pr = request("GET", f"repos/{CLOUD_REPO}/pulls/{number}")
         if pr.get("state") != "open" or (pr.get("head") or {}).get("sha") != validation_sha(owner):
             return False
+    if native or gate:
+        number = identity(owner)[1]
         receiver_id, receiver_attempt = identity(owner)[2]
         receiver = request("GET", f"repos/{CI_REPO}/actions/runs/{receiver_id}")
         if ((receiver.get("id"), receiver.get("run_attempt")) != (receiver_id, receiver_attempt)
@@ -375,14 +396,17 @@ def cancel_manifest_target(run, owner, request, *, apply, native=False, reason="
         current_owner = request("GET", f"repos/{CI_REPO}/actions/runs/{owner['id']}")
         if not same_validation_attempt(owner, current_owner):
             return False
+        if gate and not same_validation_attempt(gate, request("GET", f"repos/{CI_REPO}/actions/runs/{gate['id']}")):
+            return False
         try:
             request("POST", private_path + "/cancel")
         except ApiError:
             if request("GET", private_path).get("status") == "completed":
                 return False
             raise
+    lineage = gate or owner
     print(f"{'Cancel' if apply else 'Would cancel'} {CLOUD_REPO} run {run['id']}: "
-          f"{reason} in public attempt {owner['id']}-{owner['run_attempt']}", flush=True)
+          f"{reason} in public attempt {lineage['id']}-{lineage['run_attempt']}", flush=True)
     return True
 
 
@@ -407,8 +431,18 @@ def stop_failed_manifest(run_id, attempt, source_sha, request=api, *, apply=Fals
         errors.append(str(error))
     # This job usually runs before the image builder leaves the queue. The periodic
     # sweeper covers children that GitHub makes visible after this pass.
+    @cache
+    def load_owner(public_id, public_attempt):
+        return request("GET", f"repos/{CI_REPO}/actions/runs/{public_id}/attempts/{public_attempt}")
+
     for run in active_runs(CLOUD_REPO, request):
         try:
+            if source_sha in (run.get("display_title") or ""):
+                commercial = commercial_owner(run, load_owner)
+                if commercial_sibling(owner, commercial):
+                    if cancel_manifest_target(run, commercial, request, apply=apply, gate=owner):
+                        planned.append((CLOUD_REPO, run["id"]))
+                    continue
             if cancel_manifest_target(run, owner, request, apply=apply, native=run.get("event") == "pull_request"):
                 planned.append((CLOUD_REPO, run["id"]))
         except (ApiError, subprocess.TimeoutExpired) as error:
@@ -553,15 +587,23 @@ def cleanup(request=api, *, apply=False, peers=public_manifest_peers):
               and r.get("created_at") and r.get("head_sha") and len(r.get("pull_requests") or []) == 1
               and Path(r["path"]).name not in SOURCE_COORDINATORS]
     peer_sources = {}
+    commercial_builds = []
     try:
         for r in runs:
             sha = validation_sha(r)
-            if sha and Path(r["path"]).name in (CHILD_WORKFLOWS["rustlint"], CHILD_WORKFLOWS["commercial"]):
+            if sha and not cloud_integration(r):
                 number, parent = identity(r)[1:]
                 receiver = parent_run(*parent)
                 if receiver.get("run_started_at"):
                     peer_sources[number, parent, sha] = receiver["run_started_at"]
-        starts = [r["created_at"] for r in native] + list(peer_sources.values())
+        for r in private_runs:
+            if (CLOUD_REPO, r["id"]) not in planned:
+                commercial = commercial_owner(r, parent_run)
+                if commercial and commercial.get("created_at"):
+                    commercial_builds.append((r, commercial))
+        # The sibling commercial workflow may have started after integration.
+        commercial_starts = [parent_run(*identity(c)[2]).get("run_started_at") for _, c in commercial_builds]
+        starts = [r["created_at"] for r in native] + list(peer_sources.values()) + [s for s in commercial_starts if s]
         if starts:
             path = f"repos/{CI_REPO}/actions/workflows/{INTEGRATION_WORKFLOW}/runs"
             query = urlencode({"event": "repository_dispatch", "status": "failure",
@@ -575,7 +617,8 @@ def cleanup(request=api, *, apply=False, peers=public_manifest_peers):
                     number, parent = identity(owner)[1:]
                     has_peer = (number, parent, sha) in peer_sources
                     candidates = [r for r in native if native_manifest_check(r, owner, request)]
-                    if not (has_peer or candidates) or not manifest_failure((owner["id"], owner["run_attempt"])):
+                    builds = [(r, c) for r, c in commercial_builds if commercial_sibling(owner, c)]
+                    if not (has_peer or candidates or builds) or not manifest_failure((owner["id"], owner["run_attempt"])):
                         continue
                     if has_peer:
                         planned.extend(peers(owner, request, apply=apply, wait_for_dispatch=False))
@@ -583,6 +626,10 @@ def cleanup(request=api, *, apply=False, peers=public_manifest_peers):
                         if cancel_manifest_target(run, owner, request, apply=apply, native=True):
                             planned.append((CLOUD_REPO, run["id"]))
                             native.remove(run)
+                    for run, commercial in builds:
+                        if cancel_manifest_target(run, commercial, request, apply=apply, gate=owner):
+                            planned.append((CLOUD_REPO, run["id"]))
+                            commercial_builds.remove((run, commercial))
                 if len(failed_runs) < 100:
                     break
     except (ApiError, subprocess.TimeoutExpired) as error:
