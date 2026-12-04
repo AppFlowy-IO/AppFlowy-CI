@@ -1,48 +1,18 @@
-name: AppFlowy-Cloud Integration Tests
-run-name: >-
-  [ci-v2 source=${{ github.event_name == 'pull_request' && github.repository || 'AppFlowy-IO/AppFlowy-Cloud-Premium' }}
-  pr=${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'workflow_dispatch' && inputs.pr_number || (github.event.client_payload.event_type == 'pr_opened' || github.event.client_payload.event_type == 'pr_sync') && github.event.client_payload.pr_number || 'none' }}
-  parent=${{ github.event.client_payload.parent_run_id && format('{0}-{1}', github.event.client_payload.parent_run_id, github.event.client_payload.parent_run_attempt) || 'none' }}]
-  ${{ github.workflow }}
-
-on:
-  repository_dispatch:
-    types: [cloud-premium-integration-ci]
+name: Validate production member compiler and four Cloud consumers
+run-name: Validate production member dispatch and four consumers
+'on':
   workflow_dispatch:
     inputs:
-      pr_ref:
-        description: Branch or commit to test (e.g. refs/pull/123/head)
+      image_run_id:
+        description: Approved private producer from the original public image request
+        type: string
         required: true
-        type: string
-      pr_number:
-        description: PR number (optional, for concurrency grouping)
-        required: false
-        type: string
-      execution_id:
-        description: Execution identifier (optional, forwarded to webhook)
-        required: false
-        type: string
-      image_workflow_ref:
-        description: Cloud image-builder branch or tag (non-main must match pr_ref's commit)
-        required: false
-        type: string
-        default: main
-      shared_member_tests:
-        description: Use the private shared library compiler for this run on main
-        required: false
-        type: boolean
-        default: false
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' && format('manual-{0}', github.ref) || github.event.client_payload.event_type == 'push' && 'push' || 'validation' }}-${{ github.event.client_payload.pr_number || inputs.pr_number || github.run_id }}
-  cancel-in-progress: true
-
+permissions:
+  contents: read
 env:
   LOCALHOST_URL: http://localhost
   LOCALHOST_WS: ws://localhost/ws/v1
   LOCALHOST_WS_V2: ws://localhost/ws/v2
-  # Root MCP integration tests run on the Actions runner and call the
-  # standalone appflowy_mcp service exposed by docker-compose-ci.yml.
   APPFLOWY_MCP_TEST_BASE_URL: http://localhost:8002
   APPFLOWY_REDIS_URI: redis://redis:6379
   APPFLOWY_AI_REDIS_URL: redis://redis:6379
@@ -50,1843 +20,532 @@ env:
   POSTGRES_PASSWORD: password
   DATABASE_URL: postgres://postgres:password@localhost:5432/postgres
   SQLX_OFFLINE: true
-  RUST_TOOLCHAIN: "1.98.1"
+  RUST_TOOLCHAIN: 1.98.1
   CLOUD_TEST_FEATURES: ai-test-enabled,sync-v2,ci-test
-  # Speed up crate downloads with sparse registry
   CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
-  # Faster for git dependencies
   CARGO_NET_GIT_FETCH_WITH_CLI: true
-  # Disable incremental compilation in CI (faster clean builds)
-  CARGO_INCREMENTAL: "0"
-  # Integration tests do not need debugger symbols. Keeping them out of test
-  # artifacts substantially lowers the peak target/ size on GitHub runners.
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  CARGO_PROFILE_TEST_DEBUG: "0"
-
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CI_TOOLS_SHA: ffb3a1bbf47ddde4fb1f4c7ee94c71984114b185
 jobs:
-  image_source:
-    name: Resolve Cloud source
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      sha: ${{ steps.source.outputs.sha }}
-      ref: ${{ steps.source.outputs.ref }}
-      rust_toolchain: ${{ steps.toolchain.outputs.rust_toolchain }}
-      ai_available: ${{ steps.ai.outputs.enabled }}
-    steps:
-      - name: Checkout requested Cloud ref
-        uses: actions/checkout@v4
-        with:
-          repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          ref: ${{ github.event.client_payload.pr_ref || inputs.pr_ref }}
-          persist-credentials: false
-      - name: Pin the source commit
-        id: source
-        env:
-          SOURCE_REF: ${{ github.event.client_payload.pr_ref || inputs.pr_ref }}
-        run: |
-          source_sha="$(git rev-parse --verify HEAD)"
-          printf 'sha=%s\n' "$source_sha" >> "$GITHUB_OUTPUT"
-          # Do not allow a malformed ref to inject another job output.
-          [[ -n "$SOURCE_REF" && "$SOURCE_REF" != *$'\n'* && "$SOURCE_REF" != *$'\r'* ]]
-          printf 'ref=%s\n' "$SOURCE_REF" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout source resolution tools
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ github.repository }}
-          ref: ${{ github.sha }}
-          path: ci-tools
-          persist-credentials: false
-      - name: Resolve the source Rust toolchain
-        id: toolchain
-        run: |
-          python3 ci-tools/.github/scripts/source_rust_toolchain.py \
-            --source . --fallback "$RUST_TOOLCHAIN" --github-output "$GITHUB_OUTPUT"
-
-      - name: Detect the merged AI service
-        id: ai
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Cloud refs that carry services/appflowy-ai build the AI image from source together
-          # with the other images; older refs keep the last standalone AI release.
-          if [[ -f services/appflowy-ai/Dockerfile ]]; then
-            echo 'enabled=true' >> "$GITHUB_OUTPUT"
-          else
-            echo '::notice::This Cloud ref predates the merged AI service; using the standalone AI image.'
-            echo 'enabled=false' >> "$GITHUB_OUTPUT"
-          fi
-
-  published_images:
-    name: Wait for the private dependency manifest
-    needs: image_source
+  verify:
+    name: Verify the original public request and private image producer
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 8
     outputs:
-      run_id: ${{ steps.images.outputs.run_id }}
-      artifact: ${{ steps.images.outputs.artifact }}
+      source: ${{ steps.receipt.outputs.source }}
+      image_run_id: ${{ steps.receipt.outputs.image_run_id }}
+      manifest: ${{ steps.receipt.outputs.manifest }}
+      lock_receipt: ${{ steps.receipt.outputs.lock_receipt }}
+      rust_toolchain: ${{ steps.toolchain.outputs.rust_toolchain }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - id: images
-        env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number || '' }}
-          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
-        run: python3 -B .github/scripts/private_image_lock.py
-
-  request_member_tests:
-    name: Request shared library test binaries
-    needs: image_source
-    # The private compiler accepts tools from CI main. Manual workflow branches and
-    # image-builder validation refs keep their original local compilation path.
-    if: >-
-      github.ref == 'refs/heads/main' &&
-      (github.event_name != 'workflow_dispatch' || inputs.image_workflow_ref == 'main') &&
-      (vars.CLOUD_SHARED_MEMBER_TESTS == 'true' || (github.event_name == 'workflow_dispatch' && inputs.shared_member_tests))
-    runs-on: ubuntu-latest
-    timeout-minutes: 6
+    - name: Checkout trusted production CI tools
+      uses: actions/checkout@v4
+      with:
+        ref: ffb3a1bbf47ddde4fb1f4c7ee94c71984114b185
+        path: ci-tools
+        persist-credentials: false
+    - name: Checkout isolated image receipt verifier
+      uses: actions/checkout@v4
+      with:
+        ref: ${{ github.sha }}
+        path: canary-tools
+        sparse-checkout: .github/scripts/verify_member_canary_images.py
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
+    - id: receipt
+      name: Verify both workflow identities and their artifacts
+      env:
+        GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+        IMAGE_RUN_ID: ${{ inputs.image_run_id }}
+      run: python3 -I -B canary-tools/.github/scripts/verify_member_canary_images.py identify
+    - name: Checkout Private Repo
+      uses: actions/checkout@v4
+      with:
+        repository: AppFlowy-IO/AppFlowy-Cloud-Premium
+        token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+        persist-credentials: false
+        ref: ${{ steps.receipt.outputs.source }}
+        path: source
+    - name: Resolve the source-pinned Rust compiler
+      id: toolchain
+      run: |-
+        test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+        python3 -B ci-tools/.github/scripts/source_rust_toolchain.py --source source --fallback "$RUST_TOOLCHAIN" --github-output "$GITHUB_OUTPUT"
+      env:
+        SOURCE_SHA: ${{ steps.receipt.outputs.source }}
+  compiler:
+    name: Dispatch the private compiler using production CI tools
+    runs-on: ubuntu-24.04
+    needs: verify
+    timeout-minutes: 345
     outputs:
+      request_id: ${{ steps.compiler.outputs.request_id }}
       run_id: ${{ steps.compiler.outputs.run_id }}
       builder_sha: ${{ steps.compiler.outputs.builder_sha }}
-      request_id: ${{ steps.compiler.outputs.request_id }}
+      lock_receipt: ${{ steps.images.outputs.lock_receipt }}
+      image_receipts: ${{ steps.images.outputs.image_receipts }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Dispatch the private member compiler
-        id: compiler
-        env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
-          CI_TOOLS_SHA: ${{ github.sha }}
-          RUST_TOOLCHAIN: ${{ needs.image_source.outputs.rust_toolchain }}
-          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number || '' }}
-        run: python3 -B .github/scripts/private_member_build.py dispatch
-
-  build_self_hosted:
-    name: Wait for self-hosted images and Cloud test binaries
-    needs: image_source
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      run_id: ${{ steps.images.outputs.run_id }}
-    steps:
-      - name: Checkout CI tools
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Request one private build and wait for its artifacts
-        id: images
-        env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
-          RUST_TOOLCHAIN: ${{ needs.image_source.outputs.rust_toolchain }}
-          CI_TOOLS_SHA: ${{ github.sha }}
-          LOCK_PUBLISHED_IMAGES: 'true'
-          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number || '' }}
-          IMAGE_WORKFLOW_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.image_workflow_ref || 'main' }}
-        run: python3 .github/scripts/request_image_build.py
-
-  # The matrices below select test modules and standalone targets through
-  # explicit allow-lists (or the deliberate wildcard target lane). Their
-  # failure mode is silence: a new test nobody adds simply never runs. This
-  # job fails naming any test-bearing module or target missing from the matrix.
-  verify_test_module_coverage:
-    name: Verify test module coverage
-    needs: image_source
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      private_contracts: ${{ github.ref == 'refs/heads/main' && vars.APPFLOWY_PRIVATE_CONTRACTS == 'enabled' && 'true' || 'false' }}
-      encoded_cache_available: ${{ steps.encoded_cache.outputs.enabled }}
-      run_cache: ${{ steps.plan.outputs.cache }}
-      encoded_cache_matrix: ${{ steps.plan.outputs.matrix }}
-      share_permission_owners: ${{ steps.plan.outputs.share }}
-      run_presentation: ${{ steps.plan.outputs.presentation }}
-      presentation_images: ${{ steps.presentation.outputs.images }}
-      presentation_available: ${{ steps.presentation.outputs.enabled }}
-    steps:
-      - name: Checkout CI Repo
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          path: appflowy-ci
-
-      - name: Checkout Private Repo
-        uses: actions/checkout@v4
-        with:
-          repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          ref: ${{ needs.image_source.outputs.sha }}
-          path: appflowy-cloud-premium
-          persist-credentials: false
-
-      - name: Record Cloud test source
-        working-directory: appflowy-cloud-premium
-        run: printf 'AF_TEST_SOURCE_SHA=%s\n' "$(git rev-parse HEAD)"
-
-      - name: Detect encoded cache suite
-        id: encoded_cache
-        working-directory: appflowy-cloud-premium
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          scripts = (
-              'script/test_encoded_cache.sh',
-              'script/test_encoded_cache_dashboard.py',
-              'script/test_encoded_cache_compose.py',
-          )
-          present = sum(Path(script).is_file() for script in scripts)
-          manifest_path = Path('script/cache_test_phases.json')
-          if 0 < present < len(scripts) or (present == 0 and manifest_path.exists()):
-              raise SystemExit('::error::Incomplete encoded cache suite; all three test scripts are required.')
-
-          # Older refs do not understand phase selection: run their combined gate once.
-          phases = ['all']
-          # Schema 2 also splits the permission phase into owner shards; 0 keeps one job.
-          shards = 0
-          if manifest_path.exists():
-              manifest = json.loads(manifest_path.read_text())
-              legacy = {'schema_version': 1, 'phases': ['cache', 'permission']}
-              sharded = (isinstance(manifest, dict)
-                         and set(manifest) == {'schema_version', 'phases', 'permission_shards'}
-                         and type(manifest['schema_version']) is int
-                         and manifest['schema_version'] == 2
-                         and manifest['phases'] == ['cache', 'permission']
-                         and type(manifest['permission_shards']) is int
-                         and 2 <= manifest['permission_shards'] <= 8)
-              if not sharded and (manifest != legacy or not isinstance(manifest, dict)
-                                  or type(manifest.get('schema_version')) is not int):
-                  raise SystemExit('::error::Unsupported cache test phase manifest; expected schema 1 with cache and permission, or schema 2 that adds permission_shards from 2 to 8.')
-              phases = manifest['phases']
-              shards = manifest['permission_shards'] if sharded else 0
-          if present == 0:
-              print('::notice::This Cloud ref predates the encoded cache suite; skipping its jobs.')
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              output.write(f'enabled={str(present == len(scripts)).lower()}\n')
-              output.write(f'phases={json.dumps(phases, separators=(",", ":"))}\n')
-              output.write(f'permission_shards={shards}\n')
-          PY
-
-      - name: Detect presentation acceptance capability
-        id: presentation
-        working-directory: appflowy-cloud-premium
-        shell: bash
-        run: |
-          set -euo pipefail
-          files=(libs/appflowy-presentation/Cargo.toml tests/presentation_acceptance.rs
-            script/test_presentation_acceptance.py script/test_presentation_gateway_contract.py)
-          present=0
-          for file in "${files[@]}"; do
-            if [[ -f "$file" ]]; then present=$((present + 1)); fi
-          done
-          if (( present == 0 )); then
-            echo '::notice::This source predates presentation acceptance.'
-            echo 'enabled=false' >> "$GITHUB_OUTPUT"
-          elif (( present == ${#files[@]} )); then
-            echo 'enabled=true' >> "$GITHUB_OUTPUT"
-            if [[ -f script/presentation_service_images.py ]]; then echo 'images=true' >> "$GITHUB_OUTPUT"; fi
-          else
-            echo '::error::Incomplete presentation acceptance suite; all owned entrypoints are required.'
-            exit 1
-          fi
-
-      - name: Select native contracts for the private source changes
-        id: plan
-        working-directory: appflowy-cloud-premium
-        env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          AVAILABLE_PHASES: ${{ steps.encoded_cache.outputs.phases }}
-          PERMISSION_SHARDS: ${{ steps.encoded_cache.outputs.permission_shards }}
-          SOURCE_EVENT: ${{ github.event.client_payload.event_type }}
-          SOURCE_PR: ${{ github.event.client_payload.pr_number }}
-          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
-        run: python3 -I -B ../appflowy-ci/.github/scripts/native_contract_plan.py
-
-      - name: Every test-bearing module must be in a matrix
-        run: |
-          python3 appflowy-ci/scripts/check_test_module_coverage.py \
-            --tests appflowy-cloud-premium/tests \
-            --workflow appflowy-ci/.github/workflows/cloud_integration_ci.yaml \
-            --workflow appflowy-ci/.github/workflows/cloud_commercial_integration_ci.yaml
-
-  cache-contracts:
-    name: ${{ matrix.phase == 'cache' && 'Cache and snapshot recovery' || matrix.shard && format('Permission contracts ({0})', matrix.shard) || matrix.phase == 'permission' && 'Permission contracts' || 'Cache, snapshot and permission contracts (all)' }}
-    needs: [verify_test_module_coverage, image_source]
-    if: >-
-      needs.verify_test_module_coverage.outputs.encoded_cache_available == 'true' &&
-      needs.verify_test_module_coverage.outputs.run_cache == 'true'
-    runs-on: ubuntu-latest
-    # Source-owned phases split cold build cost without changing package feature graphs. A source
-    # that declares permission shards gets one job per shard, each building its own owners.
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.verify_test_module_coverage.outputs.encoded_cache_matrix) }}
-    # Two cold permission builds exhausted 180 minutes while compiling the Cloud graph.
-    # Keep the smaller cache phase and the legacy combined job at their existing bound;
-    # a shard builds only part of the permission owners.
-    timeout-minutes: ${{ needs.verify_test_module_coverage.outputs.private_contracts == 'true' && 360 || matrix.shard && 120 || matrix.phase == 'permission' && 300 || 180 }}
-    env:
-      DATABASE_URL: postgres://postgres:password@localhost:5432/postgres
-      SQLX_OFFLINE: 'true'
-      # No CARGO_BUILD_JOBS in this job or the presentation jobs: they spend their time compiling
-      # workspace crates, which no dependency snapshot covers, so Cargo uses every core. With all
-      # four cores of a 16 GB runner, their builds left more than 7 GB of memory free.
-      APPFLOWY_CACHE_TEST_THREADS: '4'
-      APPFLOWY_CACHE_TEST_PHASE: ${{ matrix.phase }}
-      # Empty for unsharded jobs, which the source runner treats as unset.
-      APPFLOWY_PERMISSION_OWNER_SHARD: ${{ matrix.shard }}
-      APPFLOWY_SHARE_PERMISSION_OWNERS: ${{ needs.verify_test_module_coverage.outputs.share_permission_owners }}
-      RUST_LOG: warn
-      DISABLE_CI_TEST_LOG: 'true'
-    services:
-      postgres:
-        # SQLx creates disposable databases. Redis and S3 fixtures run private local servers.
-        image: ${{ needs.verify_test_module_coverage.outputs.private_contracts != 'true' && 'pgvector/pgvector:pg15' || '' }}
-        env:
-          POSTGRES_PASSWORD: password
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 12
-    steps:
-      - name: Checkout Private Repo
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          ref: ${{ needs.image_source.outputs.sha }}
-          persist-credentials: false
-      - name: Record Cloud test source
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
-        run: printf 'AF_TEST_SOURCE_SHA=%s\n' "$(git rev-parse HEAD)"
-
-      - uses: dtolnay/rust-toolchain@1.98.1
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
-      - uses: Swatinem/rust-cache@v2
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
-        with:
-          key: encoded-cache-parallel-ci-${{ matrix.phase }}
-          # Retain compiled dependencies if a later contract fails. Keep separate
-          # snapshots so concurrent phases do not race to save the same cache key.
-          cache-on-failure: true
-          # Permission shards restore the phase's one snapshot; only the first saves it, so
-          # shards neither race nor multiply the repository's cache storage.
-          save-if: ${{ !matrix.shard || startsWith(matrix.shard, '1/') }}
-      - name: Install required test dependencies
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler redis-server locales
-          sudo locale-gen en_US.UTF-8
-          locale -a | grep -qi 'en_US.utf8'
-          redis-server --version
-      - name: Run the selected contract phase
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
-        run: bash script/test_encoded_cache.sh
-
-      - name: Checkout private dispatch helper
-        if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          path: contract-dispatch
-          persist-credentials: false
-      - name: Run the contract on the private runner pool
-        if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
-          PHASE: ${{ matrix.phase }}
-        run: python3 -B contract-dispatch/.github/scripts/request_native_contract.py
-
-  cache-observability:
-    name: Cache dashboard and CI configuration
-    needs: [verify_test_module_coverage, image_source]
-    if: needs.verify_test_module_coverage.outputs.encoded_cache_available == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      PROMETHEUS_VERSION: '2.55.1'
-    steps:
-      - name: Checkout Private Repo
-        uses: actions/checkout@v4
-        with:
-          repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          ref: ${{ needs.image_source.outputs.sha }}
-          persist-credentials: false
-      - name: Record Cloud test source
-        run: printf 'AF_TEST_SOURCE_SHA=%s\n' "$(git rev-parse HEAD)"
-
-      - name: Install pinned Prometheus evaluator
-        run: |
-          set -euo pipefail
-          archive="prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
-          release="https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}"
-          directory="${RUNNER_TEMP}/encoded-cache-prometheus"
-          mkdir -p "$directory"
-          cd "$directory"
-          curl -fsSL --retry 3 "$release/$archive" -o "$archive"
-          curl -fsSL --retry 3 "$release/sha256sums.txt" -o sha256sums.txt
-          awk -v archive="$archive" '$2 == archive { print }' sha256sums.txt | sha256sum --check --strict
-          tar -xzf "$archive" "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool"
-          echo "$directory/prometheus-${PROMETHEUS_VERSION}.linux-amd64" >> "$GITHUB_PATH"
-      - name: Evaluate actual Grafana queries against synthetic cache incidents
-        run: python3 script/test_encoded_cache_dashboard.py
-      - name: Verify both CI stacks activate all cache tiers
-        run: python3 script/test_encoded_cache_compose.py
-      - name: Verify deterministic AI web-search fixture when available
-        run: |
-          if [[ -f script/ci/test_ai_web_search_fixture.py ]]; then
-            python3 -B -m unittest discover -s script/ci -p test_ai_web_search_fixture.py
-          fi
-
-  image_build_gate:
-    name: Confirm self-hosted image build completed
-    needs: [image_source, build_self_hosted]
-    if: >-
-      always() && !cancelled() &&
-      needs.image_source.result == 'success' &&
-      needs.build_self_hosted.result == 'success'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Record successful self-hosted image build gate
-        run: echo 'Self-hosted images and shared Cloud test binaries completed successfully.'
-
-  test:
+    - name: Checkout trusted production CI tools
+      uses: actions/checkout@v4
+      with:
+        ref: ffb3a1bbf47ddde4fb1f4c7ee94c71984114b185
+        path: ci-tools
+        persist-credentials: false
+    - name: Checkout isolated image receipt verifier
+      uses: actions/checkout@v4
+      with:
+        ref: ${{ github.sha }}
+        path: canary-tools
+        sparse-checkout: .github/scripts/verify_member_canary_images.py
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
+    - name: Request the source-specific member archive
+      id: compiler
+      env:
+        GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+        SOURCE_SHA: ${{ needs.verify.outputs.source }}
+        RUST_TOOLCHAIN: ${{ needs.verify.outputs.rust_toolchain }}
+      run: python3 -B ci-tools/.github/scripts/private_member_build.py dispatch
+    - name: Wait for the one source-matched private member archive
+      env:
+        GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+        SOURCE_SHA: ${{ needs.verify.outputs.source }}
+        RUST_TOOLCHAIN: ${{ needs.verify.outputs.rust_toolchain }}
+        MEMBER_REQUEST_ID: ${{ steps.compiler.outputs.request_id }}
+        MEMBER_RUN_ID: ${{ steps.compiler.outputs.run_id }}
+        MEMBER_BUILDER_SHA: ${{ steps.compiler.outputs.builder_sha }}
+      working-directory: ci-tools/.github/scripts
+      run: |-
+        python3 -B - <<'PYTHON'
+        import os
+        from private_member_build import wait_for_archive
+        e = os.environ
+        inputs = dict(source_sha=e['SOURCE_SHA'], ci_tools_sha=e['CI_TOOLS_SHA'], rust_toolchain=e['RUST_TOOLCHAIN'],
+                      request_id=e['MEMBER_REQUEST_ID'], pr_number='')
+        wait_for_archive(inputs, e['MEMBER_RUN_ID'], e['MEMBER_BUILDER_SHA'])
+        print('The private member archive is ready for its four production consumers.')
+        PYTHON
+    - id: images
+      name: Validate completed image producer and freeze artifact receipts
+      env:
+        GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+        IMAGE_RUN_ID: ${{ needs.verify.outputs.image_run_id }}
+        INITIAL_LOCK_RECEIPT: ${{ needs.verify.outputs.lock_receipt }}
+      run: python3 -I -B canary-tools/.github/scripts/verify_member_canary_images.py wait
+  member:
     name: Integration Tests (${{ matrix.topic }})
+    needs:
+    - verify
+    - compiler
     runs-on: ubuntu-24.04
-    needs: [image_source, build_self_hosted, published_images, request_member_tests]
-    if: >-
-      always() && !cancelled() &&
-      needs.image_source.result == 'success' &&
-      needs.build_self_hosted.result == 'success' && needs.published_images.result == 'success'
-    # Keep each lane's execution deadline separate from its bounded preparation and transfer.
-    timeout-minutes: ${{ matrix.member_shard && needs.request_member_tests.result != 'skipped' && 300 || matrix.timeout_minutes || 60 }}
-    env:
-      MINIO_DATA_DIR: /tmp/minio-data
-      CLOUD_CACHE_GROUP: ${{ matrix.cache_group || 'root' }}
-      CLOUD_CACHE_WRITER: ${{ matrix.cache_writer == true }}
-      CLOUD_MEMBER_PREBUILT: ${{ matrix.member_shard && needs.request_member_tests.result != 'skipped' && 'true' || 'false' }}
-      # The prebuilt third shard owns only pdf-exporter. Local Cargo runs retain the full fixture.
-      CLOUD_NEEDS_SERVICES: ${{ matrix.member_shard != '3/4' || needs.request_member_tests.result != 'success' }}
-      SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
-      CI_TOOLS_SHA: ${{ github.sha }}
-      CLOUD_RUN_ROOT: ${{ (matrix.cache_group || 'root') == 'root' || matrix.test_package_search == true || matrix.test_package_ai == true || matrix.test_targets == '*' }}
-      # Shared archive consumers only compile doctests and provider tests on shard 1.
-      CLOUD_COMPILE_TESTS: >-
-        ${{ (!matrix.member_shard || matrix.member_shard == '1/4' || needs.request_member_tests.result == 'skipped') &&
-            (matrix.cache_group != '' || matrix.test_package_search == true || matrix.test_targets == '*') }}
-      # Search reads the Admin AI models at this interval. The image search tests wait one refresh
-      # after adding or removing their vision model; the Compose Search service reads it too.
-      APPFLOWY_AI_PROVIDER_REFRESH_INTERVAL_SECS: ${{ matrix.fake_vision == true && '2' || '15' }}
-      # Lanes marked `ollama` send their AI calls to the self-hosted Ollama server over Tailscale
-      # instead of paid provider APIs, once its URL and the tailnet's OAuth client are configured
-      # (see "Decide where AI calls go"). The URL is Ollama's OpenAI-compatible API (…/v1).
-      CI_OLLAMA_BASE_URL: ${{ matrix.ollama == true && vars.CI_OLLAMA_BASE_URL || '' }}
-      CI_OLLAMA_CHAT_MODEL: ${{ vars.CI_OLLAMA_CHAT_MODEL || 'qwen3.5:4b' }}
-      CI_OLLAMA_EMBEDDING_MODEL: ${{ vars.CI_OLLAMA_EMBEDDING_MODEL || 'bge-m3:latest' }}
-      # Restore Cargo artifacts before enabling the optional compiler wrapper so
-      # cache availability cannot change the Cargo snapshot's environment hash.
-      RUSTC_WRAPPER: ""
+    timeout-minutes: 300
     strategy:
       fail-fast: false
-      # One runner per lane, so no lane waits for another's slot. A workflow test fails when
-      # the matrix has more lanes than this.
-      max-parallel: 20
+      max-parallel: 4
       matrix:
         include:
-          # Topic groups share artifact downloads and Docker setup. Run unfiltered
-          # root unit tests explicitly before the core integration filters.
-          - test_service: "appflowy_cloud_core"
-            topic: "Core APIs and utilities"
-            test_root_unit: true
-            # Indexing and search embed with Ollama's embedding model.
-            ollama: true
-            test_modules: >-
-              file_test
-              yrs_test
-              redis_test
-              server_info
-              cache_validation
-              folder_test
-              mcp
-              mention_api
-              workspace::notification_etag_test
-              workspace::notification_events_test
-              workspace::notification_inbox_test
-              workspace::recent_notification_test
-              workspace::throttle_test
-          # Heavy workspace integration tests are split by Rust module path.
-          # Each matrix entry still runs tests serially inside one Docker stack,
-          # but independent suites can run in parallel across GitHub runners.
-          - test_service: "appflowy_cloud_workspace_core"
-            topic: "Workspace management"
-            test_modules: >-
-              workspace::access_request
-              workspace::admin_copy_workspace_test
-              workspace::admin_invitation_search_test
-              workspace::admin_permissions_test
-              workspace::admin_transfer_ownership_test
-              workspace::csv_import_test
-              workspace::database_listing_test
-              workspace::default_user_workspace
-              workspace::edit_workspace_test
-              workspace::export_workspace_test
-              workspace::folder_notification_test
-              workspace::folder_projection_test
-              workspace::folder_traversal_test
-              workspace::form_share_test
-              workspace::inline_comment
-              workspace::integration_test
-              workspace::invitation_crud_test
-              workspace::join_workspace_test
-              workspace::member_crud_test
-              workspace::mention_incremental_cache_test
-              workspace::mention_person_test
-              workspace::nango_integration_test
-              workspace::pdf_export_test
-              workspace::plan_fixture
-              workspace::quick_note_test
-              workspace::template_test
-              workspace::workspace_crud_test
-              workspace::workspace_folder_test
-              workspace::workspace_import_test
-              workspace::workspace_reorder_test
-              workspace::workspace_settings_test
-          # Permission and space suites are split into two balanced stacks. The
-          # largest permission trees stay isolated from the space lifecycle
-          # suites so one long matrix lane cannot serialize all access checks.
-          - test_service: "appflowy_cloud_workspace_permissions"
-            topic: "Permissions and spaces"
-            test_modules: >-
-              workspace::private_space_migration_test
-              workspace::space_permission_test
-              workspace::space_policy_mutation_test
-              workspace::permissions::realtime_enforcement_test
-              workspace::permissions::share_management
-          - test_service: "appflowy_cloud_workspace_permissions_2"
-            topic: "Permissions and spaces 2"
-            test_modules: >-
-              workspace::structured_space_creation_test
-              workspace::structured_space_update_test
-              workspace::custom_space_test
-              workspace::prd_space_acceptance_test
-              workspace::space_group_permission_test
-              workspace::permissions::cache
-              workspace::permissions::full_sync_enforcement_test
-              workspace::permissions::full_sync_new_row_test
-              workspace::permissions::guest_lifecycle
-              workspace::permissions::object_permission_api_test
-              workspace::permissions::page_access
-              workspace::permissions::realtime_optimization_proof_test
-              workspace::permissions::shared_folder
-          - test_service: "appflowy_cloud_workspace_content"
-            topic: "Import and publishing"
-            test_modules: >-
-              workspace::document_import_test
-              workspace::notion_import
-              workspace::notion_import_test
-              workspace::page_view
-              workspace::publish
-              workspace::published_data_test
-          # Database history can leave a large indexing backlog. Its index test
-          # runs first in the separate search topic, before other indexing work.
-          # `automation` drives row edits through the database pipeline to the change feed.
-          - test_service: "appflowy_cloud_database"
-            topic: "Databases"
-            test_modules: "database automation"
-            test_skips: >-
-              database::database_index_test
-              database::database_history_test::search_restore
-          - test_service: "appflowy_cloud_collab"
-            topic: "Realtime collaboration"
-            test_modules: "collab"
-            # Indexing and search embed with Ollama's embedding model.
-            ollama: true
-          # The AI service package (services/appflowy-ai) is tested here too, after the root
-          # modules, so one stack covers Cloud's AI proxy tests and the service's own suite. The
-          # package compiles on this runner, hence its own Cargo cache group; its tests run only
-          # when the AI image in the stack was built from this Cloud source.
-          - test_service: "appflowy_cloud_api"
-            topic: "AI and authentication"
-            test_modules: "ai_test gotrue oidc user"
-            test_package_ai: true
-            ollama: true
-            # A small local model misses a graded answer now and then; see "Run Tests".
-            rerun_on_ollama: true
-            cache_group: ai
-            cache_writer: true
-          # Select the whole `sql_test` tree so a new SQL test module runs without
-          # a workflow change. `sql_test::whitelist_test` is excluded here by
-          # `--skip whitelist` and runs in the Signup whitelist topic.
-          - test_service: "appflowy_cloud_sql"
-            topic: "SQL persistence"
-            timeout_minutes: 90
-            test_modules: >-
-              sql_test
-              test_pg_pool
-          # The four lanes run disjoint package selections from one privately compiled
-          # graph. Shard 1 also runs Cargo doctests, PostgreSQL measurements and providers.
-          # Local compilation uses the same graph and per-package runner on historical runs.
-          - test_service: "appflowy_cloud_member_packages"
-            topic: "Shared libraries 1"
-            member_shard: "1/4"
-            timeout_minutes: 115
-            test_timeout_minutes: 60
-            test_modules: ""
-            cache_group: members
-            cache_writer: true
-          - test_service: "appflowy_cloud_member_packages"
-            topic: "Shared libraries 2"
-            member_shard: "2/4"
-            timeout_minutes: 115
-            test_timeout_minutes: 60
-            test_modules: ""
-            cache_group: members
-          - test_service: "appflowy_cloud_member_packages"
-            topic: "Shared libraries 3"
-            member_shard: "3/4"
-            timeout_minutes: 115
-            test_timeout_minutes: 60
-            test_modules: ""
-            cache_group: members
-          - test_service: "appflowy_cloud_member_packages"
-            topic: "Shared libraries 4"
-            member_shard: "4/4"
-            timeout_minutes: 115
-            test_timeout_minutes: 60
-            test_modules: ""
-            cache_group: members
-          # A separate feature graph must not consume the hosted members lane's
-          # compile/test budget or change its unified Cargo feature selection.
-          - test_service: "appflowy_cloud_directory_self_host"
-            topic: "Directory self-host contracts"
-            test_modules: ""
-            cache_group: directory-self-host
-            cache_writer: true
-          # Run database indexing and restore-search first on a fresh stack, then
-          # the root search modules and appflowy-search package tests. Keeping
-          # both selectors in one topic ensures the indexer and service stay
-          # visible together in the Actions UI while retaining a dedicated
-          # Cargo cache for the package tests.
-          - test_service: "appflowy_cloud_search"
-            topic: "Search"
-            test_modules: >-
-              database::database_index_test
-              database::database_history_test::search_restore
-              search
-            test_package_search: true
-            # The image search tests use the source's tests/support/fake_openai_provider.py as
-            # the Admin vision model; other AI calls keep the configured provider.
-            fake_vision: true
-            # Semantic and hybrid search embed with Ollama's embedding model.
-            ollama: true
-            rerun_on_ollama: true
-            cache_group: search
-            cache_writer: true
-          # Whitelist tests toggle GoTrue global state and need their own stack.
-          - test_service: "appflowy_cloud_whitelist"
-            topic: "Signup whitelist"
-            test_modules: >-
-              sql_test::whitelist_test
-              user::admin_signup_whitelist_test
-              user::admin_user_deletion_whitelist_test
-              user::sign_up
-              workspace::admin_system_config_test
-          # SCIM and LDAP share one stack and one Actions topic. Both compose
-          # profiles are enabled and the suites run serially with their
-          # service-specific environment variables.
-          - test_service: "appflowy_cloud_auth"
-            topic: "Auth"
-            test_modules: "scim ldap"
-          # Every standalone [[test]] target in the Cloud package is discovered
-          # from Cargo metadata and run from the shared precompiled archive.
-          - test_service: "appflowy_cloud_standalone_targets"
-            topic: "Standalone HTTP targets"
-            test_modules: ""
-            test_targets: "*"
-          - test_service: "appflowy_worker"
-            topic: "Worker service"
-            test_modules: ""
-            cache_group: worker
-            cache_writer: true
-          # Released desktop clients and a Yjs web participant share a workspace on this Cloud
-          # source. The crate (tests/legacy_client_smoke) is a Cargo workspace of its own, built
-          # from a released desktop's client libraries, so it compiles here and is not in the
-          # shared archive. Those libraries' dependency versions are outside the Cloud workspace
-          # graph: the lane saves no Cargo snapshot and reuses compiler outputs through sccache.
-          - test_service: "appflowy_cloud_legacy_client_smoke"
-            topic: "Released clients"
-            test_modules: ""
-            cache_group: legacy-client-smoke
-            # One run per released desktop the Cloud source lists: about ten minutes each once
-            # the compiler outputs are cached, and a build on top the first time.
-            timeout_minutes: 180
+        - test_service: appflowy_cloud_member_packages
+          topic: Shared libraries 1
+          member_shard: 1/4
+          timeout_minutes: 115
+          test_timeout_minutes: 60
+          test_modules: ''
+          cache_group: members
+          cache_writer: true
+        - test_service: appflowy_cloud_member_packages
+          topic: Shared libraries 2
+          member_shard: 2/4
+          timeout_minutes: 115
+          test_timeout_minutes: 60
+          test_modules: ''
+          cache_group: members
+        - test_service: appflowy_cloud_member_packages
+          topic: Shared libraries 3
+          member_shard: 3/4
+          timeout_minutes: 115
+          test_timeout_minutes: 60
+          test_modules: ''
+          cache_group: members
+        - test_service: appflowy_cloud_member_packages
+          topic: Shared libraries 4
+          member_shard: 4/4
+          timeout_minutes: 115
+          test_timeout_minutes: 60
+          test_modules: ''
+          cache_group: members
+    env:
+      MINIO_DATA_DIR: /tmp/minio-data
+      CLOUD_MEMBER_PREBUILT: 'true'
+      CLOUD_COMPILE_TESTS: ${{ matrix.member_shard == '1/4' && 'true' || 'false' }}
+      RUSTC_WRAPPER: ''
+      AI_ON_OLLAMA: 'false'
+      APPFLOWY_AI_PROVIDER_REFRESH_INTERVAL_SECS: '15'
+      SOURCE_SHA: ${{ needs.verify.outputs.source }}
+      RUST_TOOLCHAIN: ${{ needs.verify.outputs.rust_toolchain }}
+      CLOUD_NEEDS_SERVICES: ${{ matrix.member_shard != '3/4' }}
     steps:
-      - name: Checkout Private Repo
-        uses: actions/checkout@v4
-        with:
-          repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          persist-credentials: false
-          ref: ${{ needs.image_source.outputs.sha }}
+    - name: Checkout Private Repo
+      uses: actions/checkout@v4
+      with:
+        repository: AppFlowy-IO/AppFlowy-Cloud-Premium
+        token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+        persist-credentials: false
+        ref: ${{ needs.verify.outputs.source }}
+    - name: Record Cloud test source
+      run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+    - name: Checkout trusted production CI tools
+      uses: actions/checkout@v4
+      with:
+        ref: ffb3a1bbf47ddde4fb1f4c7ee94c71984114b185
+        path: ci-tools
+        persist-credentials: false
+    - name: Checkout isolated image receipt verifier
+      uses: actions/checkout@v4
+      with:
+        ref: ${{ github.sha }}
+        path: canary-tools
+        sparse-checkout: .github/scripts/verify_member_canary_images.py
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        toolchain: ${{ env.RUST_TOOLCHAIN }}
+    - name: Restore the production member dependency cache for doctests
+      if: env.CLOUD_COMPILE_TESTS == 'true'
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: .
+        shared-key: cloud-integration-members
+        save-if: 'false'
+        cache-targets: true
+        cache-bin: false
+        cache-all-crates: false
+    - name: Free disk space on runner
+      run: |
+        echo "Disk usage before cleanup:"
+        df -h
+        if [[ "$CLOUD_NEEDS_SERVICES" == false ]] && (( $(df -Pk . | awk 'END {print $4}') >= 64*1024*1024 )); then
+          echo "At least 64 GiB available for the prebuilt PDF tests."
+          exit 0
+        fi
+        sudo rm -rf /usr/share/dotnet
+        sudo rm -rf /usr/local/lib/android
+        sudo rm -rf /opt/hostedtoolcache/CodeQL
+        sudo rm -rf /opt/ghc
+        docker builder prune -af || true
+        docker image prune -af || true
+        echo "Disk usage after cleanup:"
+        df -h
+    - name: Download Docker Images
+      if: env.CLOUD_NEEDS_SERVICES == 'true'
+      timeout-minutes: 21
+      env:
+        GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+        PRIVATE_BUILD_RUN_ID: ${{ needs.verify.outputs.image_run_id }}
+        IMAGE_RECEIPTS: ${{ needs.compiler.outputs.image_receipts }}
+      run: python3 -I -B canary-tools/.github/scripts/verify_member_canary_images.py images
+    - name: Load Docker Images
+      working-directory: ${{ runner.temp }}/private-cloud-images
+      run: |
+        set -euo pipefail
+        gunzip -c appflowy_cloud.tar.gz | docker load --quiet >/dev/null 2>&1
+        gunzip -c appflowy_worker.tar.gz | docker load --quiet >/dev/null 2>&1
+        gunzip -c appflowy_search.tar.gz | docker load --quiet >/dev/null 2>&1
+        gunzip -c appflowy_mcp.tar.gz | docker load --quiet >/dev/null 2>&1
+        # The AI archive exists only when the Cloud image workflow on main builds it for this
+        # source. Decide from the artifact rather than the source tree, so a Cloud ref that
+        # adds the service before main's workflow builds it still runs with the published image.
+        gunzip -c appflowy_ai.tar.gz | docker load --quiet >/dev/null 2>&1
+        echo "AI_IMAGE_FROM_SOURCE=true" >> "$GITHUB_ENV"
+      if: env.CLOUD_NEEDS_SERVICES == 'true'
+    - name: Remove downloaded image archives
+      if: always()
+      run: rm -rf -- "$RUNNER_TEMP/private-cloud-images"
+    - name: Copy and rename deploy.env to .env
+      run: cp deploy.env .env
+      if: env.CLOUD_NEEDS_SERVICES == 'true'
+    - name: Replace values in .env
+      run: |+
+        # log level
+        # appflowy_search + search targets included so the search service's
+        # startup decisions (S3 bootstrap, worker spawn/skip reasons) appear
+        # in the service's own runtime.
+        sed -i 's|RUST_LOG=.*|RUST_LOG='appflowy_cloud=info,appflowy_worker=debug,appflowy_collaborate=info,indexer=info,appflowy_search=info,search=info,info'|' .env
+        # GoTrue has a separate mailer from appflowy_cloud. Keep confirmation enabled so CI
+        # exercises production-like repeated-signup behavior, but route all mail to Mailpit.
+        # Mailpit does not require authentication. Leaving credentials populated makes
+        # Go's SMTP client reject AUTH over this intentionally plaintext CI connection.
+        sed -i 's|GOTRUE_SMTP_HOST=.*|GOTRUE_SMTP_HOST=mailpit|' .env
+        sed -i 's|GOTRUE_SMTP_PORT=.*|GOTRUE_SMTP_PORT=1025|' .env
+        sed -i 's|GOTRUE_SMTP_USER=.*|GOTRUE_SMTP_USER=|' .env
+        sed -i 's|GOTRUE_SMTP_PASS=.*|GOTRUE_SMTP_PASS=|' .env
+        sed -i 's|GOTRUE_SMTP_ADMIN_EMAIL=.*|GOTRUE_SMTP_ADMIN_EMAIL=notify@appflowy.io|' .env
+        sed -i 's|GOTRUE_EXTERNAL_GOOGLE_ENABLED=.*|GOTRUE_EXTERNAL_GOOGLE_ENABLED=true|' .env
+        sed -i 's|GOTRUE_MAILER_AUTOCONFIRM=.*|GOTRUE_MAILER_AUTOCONFIRM=false|' .env
+        sed -i 's|API_EXTERNAL_URL=http://your-host/gotrue|API_EXTERNAL_URL=http://localhost/gotrue|' .env
+        sed -i 's|GOTRUE_RATE_LIMIT_EMAIL_SENT=100|GOTRUE_RATE_LIMIT_EMAIL_SENT=1000|' .env
+        sed -i 's|APPFLOWY_MAILER_SMTP_USERNAME=.*|APPFLOWY_MAILER_SMTP_USERNAME=${{ secrets.CI_GOTRUE_SMTP_USER }}|' .env
+        sed -i 's|APPFLOWY_MAILER_SMTP_PASSWORD=.*|APPFLOWY_MAILER_SMTP_PASSWORD=${{ secrets.CI_GOTRUE_SMTP_PASS }}|' .env
+        # Route outbound appflowy_cloud mail to the mailpit sidecar so the
+        # email_delivery_* tests can assert delivery. The override only
+        # activates because the image is built with `--features test-mailer`
+        # above; release builds ignore these vars. `mailpit` is the service
+        # name on the shared docker-compose network.
+        echo 'APPFLOWY_MAILER_TEST_MODE=true' >> .env
+        echo 'APPFLOWY_MAILER_TEST_SMTP_HOST=mailpit' >> .env
+        echo 'APPFLOWY_MAILER_TEST_SMTP_PORT=1025' >> .env
 
-      - name: Record Cloud test source
-        run: printf 'AF_TEST_SOURCE_SHA=%s\n' "$(git rev-parse HEAD)"
+        sed -i 's|AI_OPENAI_API_KEY=.*|AI_OPENAI_API_KEY=${{ secrets.CI_OPENAI_API_KEY }}|' .env
+        sed -i 's|AI_OPENAI_API_SUMMARY_MODEL=.*|AI_OPENAI_API_SUMMARY_MODEL="gpt-5-mini"|' .env
+        sed -i 's|APPFLOWY_EMBEDDING_CHUNK_SIZE=.*|APPFLOWY_EMBEDDING_CHUNK_SIZE=500|' .env
+        sed -i 's|APPFLOWY_EMBEDDING_CHUNK_OVERLAP=.*|APPFLOWY_EMBEDDING_CHUNK_OVERLAP=50|' .env
+        sed -i 's|ANTHROPIC_API_KEY=.*|ANTHROPIC_API_KEY=${{ secrets.CI_AI_ANTHROPIC_API_KEY }}|' .env
+        sed -i 's|AI_APPFLOWY_HOST=.*|AI_APPFLOWY_HOST=http://localhost|' .env
+        # Provider credentials for the AI service container. A missing secret leaves the
+        # variable empty, which the service treats as "provider not configured".
+        sed -i 's|^DEEPSEEK_API_KEY=.*|DEEPSEEK_API_KEY=${{ secrets.CI_DEEPSEEK_API_KEY }}|' .env
+        sed -i 's|^DEEPSEEK_API_BASE=.*|DEEPSEEK_API_BASE=${{ secrets.CI_DEEPSEEK_API_BASE }}|' .env
+        sed -i 's|^GEMINI_API_KEY=.*|GEMINI_API_KEY=${{ secrets.CI_GEMINI_API_KEY }}|' .env
+        sed -i 's|^AZURE_OPENAI_API_KEY=.*|AZURE_OPENAI_API_KEY=${{ secrets.CI_AZURE_OPENAI_API_KEY }}|' .env
+        sed -i 's|^AZURE_OPENAI_ENDPOINT=.*|AZURE_OPENAI_ENDPOINT=${{ secrets.CI_AZURE_OPENAI_ENDPOINT }}|' .env
+        sed -i 's|^AZURE_OPENAI_API_VERSION=.*|AZURE_OPENAI_API_VERSION=${{ secrets.CI_AZURE_OPENAI_API_VERSION }}|' .env
+        sed -i 's|^#* *ASSEMBLYAI_API_KEY=.*|ASSEMBLYAI_API_KEY=${{ secrets.CI_ASSEMBLYAI_API_KEY }}|' .env
 
-      - name: Fetch released Cloud revisions for the legacy-client smoke test
-        if: >-
-          matrix.test_service == 'appflowy_cloud_legacy_client_smoke' &&
-          hashFiles('tests/legacy_client_smoke/checkout_legacy.sh') != ''
-        env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-        run: |
-          # Read release pins as data. The source-owned smoke script uses these local Git objects.
-          commits=()
-          while IFS= read -r commit; do commits+=("$commit"); done < <(
-            sed -nE 's/.*commit=([0-9a-f]{40})[[:space:]]*;;.*/\1/p' tests/legacy_client_smoke/checkout_legacy.sh | sort -u
-          )
-          depth=--depth=1
-          if (( ${#commits[@]} == 0 )); then
-            # A historical pin format can use the private main history.
-            depth=--unshallow
-            commits=(main)
-          fi
-          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
-            fetch --quiet --no-tags "$depth" https://github.com/AppFlowy-IO/AppFlowy-Cloud-Premium.git "${commits[@]}"
+        sed -i 's|APPFLOWY_WEB_URL=.*|APPFLOWY_WEB_URL=http://localhost:3000|' .env
+        sed -i 's|.*APPFLOWY_S3_PRESIGNED_URL_ENDPOINT=.*|APPFLOWY_S3_PRESIGNED_URL_ENDPOINT=http://localhost/minio-api|' .env
+        sed -i 's|APPFLOWY_SPAM_USER_DETECT_THRESHOLD=.*|APPFLOWY_SPAM_USER_DETECT_THRESHOLD=1|' .env
+        sed -i 's|APPFLOWY_DATABASE_BLOB_APPEND_FLUSH_INTERVAL_MS=.*|APPFLOWY_DATABASE_BLOB_APPEND_FLUSH_INTERVAL_MS=500|' .env
 
-      - name: Decide where AI calls go
-        env:
-          TAILSCALE_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          TAILSCALE_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
-        run: |
-          ai_on_ollama=false
-          if [[ "${{ matrix.ollama == true }}" == true ]]; then
-            if [[ -z "$CI_OLLAMA_BASE_URL" || -z "$TAILSCALE_CLIENT_ID" || -z "$TAILSCALE_SECRET" ]]; then
-              echo "::warning::This lane runs its AI tests on Ollama once the CI_OLLAMA_BASE_URL variable and the TS_OAUTH_CLIENT_ID and TS_OAUTH_SECRET secrets are set; using the provider keys meanwhile"
-            elif [[ ! -f script/ci/configure_ollama_ai.py ]]; then
-              echo "::notice::This Cloud source predates script/ci/configure_ollama_ai.py; using the provider keys"
-            else
-              ai_on_ollama=true
-            fi
-          fi
-          echo "AI_ON_OLLAMA=$ai_on_ollama" >> "$GITHUB_ENV"
-
-      # Ollama listens on the tailnet only. The OAuth client's tag limits this ephemeral node to
-      # what the tailnet policy grants `tag:ci`: Ollama's port on its host.
-      - name: Join the tailnet that serves Ollama
-        if: env.AI_ON_OLLAMA == 'true'
-        uses: tailscale/github-action@v4.2.0
-        with:
-          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
-          tags: tag:ci
-
-      - name: Check that Ollama answers over the tailnet
-        if: env.AI_ON_OLLAMA == 'true'
-        run: timeout 120 bash -c 'until curl -fsS --max-time 10 "$CI_OLLAMA_BASE_URL/models" >/dev/null; do sleep 5; done'
-
-      # Both prebuilt test archives and crates compiled on the runner use pinned CI scripts.
-      - name: Checkout CI tools
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          path: ci-tools
-          persist-credentials: false
-      - &cloud_rust_toolchain
-        if: env.CLOUD_COMPILE_TESTS == 'true' || env.CLOUD_MEMBER_PREBUILT == 'true'
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ env.CLOUD_MEMBER_PREBUILT == 'true' && needs.image_source.outputs.rust_toolchain || env.RUST_TOOLCHAIN }}
-
-      # Root suites have the same Cargo features. Keep package-only configurations
-      # separate, and let one lane per group save each immutable snapshot.
-      - &cloud_cargo_cache
-        name: Restore Cargo dependencies
-        if: env.CLOUD_COMPILE_TESTS == 'true'
-        id: cargo_cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "."
-          shared-key: cloud-integration-${{ env.CLOUD_CACHE_GROUP }}
-          save-if: ${{ env.CLOUD_CACHE_WRITER == 'true' }}
-          # The root compiler uses sccache for compiler outputs. Do not restore
-          # or upload its much larger target snapshot for the root test lanes.
-          cache-targets: ${{ env.CLOUD_CACHE_GROUP != 'root' }}
-          cache-bin: false
-          cache-all-crates: false
-      - &cloud_sccache
-        name: Setup sccache
-        if: env.CLOUD_COMPILE_TESTS == 'true'
-        id: sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        with:
-          version: v0.18.0
-          # Report only the server actually used for compilation. The action's
-          # post step otherwise starts a fresh server even after setup failed.
-          disable_annotations: true
-        continue-on-error: true
-      - &cloud_sccache_config
-        name: Configure sccache
-        if: env.CLOUD_COMPILE_TESTS == 'true'
-        id: sccache_config
-        timeout-minutes: 2
-        env:
-          SCCACHE_SETUP_OUTCOME: ${{ steps.sccache.outcome }}
-        run: |
-          echo "enabled=false" >> "$GITHUB_OUTPUT"
-          if [[ "$SCCACHE_SETUP_OUTCOME" != success ]]; then
-            echo "::warning::sccache installation failed; using the Cargo dependency cache only."
-            exit 0
-          fi
-          if [[ -z "${ACTIONS_RESULTS_URL:-}" || -z "${ACTIONS_RUNTIME_TOKEN:-}" ]]; then
-            echo "::warning::GitHub cache v2 credentials are unavailable; compiler caching is disabled."
-            exit 0
-          fi
-
-          export SCCACHE_GHA_ENABLED=true
-          timeout 5 sccache --stop-server 2>/dev/null || true
-          for attempt in 1 2; do
-            if timeout 15 sccache --start-server 2>&1 && timeout 5 sccache --show-stats 2>&1; then
-              echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
-              echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-              echo "enabled=true" >> "$GITHUB_OUTPUT"
-              echo "sccache is using the GitHub Actions cache."
-              exit 0
-            fi
-            timeout 5 sccache --stop-server 2>/dev/null || true
-            if [[ "$attempt" == 1 ]]; then
-              echo "Retrying compiler cache startup in 3 seconds."
-              sleep 3
-            fi
-          done
-          echo "::warning::sccache startup failed twice; using the Cargo dependency cache only."
-
-      - &cloud_free_disk
-        name: Free disk space on runner
-        run: |
-          echo "Disk usage before cleanup:"
-          df -h
-          if [[ "$CLOUD_NEEDS_SERVICES" == false ]] && (( $(df -Pk . | awk 'END {print $4}') >= 64*1024*1024 )); then
-            echo "At least 64 GiB available for the prebuilt PDF tests."
-            exit 0
-          fi
-          sudo rm -rf /usr/share/dotnet
-          sudo rm -rf /usr/local/lib/android
-          sudo rm -rf /opt/hostedtoolcache/CodeQL
-          sudo rm -rf /opt/ghc
-          docker builder prune -af || true
-          docker image prune -af || true
-          echo "Disk usage after cleanup:"
-          df -h
-
-      - name: Download shared Cloud test binaries
-        if: env.CLOUD_RUN_ROOT == 'true'
-        timeout-minutes: 35
-        env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
-          PRIVATE_BUILD_RUN_ID: ${{ needs.build_self_hosted.outputs.run_id }}
-        run: python3 ci-tools/.github/scripts/download_cloud_test_binaries.py
-
-      - name: Restore and verify shared Cloud test binaries
-        if: env.CLOUD_RUN_ROOT == 'true'
-        run: |
-          python3 ci-tools/.github/scripts/cloud_test_binaries.py restore \
-            --archive "$RUNNER_TEMP/cloud-test-binaries/cloud-tests.tar.gz"
-          rm "$RUNNER_TEMP/cloud-test-binaries/cloud-tests.tar.gz"
-
-      - name: Download Docker Images
-        if: env.CLOUD_NEEDS_SERVICES == 'true'
-        timeout-minutes: 21
-        env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          PRIVATE_BUILD_RUN_ID: ${{ needs.build_self_hosted.outputs.run_id }}
-        run: python3 ci-tools/.github/scripts/download_cloud_build_artifacts.py images
-
-      - name: Load Docker Images
-        if: env.CLOUD_NEEDS_SERVICES == 'true'
-        working-directory: ${{ runner.temp }}/private-cloud-images
-        run: |
-          set -euo pipefail
-          gunzip -c appflowy_cloud.tar.gz | docker load --quiet >/dev/null 2>&1
-          gunzip -c appflowy_worker.tar.gz | docker load --quiet >/dev/null 2>&1
-          gunzip -c appflowy_search.tar.gz | docker load --quiet >/dev/null 2>&1
-          gunzip -c appflowy_mcp.tar.gz | docker load --quiet >/dev/null 2>&1
-          # The AI archive exists only when the Cloud image workflow on main builds it for this
-          # source. Decide from the artifact rather than the source tree, so a Cloud ref that
-          # adds the service before main's workflow builds it still runs with the published image.
-          if [[ -f appflowy_ai.tar.gz ]]; then
-            gunzip -c appflowy_ai.tar.gz | docker load --quiet >/dev/null 2>&1
-            echo 'AI_IMAGE_FROM_SOURCE=true' >> "$GITHUB_ENV"
-          else
-            echo 'AI_IMAGE_FROM_SOURCE=false' >> "$GITHUB_ENV"
-            if [[ "${{ needs.image_source.outputs.ai_available }}" == true ]]; then
-              echo "::warning::This Cloud ref carries services/appflowy-ai but the image build on Cloud main produced no appflowy_ai archive; using the published AI image and skipping the AI package tests."
-            fi
-          fi
-
-      - name: Remove downloaded image archives
-        if: always()
-        run: rm -rf -- "$RUNNER_TEMP/private-cloud-images"
-
-      - name: Copy and rename deploy.env to .env
-        if: env.CLOUD_NEEDS_SERVICES == 'true'
-        run: cp deploy.env .env
-
-      - name: Replace values in .env
-        if: env.CLOUD_NEEDS_SERVICES == 'true'
-        run: |
-          # log level
-          # appflowy_search + search targets included so the search service's
-          # startup decisions (S3 bootstrap, worker spawn/skip reasons) appear
-          # in the service's own runtime.
-          sed -i 's|RUST_LOG=.*|RUST_LOG='appflowy_cloud=info,appflowy_worker=debug,appflowy_collaborate=info,indexer=info,appflowy_search=info,search=info,info'|' .env
-          # GoTrue has a separate mailer from appflowy_cloud. Keep confirmation enabled so CI
-          # exercises production-like repeated-signup behavior, but route all mail to Mailpit.
-          # Mailpit does not require authentication. Leaving credentials populated makes
-          # Go's SMTP client reject AUTH over this intentionally plaintext CI connection.
-          sed -i 's|GOTRUE_SMTP_HOST=.*|GOTRUE_SMTP_HOST=mailpit|' .env
-          sed -i 's|GOTRUE_SMTP_PORT=.*|GOTRUE_SMTP_PORT=1025|' .env
-          sed -i 's|GOTRUE_SMTP_USER=.*|GOTRUE_SMTP_USER=|' .env
-          sed -i 's|GOTRUE_SMTP_PASS=.*|GOTRUE_SMTP_PASS=|' .env
-          sed -i 's|GOTRUE_SMTP_ADMIN_EMAIL=.*|GOTRUE_SMTP_ADMIN_EMAIL=notify@appflowy.io|' .env
-          sed -i 's|GOTRUE_EXTERNAL_GOOGLE_ENABLED=.*|GOTRUE_EXTERNAL_GOOGLE_ENABLED=true|' .env
-          sed -i 's|GOTRUE_MAILER_AUTOCONFIRM=.*|GOTRUE_MAILER_AUTOCONFIRM=false|' .env
-          sed -i 's|API_EXTERNAL_URL=http://your-host/gotrue|API_EXTERNAL_URL=http://localhost/gotrue|' .env
-          sed -i 's|GOTRUE_RATE_LIMIT_EMAIL_SENT=100|GOTRUE_RATE_LIMIT_EMAIL_SENT=1000|' .env
-          sed -i 's|APPFLOWY_MAILER_SMTP_USERNAME=.*|APPFLOWY_MAILER_SMTP_USERNAME=${{ secrets.CI_GOTRUE_SMTP_USER }}|' .env
-          sed -i 's|APPFLOWY_MAILER_SMTP_PASSWORD=.*|APPFLOWY_MAILER_SMTP_PASSWORD=${{ secrets.CI_GOTRUE_SMTP_PASS }}|' .env
-          # Route outbound appflowy_cloud mail to the mailpit sidecar so the
-          # email_delivery_* tests can assert delivery. The override only
-          # activates because the image is built with `--features test-mailer`
-          # above; release builds ignore these vars. `mailpit` is the service
-          # name on the shared docker-compose network.
-          echo 'APPFLOWY_MAILER_TEST_MODE=true' >> .env
-          echo 'APPFLOWY_MAILER_TEST_SMTP_HOST=mailpit' >> .env
-          echo 'APPFLOWY_MAILER_TEST_SMTP_PORT=1025' >> .env
-
-          sed -i 's|AI_OPENAI_API_KEY=.*|AI_OPENAI_API_KEY=${{ secrets.CI_OPENAI_API_KEY }}|' .env
-          sed -i 's|AI_OPENAI_API_SUMMARY_MODEL=.*|AI_OPENAI_API_SUMMARY_MODEL="gpt-5-mini"|' .env
-          sed -i 's|APPFLOWY_EMBEDDING_CHUNK_SIZE=.*|APPFLOWY_EMBEDDING_CHUNK_SIZE=500|' .env
-          sed -i 's|APPFLOWY_EMBEDDING_CHUNK_OVERLAP=.*|APPFLOWY_EMBEDDING_CHUNK_OVERLAP=50|' .env
-          sed -i 's|ANTHROPIC_API_KEY=.*|ANTHROPIC_API_KEY=${{ secrets.CI_AI_ANTHROPIC_API_KEY }}|' .env
-          sed -i 's|AI_APPFLOWY_HOST=.*|AI_APPFLOWY_HOST=http://localhost|' .env
-          # Provider credentials for the AI service container. A missing secret leaves the
-          # variable empty, which the service treats as "provider not configured".
-          sed -i 's|^DEEPSEEK_API_KEY=.*|DEEPSEEK_API_KEY=${{ secrets.CI_DEEPSEEK_API_KEY }}|' .env
-          sed -i 's|^DEEPSEEK_API_BASE=.*|DEEPSEEK_API_BASE=${{ secrets.CI_DEEPSEEK_API_BASE }}|' .env
-          sed -i 's|^GEMINI_API_KEY=.*|GEMINI_API_KEY=${{ secrets.CI_GEMINI_API_KEY }}|' .env
-          sed -i 's|^AZURE_OPENAI_API_KEY=.*|AZURE_OPENAI_API_KEY=${{ secrets.CI_AZURE_OPENAI_API_KEY }}|' .env
-          sed -i 's|^AZURE_OPENAI_ENDPOINT=.*|AZURE_OPENAI_ENDPOINT=${{ secrets.CI_AZURE_OPENAI_ENDPOINT }}|' .env
-          sed -i 's|^AZURE_OPENAI_API_VERSION=.*|AZURE_OPENAI_API_VERSION=${{ secrets.CI_AZURE_OPENAI_API_VERSION }}|' .env
-          sed -i 's|^#* *ASSEMBLYAI_API_KEY=.*|ASSEMBLYAI_API_KEY=${{ secrets.CI_ASSEMBLYAI_API_KEY }}|' .env
-
-          sed -i 's|APPFLOWY_WEB_URL=.*|APPFLOWY_WEB_URL=http://localhost:3000|' .env
-          sed -i 's|.*APPFLOWY_S3_PRESIGNED_URL_ENDPOINT=.*|APPFLOWY_S3_PRESIGNED_URL_ENDPOINT=http://localhost/minio-api|' .env
-          sed -i 's|APPFLOWY_SPAM_USER_DETECT_THRESHOLD=.*|APPFLOWY_SPAM_USER_DETECT_THRESHOLD=1|' .env
-          sed -i 's|APPFLOWY_DATABASE_BLOB_APPEND_FLUSH_INTERVAL_MS=.*|APPFLOWY_DATABASE_BLOB_APPEND_FLUSH_INTERVAL_MS=500|' .env
-
-          echo '' >> .env
-          echo 'APPFLOWY_KEYWORD_SEARCH_ENABLED=true' >> .env
-          echo 'APPFLOWY_KEYWORD_WORKER_TICK_INTERVAL=3' >> .env
-          echo 'APPFLOWY_KEYWORD_INDEX_MAP_SIZE_BYTES=5242880' >> .env
-          echo 'APPFLOWY_WORKSPACE_ACTOR_SNAPSHOT_INTERVAL_SECS=15' >> .env
-          echo 'APPFLOWY_PAGE_HISTORY_ENABLE=true' >> .env
-          echo 'APPFLOWY_FEATURE_RULES_DOMAIN=appflowy.io' >> .env
-          echo 'APPFLOWY_INVITE_MIN_ACCOUNT_AGE_SECS=0' >> .env
-          echo 'APPFLOWY_INVITE_MIN_WORKSPACE_AGE_SECS=0' >> .env
-          echo 'APPFLOWY_INVITE_RATE_LIMIT_PER_HOUR=0' >> .env
-          echo 'APPFLOWY_INVITE_RATE_LIMIT_PER_DAY=0' >> .env
-          # Cloud, Worker, MCP and the automation tests read this one value: the tests wait two
-          # intervals for a new watch to reach every process, 1 s instead of the default 10 s.
-          echo 'APPFLOWY_AUTOMATION_FEED_WATCHED_REFRESH_MS=500' >> .env
-          # The automation engine's end-to-end cases need Cloud and Worker to run automations.
-          # deploy.env ships the flag off, and its value would override docker-compose-ci.yml's
-          # default, so turn it on in place: with a second line, Compose would read the last one
-          # but dotenvy (host-side tests) the first. Cloud sources from before the engine have no
-          # such line and do not read the flag, so append it only there. Do this after the copy,
-          # in a step every lane runs, and make any other .env change in this step too.
-          # docker-compose-ci.yml gives Worker the 21 connections the engine needs (16 +
-          # APPFLOWY_DATABASE_AUTOMATION_PG_CONNECTIONS + 1) and the 10 runs per automation per
-          # minute the rate-limit case counts on, under CI-only names: never set
-          # APPFLOWY_CI_WORKER_DATABASE_MAX_CONNECTIONS below that sum, or
-          # APPFLOWY_CI_DATABASE_AUTOMATION_RUNS_PER_MINUTE to anything but 10.
-          sed -i 's|^APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=.*|APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=true|' .env
-          grep -q '^APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=' .env ||
-            echo 'APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=true' >> .env
-          if [[ "$(grep -c '^APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=' .env)" != 1 ]] ||
-            ! grep -qx 'APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=true' .env; then
-            echo '::error::.env must define APPFLOWY_DATABASE_AUTOMATIONS_ENABLED once, as true'
-            exit 1
-          fi
-
-          if [[ "$AI_ON_OLLAMA" == true ]]; then
-            # Ollama, which "Point the AI at Ollama" configures, is this lane's only AI provider.
-            for key in AI_OPENAI_API_KEY ANTHROPIC_API_KEY DEEPSEEK_API_KEY GEMINI_API_KEY AZURE_OPENAI_API_KEY; do
-              sed -i "s|^${key}=.*|${key}=|" .env
-            done
-          fi
-
-          cat .env
-        shell: bash
-
-      - name: Disable historical keyword warm-up in CI
-        if: env.CLOUD_NEEDS_SERVICES == 'true'
-        run: |
-          # The restored CI database marks many historical workspaces as recent. Rebuilding
-          # those indexes competes with the integration test's explicit keyword tasks and makes
-          # search readiness depend on an unrelated multi-thousand-task background backlog.
-          sed -i '/- APPFLOWY_KEYWORD_WORKER_ENABLED=true/a\      - APPFLOWY_SEARCH_REPAIR_RECENT_WORKSPACE_WARMUP_LIMIT=0' docker-compose-ci.yml
-          grep -q 'APPFLOWY_SEARCH_REPAIR_RECENT_WORKSPACE_WARMUP_LIMIT=0' docker-compose-ci.yml
-
-      - name: Update Nginx Configuration
-        if: env.CLOUD_NEEDS_SERVICES == 'true'
-        # the wasm-pack headless tests will run on random ports, so we need to allow all origins
-        run: |
-          sed -i 's/http:\/\/127\.0\.0\.1:8000/http:\/\/127.0.0.1/g' nginx/nginx.conf
-          cat nginx/nginx.conf
-
-      - name: Install isolated test Redis
-        if: >-
-          matrix.test_service == 'appflowy_worker' ||
-          (matrix.test_service == 'appflowy_cloud_member_packages' && env.CLOUD_NEEDS_SERVICES == 'true') ||
-          matrix.test_service == 'appflowy_cloud_directory_self_host' ||
-          matrix.test_package_search == true
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y redis-server
-          # The tests spawn isolated Redis processes on random ports. Stop the package-managed
-          # instance before Compose claims the host's standard Redis port.
-          sudo systemctl stop redis-server || true
-
-      - name: Start Search admission test Redis
-        if: >-
-          matrix.test_service == 'appflowy_worker' ||
-          (matrix.test_service == 'appflowy_cloud_member_packages' && env.CLOUD_NEEDS_SERVICES == 'true') ||
-          matrix.test_service == 'appflowy_cloud_directory_self_host' ||
-          matrix.test_package_search == true
-        run: |
-          set -euo pipefail
-          # No application process receives this endpoint. Tests lease its empty logical DBs.
-          fixture_name="search-admission-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${{ strategy.job-index }}"
-          docker run --detach --name "$fixture_name" --publish 127.0.0.1::6379 \
-            redis:7-alpine redis-server --save '' --appendonly no \
-            --maxmemory 512mb --maxmemory-policy noeviction
-          echo "SEARCH_ADMISSION_REDIS_CONTAINER=$fixture_name" >> "$GITHUB_ENV"
-          fixture_port=$(docker inspect --format '{{(index (index .NetworkSettings.Ports "6379/tcp") 0).HostPort}}' "$fixture_name")
-          for attempt in $(seq 1 30); do
-            if docker exec "$fixture_name" redis-cli ping | grep -qx PONG; then
-              echo "APPFLOWY_TEST_REDIS_URL=redis://127.0.0.1:$fixture_port" >> "$GITHUB_ENV"
-              exit 0
-            fi
-            sleep 1
-          done
-          echo 'Isolated Search test Redis did not become ready' >&2
+        echo '' >> .env
+        echo 'APPFLOWY_KEYWORD_SEARCH_ENABLED=true' >> .env
+        echo 'APPFLOWY_KEYWORD_WORKER_TICK_INTERVAL=3' >> .env
+        echo 'APPFLOWY_KEYWORD_INDEX_MAP_SIZE_BYTES=5242880' >> .env
+        echo 'APPFLOWY_WORKSPACE_ACTOR_SNAPSHOT_INTERVAL_SECS=15' >> .env
+        echo 'APPFLOWY_PAGE_HISTORY_ENABLE=true' >> .env
+        echo 'APPFLOWY_FEATURE_RULES_DOMAIN=appflowy.io' >> .env
+        echo 'APPFLOWY_INVITE_MIN_ACCOUNT_AGE_SECS=0' >> .env
+        echo 'APPFLOWY_INVITE_MIN_WORKSPACE_AGE_SECS=0' >> .env
+        echo 'APPFLOWY_INVITE_RATE_LIMIT_PER_HOUR=0' >> .env
+        echo 'APPFLOWY_INVITE_RATE_LIMIT_PER_DAY=0' >> .env
+        # Cloud, Worker, MCP and the automation tests read this one value: the tests wait two
+        # intervals for a new watch to reach every process, 1 s instead of the default 10 s.
+        echo 'APPFLOWY_AUTOMATION_FEED_WATCHED_REFRESH_MS=500' >> .env
+        # The automation engine's end-to-end cases need Cloud and Worker to run automations.
+        # deploy.env ships the flag off, and its value would override docker-compose-ci.yml's
+        # default, so turn it on in place: with a second line, Compose would read the last one
+        # but dotenvy (host-side tests) the first. Cloud sources from before the engine have no
+        # such line and do not read the flag, so append it only there. Do this after the copy,
+        # in a step every lane runs, and make any other .env change in this step too.
+        # docker-compose-ci.yml gives Worker the 21 connections the engine needs (16 +
+        # APPFLOWY_DATABASE_AUTOMATION_PG_CONNECTIONS + 1) and the 10 runs per automation per
+        # minute the rate-limit case counts on, under CI-only names: never set
+        # APPFLOWY_CI_WORKER_DATABASE_MAX_CONNECTIONS below that sum, or
+        # APPFLOWY_CI_DATABASE_AUTOMATION_RUNS_PER_MINUTE to anything but 10.
+        sed -i 's|^APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=.*|APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=true|' .env
+        grep -q '^APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=' .env ||
+          echo 'APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=true' >> .env
+        if [[ "$(grep -c '^APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=' .env)" != 1 ]] ||
+          ! grep -qx 'APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=true' .env; then
+          echo '::error::.env must define APPFLOWY_DATABASE_AUTOMATIONS_ENABLED once, as true'
           exit 1
+        fi
 
-      - name: Download the dependency manifest from the private build
-        if: env.CLOUD_NEEDS_SERVICES == 'true'
-        timeout-minutes: 21
-        env: &cloud_published_image_inputs
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          PRIVATE_BUILD_RUN_ID: ${{ needs.published_images.outputs.run_id }}
-          PRIVATE_MANIFEST_NAME: ${{ needs.published_images.outputs.artifact }}
-        run: &cloud_download_manifest python3 ci-tools/.github/scripts/download_cloud_build_artifacts.py manifest
-      - name: Pull published dependencies with temporary registry credentials
-        if: env.CLOUD_NEEDS_SERVICES == 'true'
-        env:
-          REGISTRY_USER: ${{ secrets.DOCKER_HUB_USERNAME }}
-          REGISTRY_TOKEN: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
-        run: python3 -I -B ci-tools/.github/scripts/published_cloud_images.py --lock "$RUNNER_TEMP/private-dependencies/published-images.json"
-
-      - name: Run Docker-Compose
-        if: env.CLOUD_NEEDS_SERVICES == 'true'
-        timeout-minutes: 15
-        run: |
-          export APPFLOWY_WORKER_VERSION=latest-amd64
-          export APPFLOWY_CLOUD_VERSION=latest-amd64
-          export APPFLOWY_SEARCH_VERSION=latest-amd64
-          export APPFLOWY_ADMIN_FRONTEND_VERSION=latest-amd64
-          if [ "${AI_IMAGE_FROM_SOURCE:-false}" = "true" ]; then
-            # Built from this Cloud source by build_ci_images_self_hosted.yml.
-            export APPFLOWY_AI_VERSION=latest-amd64
-          else
-            # Last standalone AppFlowy-AI-Premium release, for Cloud sources whose image build
-            # produced no AI archive.
-            export APPFLOWY_AI_VERSION=0.13.2-amd64
-          fi
-          if [ "${{ matrix.test_service }}" = "appflowy_cloud_auth" ]; then
-            export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}authentik"
-            export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}ldap"
-          fi
-          # The fake provider is the Search lane's vision model, and generates images for lanes
-          # whose AI runs on Ollama, which cannot.
-          if [ "${{ matrix.fake_vision == true }}" = "true" ] || [ "$AI_ON_OLLAMA" = "true" ]; then
-            export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}fake-ai"
-          fi
-
-          sudo rm -rf /tmp/minio-data || true
-          docker compose -f docker-compose-ci.yml -f "$RUNNER_TEMP/private-dependencies/published-images.json" up -d --no-build --quiet-pull >/dev/null 2>&1
-          docker ps -a --format 'table {{.Names}}\t{{.Status}}'
-
-      - name: Show Search container status
-        if: matrix.test_service == 'appflowy_cloud_search'
-        run: docker compose -f docker-compose-ci.yml ps --format '{{.Service}} {{.Status}}' appflowy_search
-
-      - name: Wait for appflowy cloud to be ready
-        if: env.CLOUD_NEEDS_SERVICES == 'true'
-        run: |
-          echo "Waiting for services to be ready..."
-          for i in {1..60}; do
-            if curl -f http://localhost/api/health 2>/dev/null; then
-              echo "Health check passed after $((i*5)) seconds"
-              exit 0
-            fi
-            echo "Attempt $i: Health check failed, waiting 5 seconds..."
-            sleep 5
+        if [[ "$AI_ON_OLLAMA" == true ]]; then
+          # Ollama, which "Point the AI at Ollama" configures, is this lane's only AI provider.
+          for key in AI_OPENAI_API_KEY ANTHROPIC_API_KEY DEEPSEEK_API_KEY GEMINI_API_KEY AZURE_OPENAI_API_KEY; do
+            sed -i "s|^${key}=.*|${key}=|" .env
           done
-          echo "Health check timeout after 300 seconds - proceeding anyway"
+        fi
 
-      - name: Wait for Gateway admission
-        if: env.CLOUD_NEEDS_SERVICES == 'true'
-        run: |
-          if docker compose -f docker-compose-ci.yml config --services | grep -qx appflowy_gateway; then
-            timeout 300 bash -c 'until curl -fsS http://localhost:8100/health >/dev/null; do sleep 3; done'
-          fi
-
-      - name: Wait for the fake AI provider
-        if: matrix.fake_vision == true || env.AI_ON_OLLAMA == 'true'
-        run: |
-          # Cloud sources from before the fake provider existed start no such service.
-          if ! grep -q '^  fake_ai_provider:' docker-compose-ci.yml; then
-            echo "This Cloud source has no fake_ai_provider service; skipping."
+      shell: bash
+      if: env.CLOUD_NEEDS_SERVICES == 'true'
+    - name: Disable historical keyword warm-up in CI
+      run: |
+        # The restored CI database marks many historical workspaces as recent. Rebuilding
+        # those indexes competes with the integration test's explicit keyword tasks and makes
+        # search readiness depend on an unrelated multi-thousand-task background backlog.
+        sed -i '/- APPFLOWY_KEYWORD_WORKER_ENABLED=true/a\      - APPFLOWY_SEARCH_REPAIR_RECENT_WORKSPACE_WARMUP_LIMIT=0' docker-compose-ci.yml
+        grep -q 'APPFLOWY_SEARCH_REPAIR_RECENT_WORKSPACE_WARMUP_LIMIT=0' docker-compose-ci.yml
+      if: env.CLOUD_NEEDS_SERVICES == 'true'
+    - name: Update Nginx Configuration
+      run: |
+        sed -i 's/http:\/\/127\.0\.0\.1:8000/http:\/\/127.0.0.1/g' nginx/nginx.conf
+      if: env.CLOUD_NEEDS_SERVICES == 'true'
+    - name: Install isolated test Redis
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y redis-server
+        # The tests spawn isolated Redis processes on random ports. Stop the package-managed
+        # instance before Compose claims the host's standard Redis port.
+        sudo systemctl stop redis-server || true
+      if: env.CLOUD_NEEDS_SERVICES == 'true'
+    - name: Start Search admission test Redis
+      run: |
+        set -euo pipefail
+        # No application process receives this endpoint. Tests lease its empty logical DBs.
+        fixture_name="search-admission-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${{ strategy.job-index }}"
+        docker run --detach --name "$fixture_name" --publish 127.0.0.1::6379 \
+          redis:7-alpine redis-server --save '' --appendonly no \
+          --maxmemory 512mb --maxmemory-policy noeviction
+        echo "SEARCH_ADMISSION_REDIS_CONTAINER=$fixture_name" >> "$GITHUB_ENV"
+        fixture_port=$(docker inspect --format '{{(index (index .NetworkSettings.Ports "6379/tcp") 0).HostPort}}' "$fixture_name")
+        for attempt in $(seq 1 30); do
+          if docker exec "$fixture_name" redis-cli ping | grep -qx PONG; then
+            echo "APPFLOWY_TEST_REDIS_URL=redis://127.0.0.1:$fixture_port" >> "$GITHUB_ENV"
             exit 0
           fi
-          timeout 60 bash -c 'until curl -fsS http://localhost:4010/health >/dev/null; do sleep 2; done'
+          sleep 1
+        done
+        echo 'Isolated Search test Redis did not become ready' >&2
+        exit 1
+      if: env.CLOUD_NEEDS_SERVICES == 'true'
+    - name: Download the dependency manifest from the private build
+      if: env.CLOUD_NEEDS_SERVICES == 'true'
+      timeout-minutes: 21
+      env:
+        GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+        PRIVATE_BUILD_RUN_ID: ${{ needs.verify.outputs.image_run_id }}
+        PRIVATE_MANIFEST_NAME: ${{ needs.verify.outputs.manifest }}
+        LOCK_RECEIPT: ${{ needs.compiler.outputs.lock_receipt }}
+      run: python3 -I -B canary-tools/.github/scripts/verify_member_canary_images.py manifest
+    - name: Pull published dependencies with temporary registry credentials
+      env:
+        REGISTRY_USER: ${{ secrets.DOCKER_HUB_USERNAME }}
+        REGISTRY_TOKEN: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+      run: python3 -I -B ci-tools/.github/scripts/published_cloud_images.py --lock "$RUNNER_TEMP/private-dependencies/published-images.json"
+      if: env.CLOUD_NEEDS_SERVICES == 'true'
+    - name: Run Docker-Compose
+      timeout-minutes: 15
+      run: |
+        export APPFLOWY_WORKER_VERSION=latest-amd64
+        export APPFLOWY_CLOUD_VERSION=latest-amd64
+        export APPFLOWY_SEARCH_VERSION=latest-amd64
+        export APPFLOWY_ADMIN_FRONTEND_VERSION=latest-amd64
+        if [ "${AI_IMAGE_FROM_SOURCE:-false}" = "true" ]; then
+          # Built from this Cloud source by build_ci_images_self_hosted.yml.
+          export APPFLOWY_AI_VERSION=latest-amd64
+        else
+          # Last standalone AppFlowy-AI-Premium release, for Cloud sources whose image build
+          # produced no AI archive.
+          export APPFLOWY_AI_VERSION=0.13.2-amd64
+        fi
+        if [ "${{ matrix.test_service }}" = "appflowy_cloud_auth" ]; then
+          export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}authentik"
+          export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}ldap"
+        fi
+        # The fake provider is the Search lane's vision model, and generates images for lanes
+        # whose AI runs on Ollama, which cannot.
+        if [ "false" = "true" ] || [ "$AI_ON_OLLAMA" = "true" ]; then
+          export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}fake-ai"
+        fi
 
-      - name: Wait for Authentik
-        if: matrix.test_service == 'appflowy_cloud_auth'
-        run: |
-          echo "Waiting for Authentik..."
-          timeout 300 bash -c 'until curl -fsS http://localhost:9010/-/health/ready/ >/dev/null; do sleep 3; done'
-          echo "Authentik ready."
-
-      - name: Wait for OpenLDAP
-        if: matrix.test_service == 'appflowy_cloud_auth'
-        run: |
-          echo "Waiting for OpenLDAP..."
-          timeout 180 bash -c 'until docker compose -f docker-compose-ci.yml --profile ldap exec -T openldap \
-            ldapsearch -x -H ldap://localhost:1389 -D cn=admin,dc=example,dc=org -w adminpassword \
-            -b ou=users,dc=example,dc=org "(uid=alice)" dn >/dev/null 2>&1; do sleep 3; done'
-          echo "OpenLDAP ready."
-
-      - name: Wait for MinIO to be ready
-        if: env.CLOUD_NEEDS_SERVICES == 'true'
-        run: |
-          echo "Waiting for MinIO to be ready..."
-          for i in {1..30}; do
-            if curl --max-time 3 -fsS http://localhost:9000/minio/health/ready >/dev/null 2>&1; then
-              echo "MinIO readiness endpoint answered."
-              break
-            fi
-            echo "Attempt $i: MinIO not ready, waiting 3 seconds..."
-            sleep 3
-          done
-
-          # A fresh stack can have zero buckets until Cloud creates one. Check the
-          # signed S3 ListBuckets operation using credentials from the running server.
-          list_buckets() {
-            timeout 6 docker compose -f docker-compose-ci.yml exec -T minio sh -eu -s <<'PROBE'
-          config=$(mktemp -d)
-          trap 'rm -rf "$config"' EXIT
-          mc --config-dir "$config" alias set ci http://127.0.0.1:9000 \
-            "${MINIO_ROOT_USER:-${MINIO_ACCESS_KEY:-minioadmin}}" \
-            "${MINIO_ROOT_PASSWORD:-${MINIO_SECRET_KEY:-minioadmin}}" --api S3v4
-          mc --config-dir "$config" ls ci/
-          PROBE
-          }
-          for i in {1..10}; do
-            if list_buckets >/dev/null 2>&1; then
-              echo "MinIO bucket listing succeeded"
-              exit 0
-            fi
-            # Historical installations can also expose this public bucket.
-            if curl --max-time 3 -fsS http://localhost:9000/appflowy/ >/dev/null 2>&1; then
-              echo "MinIO bucket accessible via HTTP"
-              exit 0
-            fi
-            if (( i < 10 )); then sleep 3; fi
-          done
-          echo "::warning::MinIO bucket check did not confirm access"
-          docker compose -f docker-compose-ci.yml ps --format '{{.Service}} {{.Status}}' minio
-
-      # Cloud serves the Admin AI API under /ai, which the stack's nginx does not route (it sends
-      # /ai to the web frontend), so the script calls Cloud's own port.
-      - name: Point the AI at Ollama
-        if: env.AI_ON_OLLAMA == 'true'
-        timeout-minutes: 20
-        run: |
-          set -euo pipefail
-          GOTRUE_ADMIN_EMAIL=$(grep -m1 '^GOTRUE_ADMIN_EMAIL=' .env | cut -d= -f2-) \
-          GOTRUE_ADMIN_PASSWORD=$(grep -m1 '^GOTRUE_ADMIN_PASSWORD=' .env | cut -d= -f2-) \
-            python3 -B script/ci/configure_ollama_ai.py \
-            --cloud-url http://localhost:8000 --gotrue-url http://localhost/gotrue \
-            --ollama-url "$CI_OLLAMA_BASE_URL" --chat-model "$CI_OLLAMA_CHAT_MODEL" \
-            --embedding-model "$CI_OLLAMA_EMBEDDING_MODEL" \
-            --image-provider-url http://fake_ai_provider:4010/v1
-          # Cloud and Search read the registry on this interval; the AI service applies it at once.
-          sleep $((APPFLOWY_AI_PROVIDER_REFRESH_INTERVAL_SECS + 5))
-
-      - name: Select the Cloud protobuf compiler
-        if: env.CLOUD_COMPILE_TESTS == 'true'
-        run: python3 -B ci-tools/.github/scripts/cloud_protoc.py
-
-      - name: Configure deterministic AI web-search proof when available
-        if: matrix.test_package_ai == true
-        run: |
-          python3 -B - <<'PYTHON'
-          import os
-          from pathlib import Path
-          import subprocess
-          from urllib.parse import urlsplit
-
-          fixture = Path("script/ci/ai_web_search_fixture.py")
-          if fixture.is_file():
-              result = subprocess.check_output(
-                  ["python3", "-B", str(fixture), "--print-test-source-url"], text=True,
-                  timeout=10,
-              )
-              lines = result.splitlines()
-              if len(lines) != 1 or any(ord(char) <= 32 for char in lines[0]):
-                  raise ValueError("AI web-search fixture must print exactly one HTTPS URL")
-              url = lines[0]
-              parsed = urlsplit(url)
-              if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-                  raise ValueError("AI web-search fixture must print an HTTPS URL without credentials")
-              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
-                  print(f"APPFLOWY_TEST_WEB_SEARCH_SOURCE_URL={url}", file=output)
-          PYTHON
-
-      - name: Download the shared member test archive
-        if: env.CLOUD_MEMBER_PREBUILT == 'true'
-        timeout-minutes: 182
-        env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number || '' }}
-          RUST_TOOLCHAIN: ${{ needs.image_source.outputs.rust_toolchain }}
-          MEMBER_REQUEST_ID: ${{ needs.request_member_tests.outputs.request_id }}
-          MEMBER_RUN_ID: ${{ needs.request_member_tests.outputs.run_id }}
-          MEMBER_BUILDER_SHA: ${{ needs.request_member_tests.outputs.builder_sha }}
-        run: python3 -B ci-tools/.github/scripts/private_member_build.py download
-
-      - name: Restore the shared member test binaries
-        if: env.CLOUD_MEMBER_PREBUILT == 'true'
-        run: python3 -B ci-tools/.github/scripts/cloud_member_binaries.py restore "$RUNNER_TEMP/cloud-member-tests.tar.gz"
-
-      - name: Prepare shared library test binaries
-        if: matrix.test_service == 'appflowy_cloud_member_packages'
-        timeout-minutes: 45
-        run: bash ci-tools/.github/scripts/cloud_member_tests.sh prepare
-
-      - name: Run Tests
-        timeout-minutes: ${{ matrix.test_timeout_minutes || 50 }}
-        env:
-          RUN_ROOT_UNIT_TESTS: ${{ matrix.test_root_unit == true }}
-          TEST_SKIPS: ${{ matrix.test_skips }}
-          TEST_TARGETS: ${{ matrix.test_targets }}
-          RUN_SEARCH_PACKAGE: ${{ matrix.test_package_search == true }}
-          RUN_AI_PACKAGE: ${{ matrix.test_package_ai == true }}
-          RERUN_ON_OLLAMA: ${{ matrix.rerun_on_ollama == true }}
-          # Which Shared libraries shard this lane runs; empty in every other lane.
-          CLOUD_MEMBER_SHARD: ${{ matrix.member_shard }}
-          APPFLOWY_FAKE_AI_IMAGE_SEARCH_TEST: ${{ matrix.fake_vision == true }}
-          # The AI integration tests grade answers with an OpenAI client of their own and only
-          # exercise every provider when the DeepSeek, Gemini and Azure credentials exist.
-          AI_EVALUATOR_OPENAI_API_KEY: ${{ secrets.CI_OPENAI_API_KEY }}
-          AI_TEST_HAS_FULL_PROVIDERS: ${{ secrets.CI_DEEPSEEK_API_KEY != '' && secrets.CI_GEMINI_API_KEY != '' && secrets.CI_AZURE_OPENAI_API_KEY != '' }}
-        run: |
-          set -e
-          ollama_skips=()
-          test_runner=()
-          if [[ "${AI_ON_OLLAMA:-false}" == true ]]; then
-            # Tests that call a provider themselves, and the AI package's answer grader, use
-            # Ollama too, with thinking off. Any model a test names falls back to Ollama's model.
-            export AI_OPENAI_API_KEY=ollama OPENAI_BASE_URL="$CI_OLLAMA_BASE_URL"
-            export AI_TEST_CHAT_MODEL="$CI_OLLAMA_CHAT_MODEL" AI_TEST_JUDGE_MODEL="$CI_OLLAMA_CHAT_MODEL"
-            export AI_TEST_JUDGE_REASONING_EFFORT=none
-            AI_EVALUATOR_OPENAI_API_KEY=ollama
-            # A small local model misses a graded answer now and then, in a different test each
-            # run. In lanes marked `rerun_on_ollama`, a failed test is rerun up to twice and fails
-            # the lane only if every attempt fails; a crash or build error is never rerun. Lanes
-            # that only embed get no reruns, so their flaky tests still fail.
-            if [[ "${RERUN_ON_OLLAMA:-false}" == true ]]; then
-              test_runner=(python3 -B ci-tools/.github/scripts/retry_failed_tests.py --attempts 3 --)
-            fi
-            # The Cloud source lists the tests that cannot pass on Ollama or that a small local
-            # model fails too often; they still run against hosted providers.
-            if [[ -f script/ci/ollama_skipped_tests.txt ]]; then
-              while IFS= read -r skipped || [[ -n "$skipped" ]]; do
-                [[ -z "$skipped" || "$skipped" == \#* ]] || ollama_skips+=(--skip "$skipped")
-              done < script/ci/ollama_skipped_tests.txt
-            fi
+        sudo rm -rf /tmp/minio-data || true
+        docker compose -f docker-compose-ci.yml -f "$RUNNER_TEMP/private-dependencies/published-images.json" up -d --no-build --quiet-pull >/dev/null 2>&1
+        docker ps -a --format 'table {{.Names}}\t{{.Status}}'
+      if: env.CLOUD_NEEDS_SERVICES == 'true'
+    - name: Wait for appflowy cloud to be ready
+      run: |
+        echo "Waiting for services to be ready..."
+        for i in {1..60}; do
+          if curl -f http://localhost/api/health 2>/dev/null; then
+            echo "Health check passed after $((i*5)) seconds"
+            exit 0
           fi
-          cargo_command=(cargo)
-          if [[ "$CLOUD_RUN_ROOT" == true ]]; then
-            cargo_command=(python3 ci-tools/.github/scripts/cloud_test_binaries.py run)
+          echo "Attempt $i: Health check failed, waiting 5 seconds..."
+          sleep 5
+        done
+        echo "Health check timeout after 300 seconds - proceeding anyway"
+      if: env.CLOUD_NEEDS_SERVICES == 'true'
+    - name: Wait for Gateway admission
+      run: |
+        if docker compose -f docker-compose-ci.yml config --services | grep -qx appflowy_gateway; then
+          timeout 300 bash -c 'until curl -fsS http://localhost:8100/health >/dev/null; do sleep 3; done'
+        fi
+      if: env.CLOUD_NEEDS_SERVICES == 'true'
+    - name: Wait for MinIO to be ready
+      if: env.CLOUD_NEEDS_SERVICES == 'true'
+      run: |
+        echo "Waiting for MinIO to be ready..."
+        for i in {1..30}; do
+          if curl --max-time 3 -fsS http://localhost:9000/minio/health/ready >/dev/null 2>&1; then
+            echo "MinIO readiness endpoint answered."
+            break
           fi
-          require_tests() {
-            local prefix="$1" minimum="$2" inventory="$3" selected ignored
-            # Namespace selectors end in ::; named tests must match exactly.
-            selected=$(awk -v prefix="$prefix" \
-              '((prefix ~ /::$/ && index($0, prefix) == 1) || $0 == prefix ": test") && /: test$/ { n++ } END { print n+0 }' \
-              "$inventory/all")
-            ignored=$(awk -v prefix="$prefix" \
-              '((prefix ~ /::$/ && index($0, prefix) == 1) || $0 == prefix ": test") && /: test$/ { n++ } END { print n+0 }' \
-              "$inventory/ignored")
-            echo "==> $prefix: $selected selected, $ignored ignored (minimum $minimum)"
-            if [[ "$selected" -lt "$minimum" || "$ignored" -ne 0 ]]; then
-              echo "::error::Required SCIM/MCP regression coverage is missing or ignored: $prefix"
-              return 1
-            fi
-          }
-          echo "Running tests for ${{ matrix.test_service }}"
-          if [[ "${RUN_ROOT_UNIT_TESTS:-false}" == true ]]; then
-            echo "==> Testing appflowy-cloud root unit tests"
-            RUST_LOG="info" DISABLE_CI_TEST_LOG="true" "${cargo_command[@]}" test --locked \
-              --features "$CLOUD_TEST_FEATURES" --lib --bins \
-              -- --skip stress_test --skip commercial_test --skip whitelist --test-threads=1
+          echo "Attempt $i: MinIO not ready, waiting 3 seconds..."
+          sleep 3
+        done
+
+        # A fresh stack can have zero buckets until Cloud creates one. Check the
+        # signed S3 ListBuckets operation using credentials from the running server.
+        list_buckets() {
+          timeout 6 docker compose -f docker-compose-ci.yml exec -T minio sh -eu -s <<'PROBE'
+        config=$(mktemp -d)
+        trap 'rm -rf "$config"' EXIT
+        mc --config-dir "$config" alias set ci http://127.0.0.1:9000 \
+          "${MINIO_ROOT_USER:-${MINIO_ACCESS_KEY:-minioadmin}}" \
+          "${MINIO_ROOT_PASSWORD:-${MINIO_SECRET_KEY:-minioadmin}}" --api S3v4
+        mc --config-dir "$config" ls ci/
+        PROBE
+        }
+        for i in {1..10}; do
+          if list_buckets >/dev/null 2>&1; then
+            echo "MinIO bucket listing succeeded"
+            exit 0
           fi
-          if [[ "${TEST_TARGETS:-}" == "*" ]]; then
-            echo "==> Discovering standalone Cloud test targets"
-            targets=()
-            while IFS= read -r target; do
-              [[ -z "$target" ]] || targets+=("$target")
-            done < <(
-              cargo metadata --locked --no-deps --format-version=1 |
-                python3 -c 'import json, sys; data=json.load(sys.stdin); print(*[target["name"] for package in data["packages"] if package["name"] == "appflowy-cloud" for target in package["targets"] if "test" in target["kind"] and target["name"] != "main"], sep="\n")'
-            )
-            test "${#targets[@]}" -gt 0
-            for target in "${targets[@]}"; do
-              if [[ "$target" == presentation_acceptance ]]; then
-                echo '==> presentation_acceptance is required in the dedicated owned-fixture lane'
-                continue
-              fi
-              echo "==> Testing standalone target: ${target}"
-              if [[ "$target" == hosted_plan_limits ]]; then
-                APPFLOWY_TEST_HOSTED_PLAN_LIMITS=true \
-                RUST_LOG="info" DISABLE_CI_TEST_LOG="true" "${cargo_command[@]}" test --locked \
-                  --features "$CLOUD_TEST_FEATURES" --test "$target" -- --test-threads=1
-              else
-                RUST_LOG="info" DISABLE_CI_TEST_LOG="true" "${cargo_command[@]}" test --locked \
-                  --features "$CLOUD_TEST_FEATURES" --test "$target" -- --test-threads=1
-              fi
-            done
-          elif [ "${{ matrix.test_service }}" = "appflowy_cloud_member_packages" ]; then
-            bash ci-tools/.github/scripts/cloud_member_tests.sh run
-          elif [ "${{ matrix.test_service }}" = "appflowy_cloud_directory_self_host" ]; then
-            scim_contract=libs/appflowy-cloud-directory/src/api/scim/user_attributes.rs
-            if [[ -f "$scim_contract" ]]; then
-              # Compile the exact existing self-host graph on its own runner;
-              # shared archives contain only root Cloud tests.
-              self_host_directory=(cargo test --locked -p appflowy-cloud-directory
-                --features self-host-af --lib)
-              self_host_inventory=$(mktemp -d)
-              trap 'rm -rf "$self_host_inventory"' EXIT
-              "${self_host_directory[@]}" 'biz::directory::status::tests::' \
-                -- --list > "$self_host_inventory/all"
-              "${self_host_directory[@]}" 'biz::directory::status::tests::' \
-                -- --ignored --list > "$self_host_inventory/ignored"
-              require_tests 'biz::directory::status::tests::' 12 "$self_host_inventory"
-              require_tests 'biz::directory::status::tests::retry_audits_the_admin_and_rolls_back_when_required_audit_fails' 1 "$self_host_inventory"
-              RUST_LOG="info" DISABLE_CI_TEST_LOG="true" "${self_host_directory[@]}" \
-                'biz::directory::status::tests::' -- --test-threads=1
-            else
-              echo "==> Older Cloud source: no self-host directory status contract"
-            fi
-          elif [ "${{ matrix.test_service }}" = "appflowy_worker" ]; then
-            # Cargo expands this to the process and extracted Worker libraries. Quote the
-            # selector so the shell cannot expand it; older sources still match the process.
-            RUST_LOG="info" DISABLE_CI_TEST_LOG="true" "${cargo_command[@]}" test --locked \
-              -p 'appflowy-worker*' -- --test-threads=1
-          elif [ "${{ matrix.test_service }}" = "appflowy_cloud_whitelist" ]; then
-            # Whitelist tests run in isolation — they toggle GoTrue global state.
-            # `${module}::` makes the filter a Rust path prefix rather than a
-            # substring, so e.g. `workspace::` matches tests in `tests/workspace/`
-            # but not `mcp::tools_test::get_self_returns_workspace_id`.
-            for module in ${{ matrix.test_modules }}; do
-              echo "==> Testing module: ${module}"
-              RUST_LOG="info" DISABLE_CI_TEST_LOG="true" "${cargo_command[@]}" test --locked \
-                --features "$CLOUD_TEST_FEATURES" "${module}::" \
-                -- --skip stress_test --skip commercial_test --test-threads=1
-            done
-          elif [ "${{ matrix.test_service }}" = "appflowy_cloud_auth" ]; then
-            # Authentik-backed SCIM and OpenLDAP-backed login share the stack,
-            # but keep their endpoint configuration and test processes separate.
-            echo "==> SCIM directory-sync end-to-end (Authentik)"
-            SCIM_URL_FOR_AUTHENTIK=http://appflowy_cloud:8000/scim/v2 \
-            AUTHENTIK_HEALTH_URL=http://localhost:9010/-/health/ready/ \
-            RUST_LOG="info" DISABLE_CI_TEST_LOG="true" "${cargo_command[@]}" test --locked \
-              --features "$CLOUD_TEST_FEATURES" "scim::" \
-              -- --test-threads=1 --nocapture
-
-            # The cloud container dials the directory over the compose network;
-            # the test process reaches OpenLDAP through its published port. LDAP
-            # login requests target appflowy-cloud's published port directly so
-            # each test's documentation-range XFF address reaches the limiter.
-            # The general nginx route correctly replaces caller XFF with the
-            # runner's one address, which would make every negative test share
-            # and exhaust a single production-style IP bucket.
-            echo "==> LDAP end-to-end (openldap)"
-            LOCALHOST_URL=http://localhost:8000 \
-            LDAP_TEST_SERVER=ldap://openldap:1389 \
-            RUST_LOG="info" DISABLE_CI_TEST_LOG="true" "${cargo_command[@]}" test --locked \
-              --features "$CLOUD_TEST_FEATURES" "ldap::" \
-              -- --skip stress_test --skip commercial_test --test-threads=1
-          else
-            # Run root crate integration tests module by module.
-            # `${module}::` makes the filter a Rust path prefix rather than a
-            # substring, so a module like `workspace` only matches tests under
-            # `tests/workspace/` and not unrelated `mcp::*workspace*` or
-            # `search::*workspace*` tests.
-            # Skip whitelist tests — they run in the dedicated whitelist group.
-            skip_args=()
-            for skipped_test in ${TEST_SKIPS:-}; do
-              skip_args+=(--skip "${skipped_test}")
-            done
-            for module in ${{ matrix.test_modules }}; do
-              echo "==> Testing module: ${module}"
-              RUST_LOG="info" DISABLE_CI_TEST_LOG="true" "${test_runner[@]}" "${cargo_command[@]}" test --locked \
-                --features "$CLOUD_TEST_FEATURES" "${module}::" \
-                -- --skip stress_test --skip commercial_test --skip whitelist \
-                "${skip_args[@]}" "${ollama_skips[@]}" --test-threads=1
-            done
+          # Historical installations can also expose this public bucket.
+          if curl --max-time 3 -fsS http://localhost:9000/appflowy/ >/dev/null 2>&1; then
+            echo "MinIO bucket accessible via HTTP"
+            exit 0
           fi
-
-          if [[ "${RUN_SEARCH_PACKAGE:-false}" == true ]]; then
-            echo "==> Testing appflowy-search package"
-            RUST_LOG="info" DISABLE_CI_TEST_LOG="true" cargo test --locked \
-              -p appflowy-search -- --test-threads=1
-          fi
-
-          if [[ "${RUN_AI_PACKAGE:-false}" == true ]]; then
-            if [[ "${AI_IMAGE_FROM_SOURCE:-false}" != true ]]; then
-              echo "==> The AI image was not built from this Cloud source; skipping the appflowy-ai package tests"
-            else
-              # Compose maps GOTRUE_JWT_SECRET into the AI container, but Cargo runs on
-              # the host. Use that container's actual secret for authenticated admin tests.
-              if ! ai_jwt_secret="$(docker compose -f docker-compose-ci.yml exec -T ai printenv APPFLOWY_GOTRUE_JWT_SECRET)" ||
-                 [[ -z "${ai_jwt_secret//[[:space:]]/}" ]]; then
-                echo "::error::Could not read a nonempty AI container JWT secret for the AI package tests"
-                exit 1
-              fi
-              # Commercial license tests need the self-host-af build; the standalone AI CI
-              # skipped them in this stack too.
-              ai_skips=(--skip stress_test --skip commercial_test)
-              ai_cargo_args=()
-              if [[ "${AI_ON_OLLAMA:-false}" == true ]]; then
-                echo "==> Testing appflowy-ai package against Ollama ($CI_OLLAMA_CHAT_MODEL)"
-                ai_skips+=("${ollama_skips[@]}")
-                # Every test binary runs, so one rerun covers the failures of all of them.
-                ai_cargo_args+=(--no-fail-fast)
-              elif [[ "${AI_TEST_HAS_FULL_PROVIDERS:-false}" == true ]]; then
-                echo "==> Testing appflowy-ai package against every configured provider"
-              else
-                # Without the DeepSeek, Gemini and Azure credentials only OpenAI and Anthropic
-                # models can answer, and the parametrised no-context completion cases name
-                # Gemini models explicitly.
-                echo "::warning::CI_DEEPSEEK_API_KEY, CI_GEMINI_API_KEY or CI_AZURE_OPENAI_API_KEY is missing; testing appflowy-ai with OpenAI and Anthropic models only"
-                export TEST_MODELS="gpt-5-mini,claude-sonnet-4.5"
-                ai_skips+=(--skip completion_test::no_context_test)
-              fi
-              echo "==> Testing appflowy-ai package"
-              APPFLOWY_GOTRUE_JWT_SECRET="$ai_jwt_secret" OPENAI_API_KEY="$AI_EVALUATOR_OPENAI_API_KEY" \
-                RUST_LOG="info" DISABLE_CI_TEST_LOG="true" "${test_runner[@]}" \
-                cargo test --locked -p appflowy-ai "${ai_cargo_args[@]}" -- "${ai_skips[@]}" --test-threads=1
-            fi
-          fi
-
-      # A Cloud source without the crate has nothing to run: its lane only starts the stack.
-      - name: Run the released-client smoke test
-        if: >-
-          matrix.test_service == 'appflowy_cloud_legacy_client_smoke' &&
-          hashFiles('tests/legacy_client_smoke/Cargo.toml') != ''
-        timeout-minutes: 150
-        env:
-          # The test waits for the server to snapshot the workspace and fails if it did not.
-          # Compose leaves the server's timer at its default: 60 s plus up to 60 s of jitter.
-          SMOKE_SNAPSHOT_WAIT_SECS: "135"
-        run: |
-          set -euo pipefail
-          # The billing projection a hosted server reads; the test gives its workspace a paid
-          # plan so that it takes a second member.
-          docker compose -f docker-compose-ci.yml exec -T postgres sh -c \
-            'psql --username="$POSTGRES_USER" --dbname="$POSTGRES_DB" --set ON_ERROR_STOP=1' \
-            < libs/client-api-test/test_fixtures/workspace_subscription.sql
-          cd tests/legacy_client_smoke
-          (cd web && npm ci)
-          # One run per released desktop. The script extracts the Cloud commit that release's
-          # client libraries were synced from, replacing the previous release's tree and
-          # lockfile. The authenticated fetch already placed those commits in the local repo.
-          # A failure with one release does not skip the next.
-          failed=()
-          # The Cloud source names the releases it is tested with. A source from before it did
-          # is tested with the two releases this lane started with.
-          releases=()
-          while IFS= read -r release; do releases+=("$release"); done < <(
-            ./checkout_legacy.sh --list 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true
-          )
-          if (( ${#releases[@]} == 0 )); then
-            releases=(0.15.1 0.14.11)
-          fi
-          echo "Released desktops: ${releases[*]}"
-          for release in "${releases[@]}"; do
-            echo "::group::Desktop $release"
-            ./checkout_legacy.sh "$release"
-            # The lockfile is the released one plus this crate, so Cargo must be free to add it.
-            RUST_LOG="info" DISABLE_CI_TEST_LOG="true" cargo test || failed+=("$release")
-            echo "::endgroup::"
-          done
-          if (( ${#failed[@]} )); then
-            echo "The smoke test failed with the client of desktop ${failed[*]}"
-            exit 1
-          fi
-
-      # Each root integration lane restores its own snapshot. Deleting Eva here cannot race the
-      # ordinary modules in this lane or another matrix job. Older Cloud refs lack the runner.
-      - name: Final seeded account deletion
-        if: matrix.test_modules != '' && hashFiles('script/test_final_account_deletion.sh') != ''
-        timeout-minutes: 5
-        run: |
-          # Keep the source-owned destructive-test guard and ordering check, using the archive
-          # for its two cargo invocations (listing first, then the exact ignored test).
-          cargo() {
-            python3 "$GITHUB_WORKSPACE/ci-tools/.github/scripts/cloud_test_binaries.py" run "$@"
-          }
-          export -f cargo
-          bash script/test_final_account_deletion.sh --features "$CLOUD_TEST_FEATURES"
-
-      - &cloud_cache_report
-        name: Report Rust cache usage
-        if: ${{ !cancelled() && env.CLOUD_COMPILE_TESTS == 'true' }}
-        env:
-          CACHE_GROUP: ${{ env.CLOUD_CACHE_GROUP }}
-          CACHE_WRITER: ${{ env.CLOUD_CACHE_WRITER == 'true' }}
-          CARGO_CACHE_HIT: ${{ steps.cargo_cache.outputs.cache-hit || 'false' }}
-          SCCACHE_ENABLED: ${{ steps.sccache_config.outputs.enabled || 'false' }}
-        run: |
-          # Backticks in the printf formats are literal Markdown code spans.
-          # shellcheck disable=SC2016
-          {
-            printf '### Rust build cache\n\n'
-            printf -- '- Cargo cache group: `%s`\n' "$CACHE_GROUP"
-            printf -- '- Exact Cargo cache hit: `%s` (false may include a fallback restore)\n' "$CARGO_CACHE_HIT"
-            printf -- '- Cargo snapshot writer: `%s`\n' "$CACHE_WRITER"
-            printf -- '- Compiler cache enabled: `%s`\n\n' "$SCCACHE_ENABLED"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          if [[ "$SCCACHE_ENABLED" == true ]]; then
-            if timeout 10 sccache --show-stats > "$RUNNER_TEMP/sccache-stats.txt" 2>&1; then
-              cat "$RUNNER_TEMP/sccache-stats.txt"
-              {
-                printf '```text\n'
-                cat "$RUNNER_TEMP/sccache-stats.txt"
-                printf '\n```\n'
-              } >> "$GITHUB_STEP_SUMMARY"
-            else
-              echo "::warning::Unable to collect compiler cache statistics."
-              printf 'Compiler cache statistics unavailable.\n' >> "$GITHUB_STEP_SUMMARY"
-            fi
-          else
-            printf 'Compiler caching was unavailable; see the setup warnings above.\n' >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Stop Search admission test Redis
-        if: always()
-        run: |
-          if [[ -n "${SEARCH_ADMISSION_REDIS_CONTAINER:-}" ]]; then
-            docker rm --force --volumes "$SEARCH_ADMISSION_REDIS_CONTAINER"
-          fi
-
-      - name: Report container status on failure
-        if: failure()
-        run: docker ps -a --format 'table {{.Names}}\t{{.Status}}'
-
-  presentation-contracts:
-    name: Presentation contracts (${{ matrix.package }})
-    needs: [verify_test_module_coverage, image_source]
-    if: needs.verify_test_module_coverage.outputs.presentation_available == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        package: [appflowy-cloud-ai, appflowy-presentation, appflowy-ai, gotrue]
-    services:
-      postgres:
-        image: pgvector/pgvector:pg16
-        env:
-          POSTGRES_PASSWORD: password
-          POSTGRES_DB: presentation_ci
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d presentation_ci"
-          --health-interval 5s --health-timeout 5s --health-retries 12
-      redis:
-        image: ${{ matrix.package == 'appflowy-ai' && 'redis:7-alpine' || '' }}
-        ports: ['6379/tcp']
-        options: >-
-          --memory 256m --memory-swap 256m
-          --health-cmd "redis-cli ping"
-          --health-interval 2s --health-timeout 2s --health-retries 20
-    env:
-      DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/presentation_ci
-      APPFLOWY_PRESENTATION_TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/presentation_ci
-      TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/presentation_ci
-      APPFLOWY_PRESENTATION_CI_OWNED_POSTGRES: '1'
-      TEST_REDIS_URL: ''
-    steps:
-      - name: Checkout exact Cloud source
-        uses: actions/checkout@v4
-        with:
-          repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          ref: ${{ needs.image_source.outputs.sha }}
-          persist-credentials: false
-      - name: Checkout pinned CI tools
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          path: ci-tools
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: presentation-${{ matrix.package }}-ci
-          cache-on-failure: true
-      - name: Free presentation compiler space
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-      - name: Install presentation test prerequisites
-        timeout-minutes: 20
-        run: |
-          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_OS python3 "$GITHUB_WORKSPACE/ci-tools/.github/scripts/configure_flutter_apt.py" --network-only
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler postgresql-client redis-server ffmpeg poppler-utils locales
-          sudo locale-gen en_US.UTF-8
-      - name: Configure the owned AI instruction Redis fixture
-        if: matrix.package == 'appflowy-ai'
-        env:
-          TEST_REDIS_URL: ${{ format('redis://127.0.0.1:{0}', job.services.redis.ports['6379']) }}
-        run: |
-          test "$(redis-cli -u "$TEST_REDIS_URL" CONFIG SET maxmemory 134217728 maxmemory-policy noeviction)" = OK
-          test "$(redis-cli -u "$TEST_REDIS_URL" PING)" = PONG
-          printf 'TEST_REDIS_URL=%s\n' "$TEST_REDIS_URL" >> "$GITHUB_ENV"
-      - name: Run ordinary and explicitly owned ignored package contracts
-        env:
-          PACKAGE: ${{ matrix.package }}
-        run: python3 -B ci-tools/.github/scripts/presentation_test_runner.py --source "$GITHUB_WORKSPACE" --package "$PACKAGE"
-
-  presentation-acceptance:
-    name: Presentation acceptance (native stack and Gateway)
-    needs: [verify_test_module_coverage, image_source, published_images]
-    if: >-
-      needs.verify_test_module_coverage.outputs.presentation_available == 'true' &&
-      needs.verify_test_module_coverage.outputs.run_presentation == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: ${{ needs.verify_test_module_coverage.outputs.private_contracts == 'true' && 360 || 180 }}
-    # This target is intentionally excluded from the generic standalone wildcard. Missing
-    # Service provenance fails this required lane instead of reporting 0 passed as green.
-    services:
-      postgres:
-        image: ${{ needs.verify_test_module_coverage.outputs.private_contracts != 'true' && 'pgvector/pgvector:pg16' || '' }}
-        env:
-          POSTGRES_PASSWORD: password
-          POSTGRES_DB: presentation_ci
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U postgres -d presentation_ci"
-          --health-interval 5s --health-timeout 5s --health-retries 12
-    env:
-      OWNED_TEST_TARGETS: presentation_acceptance
-      DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/presentation_ci
-      APPFLOWY_PRESENTATION_TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/presentation_ci
-      TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/presentation_ci
-      APPFLOWY_PRESENTATION_CI_OWNED_POSTGRES: '1'
-      PRESENTATION_SERVICE_REPOSITORY: ${{ vars.PRESENTATION_SERVICE_REPOSITORY || 'AppFlowy-IO/AppFlowy-Cloud-Service' }}
-      PRESENTATION_SERVICE_SHA: ${{ vars.PRESENTATION_SERVICE_SHA }}
-    steps:
-      - name: Require pinned Service acceptance prerequisites
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images != 'true')
-        shell: bash
-        run: |
-          if [[ ! "$PRESENTATION_SERVICE_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ||
-                ( -n "$PRESENTATION_SERVICE_SHA" && ! "$PRESENTATION_SERVICE_SHA" =~ ^[a-f0-9]{40}$ ) ]]; then
-            echo '::error::Set PRESENTATION_SERVICE_REPOSITORY and PRESENTATION_SERVICE_SHA to the reviewed Billing/Gateway source. Presentation acceptance cannot skip.'
-            exit 1
-          fi
-      - name: Checkout exact Cloud source
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          ref: ${{ needs.image_source.outputs.sha }}
-          persist-credentials: false
-      - name: Checkout pinned CI tools
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          path: ci-tools
-          persist-credentials: false
-      - name: Resolve the Service revision for this Cloud bridge protocol
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images != 'true')
-        run: >-
-          python3 -B ci-tools/.github/scripts/presentation_gateway_protocol.py
-          --source "$GITHUB_WORKSPACE" --github-env "$GITHUB_ENV"
-      - name: Checkout pinned Billing and Gateway source
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images != 'true')
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.PRESENTATION_SERVICE_REPOSITORY }}
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          ref: ${{ env.PRESENTATION_SERVICE_SHA }}
-          path: presentation-service
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.98.1
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
-      - uses: Swatinem/rust-cache@v2
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
-        with:
-          key: presentation-acceptance-ci-${{ env.PRESENTATION_SERVICE_SHA }}
-          cache-on-failure: true
-      - name: Free presentation compiler space
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-      - name: Install presentation test prerequisites
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
-        timeout-minutes: 20
-        run: |
-          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_OS python3 "$GITHUB_WORKSPACE/ci-tools/.github/scripts/configure_flutter_apt.py" --network-only
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler postgresql-client redis-server ffmpeg poppler-utils locales
-          sudo locale-gen en_US.UTF-8
-      - name: Install SQLx CLI for the Service-owned migration ledgers
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images != 'true')
-        run: cargo install sqlx-cli --version 0.8.6 --locked --no-default-features --features rustls,postgres
-      - name: Download the dependency manifest from the private build
-        timeout-minutes: 21
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
-        env: *cloud_published_image_inputs
-        run: *cloud_download_manifest
-      - name: Pull the published presentation dependencies
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images == 'true')
-        env:
-          REGISTRY_USER: ${{ secrets.DOCKER_HUB_USERNAME }}
-          REGISTRY_TOKEN: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
-        run: >-
-          python3 -I -B ci-tools/.github/scripts/published_cloud_images.py
-          --lock "$RUNNER_TEMP/private-dependencies/published-images.json"
-          appflowy_billing appflowy_gateway gotrue minio gateway_clickhouse
-      - name: Fetch private Cargo dependencies for historical source fixtures
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images != 'true')
-        working-directory: ${{ runner.temp }}
-        env:
-          PRESENTATION_CARGO_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-        run: |
-          for manifest in Cargo.toml presentation-service/appflowy-cloud-gateway/Cargo.toml presentation-service/appflowy-cloud-billing/Cargo.toml; do
-            python3 -I -B "$GITHUB_WORKSPACE/ci-tools/.github/scripts/with_private_cargo_auth.py" \
-              cargo fetch --locked --manifest-path "$GITHUB_WORKSPACE/$manifest"
-          done
-      - name: Run native source ACL, private S3 and actual Gateway contracts
-        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
-        env:
-          PUBLISHED_IMAGE_LOCK: ${{ runner.temp }}/private-dependencies/published-images.json
-        run: >-
-          python3 -B ci-tools/.github/scripts/presentation_acceptance_runner.py
-          --source "$GITHUB_WORKSPACE" --service-source "$GITHUB_WORKSPACE/presentation-service"
-
-      - name: Checkout private dispatch helper
-        if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          path: contract-dispatch
-          persist-credentials: false
-      - name: Run the contract on the private runner pool
-        if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
-          PHASE: presentation
-          PRESENTATION_IMAGES: ${{ needs.verify_test_module_coverage.outputs.presentation_images }}
-          MANIFEST_RUN_ID: ${{ needs.published_images.outputs.run_id }}
-          MANIFEST_ARTIFACT: ${{ needs.published_images.outputs.artifact }}
-        run: python3 -B contract-dispatch/.github/scripts/request_native_contract.py
-
-  notify-webhook:
-    name: Notify Webhook
-    runs-on: ubuntu-latest
-    needs: [image_source, build_self_hosted, published_images, request_member_tests, verify_test_module_coverage, image_build_gate, test, cache-contracts, cache-observability, presentation-contracts, presentation-acceptance]
-    # Report failures and skipped dependencies, but let cancelled runs release
-    # their PR concurrency slot without waiting for a notification runner.
-    if: ${{ !cancelled() }}
-    steps:
-      - name: Aggregate integration results
-        id: result
-        env:
-          NEEDS_JSON: ${{ toJSON(needs) }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          needs = json.loads(os.environ['NEEDS_JSON'])
-          results = [job['result'] for job in needs.values()]
-          plan = needs['verify_test_module_coverage'].get('outputs', {})
-          missing = [job for job, capability, selection in (
-              ('cache-contracts', 'encoded_cache_available', 'run_cache'),
-              ('presentation-acceptance', 'presentation_available', 'run_presentation'),
-          ) if plan.get(capability) == plan.get(selection) == 'true' and needs[job]['result'] == 'skipped']
-          if 'failure' in results:
-              status = 'failure'
-          elif 'cancelled' in results:
-              status = 'cancelled'
-          elif missing:
-              print('::error::Selected native jobs were skipped: ' + ', '.join(missing))
-              status = 'failure'
-          else:
-              status = needs['test']['result']
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              output.write(f'status={status}\n')
-          PY
-      - name: Send webhook notification
-        uses: peter-evans/repository-dispatch@v3
-        with:
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          event-type: ci-result
-          client-payload: |
-            {
-              "execution_id": "${{ github.event.client_payload.execution_id || inputs.execution_id || github.run_id }}",
-              "workflow_type": "integration",
-              "status": "${{ steps.result.outputs.status }}",
-              "run_url": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-            }
+          if (( i < 10 )); then sleep 3; fi
+        done
+        echo "::warning::MinIO bucket check did not confirm access"
+        docker compose -f docker-compose-ci.yml ps --format '{{.Service}} {{.Status}}' minio
+    - name: Select the Cloud protobuf compiler
+      if: env.CLOUD_COMPILE_TESTS == 'true'
+      run: python3 -B ci-tools/.github/scripts/cloud_protoc.py
+    - name: Download the shared member test archive
+      if: env.CLOUD_MEMBER_PREBUILT == 'true'
+      timeout-minutes: 182
+      env:
+        GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+        RUST_TOOLCHAIN: ${{ needs.verify.outputs.rust_toolchain }}
+        MEMBER_REQUEST_ID: ${{ needs.compiler.outputs.request_id }}
+        MEMBER_RUN_ID: ${{ needs.compiler.outputs.run_id }}
+        MEMBER_BUILDER_SHA: ${{ needs.compiler.outputs.builder_sha }}
+      run: python3 -B ci-tools/.github/scripts/private_member_build.py download
+    - name: Restore the shared member test binaries
+      if: env.CLOUD_MEMBER_PREBUILT == 'true'
+      run: |
+        python3 -B ci-tools/.github/scripts/cloud_member_binaries.py restore "$RUNNER_TEMP/cloud-member-tests.tar.gz"
+        rm -- "$RUNNER_TEMP/cloud-member-tests.tar.gz"
+    - name: Prepare shared library test binaries
+      if: matrix.test_service == 'appflowy_cloud_member_packages'
+      timeout-minutes: 45
+      run: bash ci-tools/.github/scripts/cloud_member_tests.sh prepare
+    - name: Verify PDF uses no application services
+      if: matrix.member_shard == '3/4'
+      run: test -z "$(docker ps --quiet)" && test ! -e "$RUNNER_TEMP/private-cloud-images" && test ! -e "$RUNNER_TEMP/private-dependencies"
+    - name: Run Tests
+      timeout-minutes: ${{ matrix.test_timeout_minutes || 50 }}
+      env:
+        CLOUD_MEMBER_SHARD: ${{ matrix.member_shard }}
+      run: |
+        set -euo pipefail
+        log="$RUNNER_TEMP/member-shard.log"
+        status=0
+        bash ci-tools/.github/scripts/cloud_member_tests.sh run > "$log" 2>&1 || status=$?
+        # Publish only libtest aggregate counts. The raw log stays on the ephemeral runner.
+        grep -E '^test result: (ok|FAILED)\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored; [0-9]+ measured; [0-9]+ filtered out; finished in [0-9.]+s$' "$log" || true
+        exit "$status"
+    - name: Stop Search admission test Redis
+      if: always()
+      run: |
+        if [[ -n "${SEARCH_ADMISSION_REDIS_CONTAINER:-}" ]]; then
+          docker rm --force --volumes "$SEARCH_ADMISSION_REDIS_CONTAINER"
+        fi
+    - name: Report container status on failure
+      if: failure()
+      run: docker ps -a --format 'table {{.Names}}\t{{.Status}}'
