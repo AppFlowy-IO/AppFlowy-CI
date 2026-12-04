@@ -909,14 +909,11 @@ jobs:
           rm "$RUNNER_TEMP/cloud-test-binaries/cloud-tests.tar.gz"
 
       - name: Download Docker Images
-        uses: actions/download-artifact@v4
-        with:
-          pattern: docker-image-*
-          path: ${{ runner.temp }}/private-cloud-images
-          merge-multiple: true
-          repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          run-id: ${{ needs.build_self_hosted.outputs.run_id }}
-          github-token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+        timeout-minutes: 21
+        env:
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          PRIVATE_BUILD_RUN_ID: ${{ needs.build_self_hosted.outputs.run_id }}
+        run: python3 ci-tools/.github/scripts/download_cloud_build_artifacts.py images
 
       - name: Load Docker Images
         working-directory: ${{ runner.temp }}/private-cloud-images
@@ -1095,13 +1092,12 @@ jobs:
           exit 1
 
       - name: Download the dependency manifest from the private build
-        uses: actions/download-artifact@v4
-        with: &cloud_published_image_inputs
-          repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          run-id: ${{ needs.published_images.outputs.run_id }}
-          name: ${{ needs.published_images.outputs.artifact }}
-          github-token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          path: ${{ runner.temp }}/private-dependencies
+        timeout-minutes: 21
+        env: &cloud_published_image_inputs
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          PRIVATE_BUILD_RUN_ID: ${{ needs.published_images.outputs.run_id }}
+          PRIVATE_MANIFEST_NAME: ${{ needs.published_images.outputs.artifact }}
+        run: &cloud_download_manifest python3 ci-tools/.github/scripts/download_cloud_build_artifacts.py manifest
       - name: Pull published dependencies with temporary registry credentials
         env:
           REGISTRY_USER: ${{ secrets.DOCKER_HUB_USERNAME }}
@@ -1769,9 +1765,10 @@ jobs:
         if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images != 'true')
         run: cargo install sqlx-cli --version 0.8.6 --locked --no-default-features --features rustls,postgres
       - name: Download the dependency manifest from the private build
+        timeout-minutes: 21
         if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
-        uses: actions/download-artifact@v4
-        with: *cloud_published_image_inputs
+        env: *cloud_published_image_inputs
+        run: *cloud_download_manifest
       - name: Pull the published presentation dependencies
         if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images == 'true')
         env:

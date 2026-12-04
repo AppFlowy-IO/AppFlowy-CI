@@ -374,9 +374,9 @@ class SharedBuildWorkflowTest(unittest.TestCase):
 
     def test_consumers_download_the_producers_source_specific_artifact(self):
         download = step("test", "Download shared Cloud test binaries")
-        images = step("test", "Download Docker Images")["with"]
-        self.assertEqual(download["env"]["PRIVATE_BUILD_RUN_ID"], images["run-id"])
-        self.assertEqual(download["env"]["GH_TOKEN"], images["github-token"])
+        images = step("test", "Download Docker Images")["env"]
+        self.assertEqual(download["env"]["PRIVATE_BUILD_RUN_ID"], images["PRIVATE_BUILD_RUN_ID"])
+        self.assertEqual(download["env"]["GH_TOKEN"], images["GH_TOKEN"])
         self.assertEqual(download["env"]["SOURCE_SHA"], "${{ needs.image_source.outputs.sha }}")
         self.assertEqual(download["timeout-minutes"], 35)
         self.assertIn("download_cloud_test_binaries.py", download["run"])
