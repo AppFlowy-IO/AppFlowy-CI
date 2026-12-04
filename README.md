@@ -202,6 +202,13 @@ or cancelling its parent webhook, cancels the integration run and its image/test
 integration run also cancels its private build. Other workflows, including AppFlowy-Premium client
 CI, are outside this cleanup.
 
+The webhook links requested workflows created after dispatch began and checks their source PR.
+Cloud integration also records the specific parent dispatch attempt. Missing or ambiguous links
+prevent approval. On a Cloud push attributed to a merged PR, the suites still run and the webhook
+skips the PR approval monitor. For PR requests the monitor uses the CI repository's read-only
+workflow token, polls unfinished children once a minute, and rechecks every latest attempt before
+reviewing the PR. API rate limits pause the whole monitor.
+
 Integration result notifications use `!cancelled()`: successful and failed runs report results,
 while cancelled runs release their PR concurrency slot without waiting for a notification runner.
 

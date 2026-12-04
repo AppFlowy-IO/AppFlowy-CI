@@ -191,6 +191,20 @@ def active_runs(repo, request):
             page += 1
 
 
+def dispatched_since(started, request):
+    page = 1
+    while True:
+        query = urlencode({
+            "event": "repository_dispatch", "created": f">={started}",
+            "per_page": 100, "page": page,
+        })
+        runs = request("GET", f"repos/{CI_REPO}/actions/runs?{query}")["workflow_runs"]
+        yield from runs
+        if len(runs) < 100:
+            return
+        page += 1
+
+
 def find_children(names, parent, request=api, wait=time.sleep, now=time.monotonic):
     """Serve old dispatchers; only integration still requires parent metadata."""
     expected = {CHILD_WORKFLOWS[name]: name for name in names}
@@ -201,30 +215,20 @@ def find_children(names, parent, request=api, wait=time.sleep, now=time.monotoni
     while True:
         found = {}
         restored = {}
-        page = 1
-        while True:
-            query = urlencode({
-                "event": "repository_dispatch", "created": f">={started}",
-                "per_page": 100, "page": page,
-            })
-            runs = request("GET", f"repos/{CI_REPO}/actions/runs?{query}")["workflow_runs"]
-            for run in runs:
-                workflow = Path(run["path"]).name
-                name = expected.get(workflow)
-                if not name:
-                    continue
-                match = IDENTITY.match(run.get("display_title", ""))
-                if match and match[3] == f"{parent[0]}-{parent[1]}":
-                    if name in found and found[name] != run["id"]:
-                        raise RuntimeError(f"Multiple {name} runs for parent attempt {parent}")
-                    found[name] = run["id"]
-                elif workflow != INTEGRATION_WORKFLOW and (not match or match[3] == "none"):
-                    # Non-integration workflows no longer forward a parent.
-                    # Preserve old callers' newest-run lookup with v2 titles too.
-                    restored.setdefault(name, run["id"])
-            if len(runs) < 100:
-                break
-            page += 1
+        for run in dispatched_since(started, request):
+            workflow = Path(run["path"]).name
+            name = expected.get(workflow)
+            if not name:
+                continue
+            match = IDENTITY.match(run.get("display_title", ""))
+            if match and match[3] == f"{parent[0]}-{parent[1]}":
+                if name in found and found[name] != run["id"]:
+                    raise RuntimeError(f"Multiple {name} runs for parent attempt {parent}")
+                found[name] = run["id"]
+            elif workflow != INTEGRATION_WORKFLOW and (not match or match[3] == "none"):
+                # Non-integration workflows no longer forward a parent.
+                # Preserve old callers' newest-run lookup with v2 titles too.
+                restored.setdefault(name, run["id"])
         found = restored | found
         if len(found) == len(expected):
             return found
