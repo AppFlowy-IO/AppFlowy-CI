@@ -273,6 +273,20 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual(self.destination.read_bytes(), self.payload)
         self.assert_scratch_removed()
 
+    def test_member_bundle_requires_its_own_filename_before_publishing(self):
+        name = "cloud-member-tests.tar.gz"
+        self.destination = self.destination.with_name(name)
+        with endpoint([(self.zipped, len(self.zipped), 200)]) as (url, _, _):
+            with self.assertRaisesRegex(ValueError, "only cloud-member-tests"):
+                self.fetch(url, archive_name=name)
+        self.assertFalse(self.destination.exists())
+        member = zip_payload(self.payload, name)
+        self.artifact = metadata(member)
+        with endpoint([(member, len(member), 200)]) as (url, _, _):
+            self.fetch(url, archive_name=name)
+        self.assertEqual(self.destination.read_bytes(), self.payload)
+        self.assert_scratch_removed()
+
     def test_missing_digest_does_not_bypass_zip_crc(self):
         damaged = bytearray(self.zipped)
         damaged[100] ^= 1

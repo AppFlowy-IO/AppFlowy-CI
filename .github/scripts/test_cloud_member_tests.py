@@ -41,7 +41,7 @@ class CloudMemberPreparationTest(unittest.TestCase):
     def invoke(self, mode, *, contracts=True, ignored=False, compile_exit=0, test_exit=0,
                inventory_exit=0, extra_args=(), automation_results=None, expired_group=False,
                compiled_group=True, ignored_group=True, dispatcher_count=12, other_ignored=False,
-               shard=None, outbound=False, host="x86_64-unknown-linux-gnu"):
+               shard=None, outbound=False, prebuilt=False, host="x86_64-unknown-linux-gnu"):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             if outbound:
@@ -117,14 +117,20 @@ sys.exit(int(os.environ["TEST_EXIT"]))
             inherited = {name: value for name, value in os.environ.items()
                          if name not in {"CLOUD_MEMBER_SHARD", "RUSTC"}
                          and not (name.startswith("CARGO_TARGET_") and name.endswith("_RUNNER"))}
+            helper = HELPER
+            if prebuilt:
+                helper = binary / HELPER.name
+                shutil.copy2(HELPER, helper)
+                shutil.copy2(SHARD_RUNNER, binary / SHARD_RUNNER.name)
+                (binary / "cloud_member_binaries.py").write_text(cargo.read_text())
             result = subprocess.run(
-                ["bash", str(HELPER), mode, *extra_args], cwd=root,
+                ["bash", str(helper), mode, *extra_args], cwd=root,
                 env={**inherited, "PATH": f"{binary}:{os.environ['PATH']}",
                      "RUST_LOG": "inherited", "DISABLE_CI_TEST_LOG": "false",
                      "DATABASE_URL": "postgres://member-fixture/postgres",
                      "APPFLOWY_TEST_REDIS_URL": "redis://127.0.0.1:6390",
                      "INVENTORY_EXIT": str(inventory_exit), "COMPILE_EXIT": str(compile_exit),
-                     "TEST_EXIT": str(test_exit),
+                     "TEST_EXIT": str(test_exit), "CLOUD_MEMBER_PREBUILT": str(prebuilt).lower(),
                      **({} if shard is None else {"CLOUD_MEMBER_SHARD": shard})},
                 text=True, capture_output=True, timeout=10, check=False,
             )
@@ -242,6 +248,21 @@ sys.exit(int(os.environ["TEST_EXIT"]))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Cannot read the Rust host target", result.stderr)
         self.assertEqual(calls, [])
+
+    def test_prebuilt_shards_share_binaries_and_run_real_doctests_once(self):
+        for i in range(1, 5):
+            with self.subTest(shard=i):
+                result, calls = self.invoke("run", prebuilt=True, shard=f"{i}/4")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls[0]["args"], ["run", *PACKAGES, "--"])
+                if i == 1:
+                    self.assertEqual(calls[1]["args"],
+                                     ["test", "--locked", "--doc", "--no-fail-fast",
+                                      *[arg for p in PACKAGES for arg in ("-p", p)],
+                                      "--", "--test-threads=1"])
+                    self.assertEqual(calls[1]["runners"], {})
+                else:
+                    self.assertEqual(len(calls), 1)
 
     def test_an_invalid_shard_stops_before_cargo(self):
         for shard in ("0/4", "5/4", "1/0", "one/4", "1/4/4", " 1/4", "-1/4", "01/4"):
@@ -404,7 +425,8 @@ sys.exit(int(os.environ["TEST_EXIT"]))
         # Each lane tells the helper which shard it runs.
         self.assertEqual(run["env"]["CLOUD_MEMBER_SHARD"], "${{ matrix.member_shard }}")
         self.assertLess(steps.index(prepare), steps.index(run))
-        self.assertEqual(job["timeout-minutes"], "${{ matrix.timeout_minutes || 60 }}")
+        self.assertEqual(job["timeout-minutes"],
+                         "${{ matrix.member_shard && needs.request_member_tests.result != 'skipped' && 300 || matrix.timeout_minutes || 60 }}")
 
 
 if __name__ == "__main__":

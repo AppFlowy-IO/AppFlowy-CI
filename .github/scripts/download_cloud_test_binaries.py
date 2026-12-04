@@ -45,12 +45,12 @@ class ArtifactRedirect(urllib.request.HTTPRedirectHandler):
         return redirected
 
 
-def select_artifact(source_sha, run_id, request=api):
+def select_artifact(source_sha, run_id, request=api, *, prefix="cloud-test-binaries"):
     if not re.fullmatch(r"[a-f0-9]{40}", source_sha):
         raise ValueError("Expected an immutable 40-character Cloud commit")
     if not re.fullmatch(r"[1-9][0-9]*", str(run_id)):
         raise ValueError("Expected the private build's positive run ID")
-    name = f"cloud-test-binaries-{source_sha}"
+    name = f"{prefix}-{source_sha}"
     result = request("GET", f"{API_ROOT}/runs/{run_id}/artifacts?per_page=100")
     if result["total_count"] > 100:
         raise ValueError("Private build has too many artifacts to select unambiguously")
@@ -133,12 +133,12 @@ def transfer(url, destination, artifact, token, *, timeout=ATTEMPT_SECONDS):
     print(f"Verified artifact {artifact['id']}: {received} bytes, {actual}", flush=True)
 
 
-def unpack_verified(download, destination):
+def unpack_verified(download, destination, archive_name=ARCHIVE_NAME):
     """Check both archive layers before publishing the one expected payload atomically."""
     with zipfile.ZipFile(download) as bundle:
-        if bundle.namelist() != [ARCHIVE_NAME]:
-            raise ValueError("Cloud test artifact must contain only cloud-tests.tar.gz")
-        info = bundle.getinfo(ARCHIVE_NAME)
+        if bundle.namelist() != [archive_name]:
+            raise ValueError(f"Cloud test artifact must contain only {archive_name}")
+        info = bundle.getinfo(archive_name)
         if info.is_dir() or info.flag_bits & 1:
             raise ValueError("Cloud test archive must be an ordinary unencrypted file")
         with bundle.open(info) as source, destination.open("wb") as output:
@@ -151,7 +151,7 @@ def unpack_verified(download, destination):
 
 
 def download_artifact(artifact, destination, token, *, attempts=ATTEMPTS,
-                      timeout=ATTEMPT_SECONDS, wait=time.sleep, url=None):
+                      timeout=ATTEMPT_SECONDS, wait=time.sleep, url=None, archive_name=ARCHIVE_NAME):
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     url = url or f"https://api.github.com/repos/{REPOSITORY}/actions/artifacts/{artifact['id']}/zip"
@@ -170,8 +170,8 @@ def download_artifact(artifact, destination, token, *, attempts=ATTEMPTS,
                 if attempt == attempts:
                     raise TransferFailure("Cloud test artifact download exhausted its attempts") from None
                 wait(min(2 ** attempt, 10))
-        archive = Path(scratch) / ARCHIVE_NAME
-        unpack_verified(downloaded, archive)
+        archive = Path(scratch) / archive_name
+        unpack_verified(downloaded, archive, archive_name)
         archive.replace(destination)
     print(f"Published verified Cloud test archive: {destination}", flush=True)
 

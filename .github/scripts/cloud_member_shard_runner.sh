@@ -4,12 +4,10 @@
 #   CLOUD_MEMBER_SHARD=<index>/<count> cloud_member_shard_runner.sh <test executable> [args...]
 #   CLOUD_MEMBER_SHARD=<index>/<count> cloud_member_shard_runner.sh --index
 #
-# Every shard builds and runs `cargo test` with the same complete package selection (see
-# cloud_member_tests.sh), so Cargo feature unification is the same in every shard. Cargo starts
-# each test executable through this runner, which executes it only in the shard that owns its
-# package and skips it elsewhere. Cargo runs unit, integration and doc tests with the package
-# directory as the working directory, so that directory's name identifies the package. rustdoc
-# still compiles every doctest in every shard, and reports a skipped doctest as passed.
+# Cargo and the private archive runner both start each test executable from its package
+# directory. The same directory-to-shard mapping therefore applies to both execution modes.
+# Local historical runs also pass doctests through this runner. Archive consumers run the
+# complete Cargo doctest suite on shard 1.
 #
 # `--index` validates CLOUD_MEMBER_SHARD and prints this shard's index.
 set -euo pipefail

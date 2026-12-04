@@ -37,10 +37,12 @@ IDENTITY = re.compile(
 )
 # The PR suffix is display-only. Keep it optional so cleanup can still identify
 # image runs dispatched by older AppFlowy-CI revisions.
-IMAGE_REQUEST = re.compile(
-    r"CI images ([1-9][0-9]*)-([1-9][0-9]*) \([a-f0-9]{40}\)"
+HOSTED_REQUEST_SUFFIX = (
+    r"([1-9][0-9]*)-([1-9][0-9]*) \([a-f0-9]{40}\)"
     r"(?: \[PR #[1-9][0-9]*\])?"
 )
+IMAGE_REQUEST = re.compile("CI images " + HOSTED_REQUEST_SUFFIX)
+MEMBER_REQUEST = re.compile("CI member tests " + HOSTED_REQUEST_SUFFIX)
 # Commercial builds use brackets so that MCP's source-commit search sees only hosted images.
 COMMERCIAL_IMAGE_REQUEST = re.compile(
     r"CI images ([1-9][0-9]*)-([1-9][0-9]*) \[[a-f0-9]{40}\]"
@@ -307,11 +309,16 @@ def cleanup(request=api, *, apply=False):
             errors.append(str(error))
 
     for run in list(active_runs(CLOUD_REPO, request)):
-        if Path(run["path"]).name != "build_ci_images_self_hosted.yml":
-            continue
         title = run.get("display_title", "")
-        commercial = COMMERCIAL_IMAGE_REQUEST.fullmatch(title)
-        match = commercial or IMAGE_REQUEST.fullmatch(title)
+        private_workflow = Path(run["path"]).name
+        commercial = None
+        if private_workflow == "build_ci_member_tests.yml":
+            match = MEMBER_REQUEST.fullmatch(title)
+        elif private_workflow == "build_ci_images_self_hosted.yml":
+            commercial = COMMERCIAL_IMAGE_REQUEST.fullmatch(title)
+            match = commercial or IMAGE_REQUEST.fullmatch(title)
+        else:
+            continue
         if run["event"] != "workflow_dispatch" or not match:
             continue
         parent = tuple(map(int, match.groups()))

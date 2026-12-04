@@ -337,6 +337,27 @@ class CleanupTests(unittest.TestCase):
         self.api.runs[lifecycle.CLOUD_REPO] = [image(10, 9)]
         self.assertEqual(self.cleanup(), [])
 
+    def test_member_compiler_cleanup_requires_its_own_workflow_and_cancelled_integration_parent(self):
+        self.api.parents[(9, 1)] = {
+            **run(9, workflow="cloud_integration_ci.yaml", status="completed"),
+            "conclusion": "cancelled",
+        }
+        self.api.parents[(11, 1)] = {
+            **run(11, workflow="cloud_integration_ci.yaml", status="completed"),
+            "conclusion": "success",
+        }
+        def member(run_id, parent):
+            child = image(run_id, parent)
+            child["path"] = ".github/workflows/build_ci_member_tests.yml"
+            child["display_title"] = child["display_title"].replace("CI images ", "CI member tests ")
+            return child
+        valid = member(12, 9)
+        self.api.runs[lifecycle.CLOUD_REPO] = [
+            valid, member(13, 11), {**member(14, 9), "path": image(14, 9)["path"]},
+            {**member(15, 9), "display_title": image(15, 9)["display_title"]},
+        ]
+        self.assertEqual(self.cleanup(), [(lifecycle.CLOUD_REPO, 12)])
+
     def test_all_active_statuses_and_pages_are_visited(self):
         self.api.runs[lifecycle.CI_REPO] = [run(n) for n in range(1, 102)]
         self.api.runs[lifecycle.CI_REPO] += [
