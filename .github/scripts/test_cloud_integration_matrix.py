@@ -1124,10 +1124,9 @@ class PublishedGatewayWorkflowTests(unittest.TestCase):
   def test_published_gateway_preserves_source_image_artifacts_and_provenance(self):
     self.assertNotIn("companion-gateway-image", WORKFLOW.read_text())
     self.assertNotIn("script/ci/gateway_fixture.py", WORKFLOW.read_text())
-    download = self.step("Download Docker Images")["with"]
-    self.assertEqual(download["pattern"], "docker-image-*")
-    self.assertEqual(download["repository"], "AppFlowy-IO/AppFlowy-Cloud-Premium")
-    self.assertEqual(download["run-id"], "${{ needs.build_self_hosted.outputs.run_id }}")
+    download = self.step("Download Docker Images")
+    self.assertIn("download_cloud_build_artifacts.py images", download["run"])
+    self.assertEqual(download["env"]["PRIVATE_BUILD_RUN_ID"], "${{ needs.build_self_hosted.outputs.run_id }}")
     load = self.step("Load Docker Images")["run"]
     for service in ("cloud", "worker", "search", "mcp"):
       self.assertIn(f"gunzip -c appflowy_{service}.tar.gz | docker load", load)
@@ -1165,7 +1164,9 @@ class PublishedGatewayWorkflowTests(unittest.TestCase):
   def test_compose_starts_with_the_run_lock_and_propagates_registry_failures(self):
     step = self.step("Run Docker-Compose")
     prepare = self.step("Download the dependency manifest from the private build")
-    self.assertEqual(prepare["with"]["repository"], "AppFlowy-IO/AppFlowy-Cloud-Premium")
+    self.assertIn("download_cloud_build_artifacts.py manifest", prepare["run"])
+    self.assertEqual(prepare["env"]["PRIVATE_BUILD_RUN_ID"], "${{ needs.published_images.outputs.run_id }}")
+    self.assertEqual(prepare["env"]["PRIVATE_MANIFEST_NAME"], "${{ needs.published_images.outputs.artifact }}")
     script = step["run"].replace("${{ matrix.test_service }}", "core")
     script = script.replace("${{ matrix.fake_vision == true }}", "false")
     for status in (0, 24):

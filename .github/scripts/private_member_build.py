@@ -7,7 +7,7 @@ import sys
 import time
 
 from download_cloud_test_binaries import download_artifact, select_artifact
-from request_image_build import API_ROOT, REPOSITORY, GitHubAPIError, api
+from request_image_build import API_ROOT, REPOSITORY, GitHubAPIError, api, private_run_poll_interval
 
 WORKFLOW = "build_ci_member_tests.yml"
 ARCHIVE = "cloud-member-tests.tar.gz"
@@ -86,7 +86,8 @@ def wait_for_archive(inputs, run_id, builder_sha, request=api, now=time.monotoni
     if not re.fullmatch(r"[1-9]\d*", str(run_id)) or not re.fullmatch(r"[0-9a-f]{40}", builder_sha):
         raise ValueError("Expected the run ID and workflow commit from the private dispatch")
     url = f"https://github.com/{REPOSITORY}/actions/runs/{run_id}"
-    deadline = now() + 150 * 60
+    start = now()
+    deadline = start + 150 * 60
     while now() < deadline:
         run = request("GET", f"{API_ROOT}/runs/{run_id}")
         check_run(run, inputs, int(run_id))
@@ -100,7 +101,8 @@ def wait_for_archive(inputs, run_id, builder_sha, request=api, now=time.monotoni
             if not artifact.get("digest"):
                 raise ValueError("Private member archive is missing its GitHub SHA256 digest")
             return artifact
-        sleep(min(30, max(0, deadline - now())))
+        current = now()
+        sleep(min(private_run_poll_interval(current - start, 30), max(0, deadline - current)))
     raise TimeoutError(f"Timed out waiting for private member tests: {url}")
 
 

@@ -16,6 +16,7 @@ from unittest.mock import patch
 import zipfile
 
 import cloud_test_binaries as binaries
+import download_cloud_build_artifacts as build
 import download_cloud_test_binaries as download
 
 
@@ -71,9 +72,11 @@ def endpoint(responses):
                 self.send_header("Location", "/blob?signature=fixture-signed-query")
                 self.end_headers()
                 return
-            payload, length, status = responses[min(len(blobs), len(responses) - 1)]
+            payload, length, status, *headers = responses[min(len(blobs), len(responses) - 1)]
             blobs.append(payload)
             self.send_response(status)
+            for name, value in (headers[0] if headers else {}).items():
+                self.send_header(name, value)
             self.send_header("Content-Length", str(length))
             self.end_headers()
             try:
@@ -215,6 +218,63 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual(len(blobs), 1)
         self.assertFalse(self.destination.exists())
         self.assert_scratch_removed()
+
+    def test_throttled_download_waits_for_retry_after_and_primary_reset(self):
+        # GitHub sends epoch seconds for primary resets. The response may contain signed
+        # URLs and must never be used in diagnostics, even when it includes a throttle hint.
+        body = b"secondary rate limit; fixture-signed-query"
+        headers = {"Retry-After": "40", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1085"}
+        with endpoint([(body, len(body), 403, headers), (self.zipped, len(self.zipped), 200)
+                       ]) as (url, _, blobs), patch.object(download.time, "time", return_value=1000):
+            waits = []
+            with redirect_stdout(self.output):
+                download.download_artifact(self.artifact, self.destination, TOKEN, url=url,
+                                           wait=waits.append)
+        self.assertEqual(waits, [86])
+        self.assertEqual(len(blobs), 2)
+        self.assertEqual(self.destination.read_bytes(), self.payload)
+        self.assert_scratch_removed()
+
+    def test_throttled_download_fails_if_the_reset_exceeds_the_remaining_budget(self):
+        with endpoint([(b"", 0, 429, {"Retry-After": "1000"})]) as (url, _, blobs):
+            with self.assertRaisesRegex(TimeoutError, "retry exceeds"):
+                self.fetch(url, deadline=download.time.monotonic() + 10)
+        self.assertEqual(len(blobs), 1)
+        self.assertFalse(self.destination.exists())
+        self.assert_scratch_removed()
+
+    def test_required_images_and_optional_ai_require_matching_run_and_digest(self):
+        items = [dict(self.artifact, name=f"docker-image-{service}", id=index)
+                 for index, service in enumerate(("cloud", "worker", "search", "mcp", "ai"), 1)]
+        expected = sorted(f"appflowy_{item['name'].removeprefix('docker-image-')}.tar.gz"
+                          for item in items)
+        self.assertEqual([filename for _, filename in build.payloads("images", RUN, items)], expected)
+        self.assertNotIn("appflowy_ai.tar.gz", [filename for _, filename in
+                                               build.payloads("images", RUN, items[:-1])])
+        for bad in (items[1:], items + [items[-1]], items[:-1] + [dict(items[-1], digest=None)],
+                    [dict(items[0], expired=True)] + items[1:],
+                    [dict(items[0], workflow_run={"id": RUN + 1})] + items[1:]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                build.payloads("images", RUN, bad)
+
+    def test_manifest_download_requires_exact_name_run_digest_and_inner_filename(self):
+        name = "private-image-lock-987-2"
+        lock = b'{"services":{}}'
+        zipped = zip_payload(lock, "published-images.json")
+        item = dict(metadata(zipped), name=name)
+        for incorrect in ("private-image-lock-987-1", "../published-images.json"):
+            with self.assertRaises(ValueError):
+                build.payloads("manifest", RUN, [item], incorrect)
+        with self.assertRaises(ValueError):
+            build.payloads("manifest", RUN + 1, [item], name)
+        with self.assertRaises(ValueError):
+            build.payloads("manifest", RUN, [dict(item, digest="")], name)
+        [(verified, filename)] = build.payloads("manifest", RUN, [item], name)
+        destination = self.root / filename
+        with endpoint([(zipped, len(zipped), 200)]) as (url, _, _), redirect_stdout(self.output):
+            download.download_artifact(verified, destination, TOKEN, url=url,
+                                       archive_name=filename, verify_gzip=False)
+        self.assertEqual(destination.read_bytes(), lock)
 
     def test_resume_rejects_a_partial_response_without_the_expected_range(self):
         partial = self.root / "partial.zip"

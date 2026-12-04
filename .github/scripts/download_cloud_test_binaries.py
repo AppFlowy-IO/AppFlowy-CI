@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-from request_image_build import API_ROOT, REPOSITORY, api
+from request_image_build import API_ROOT, REPOSITORY, GitHubAPIError, api
 
 
 ARCHIVE_NAME = "cloud-tests.tar.gz"
@@ -45,18 +45,19 @@ class ArtifactRedirect(urllib.request.HTTPRedirectHandler):
         return redirected
 
 
-def select_artifact(source_sha, run_id, request=api, *, prefix="cloud-test-binaries"):
-    if not re.fullmatch(r"[a-f0-9]{40}", source_sha):
-        raise ValueError("Expected an immutable 40-character Cloud commit")
+def run_artifacts(run_id, request):
     if not re.fullmatch(r"[1-9][0-9]*", str(run_id)):
         raise ValueError("Expected the private build's positive run ID")
-    name = f"{prefix}-{source_sha}"
     result = request("GET", f"{API_ROOT}/runs/{run_id}/artifacts?per_page=100")
-    if result["total_count"] > 100:
-        raise ValueError("Private build has too many artifacts to select unambiguously")
-    matches = [artifact for artifact in result["artifacts"] if artifact["name"] == name]
+    if result["total_count"] != len(result["artifacts"]) or result["total_count"] > 100:
+        raise ValueError("Incomplete private build artifact list")
+    return result["artifacts"]
+
+
+def named_artifact(artifacts, name, run_id, *, require_digest):
+    matches = [artifact for artifact in artifacts if artifact["name"] == name]
     if len(matches) != 1:
-        raise ValueError("Expected exactly one source-specific Cloud test artifact")
+        raise ValueError(f"Expected exactly one {name} artifact")
     artifact = matches[0]
     if artifact["expired"] or artifact["workflow_run"]["id"] != int(run_id):
         raise ValueError("Cloud test artifact is expired or belongs to a different private run")
@@ -65,9 +66,16 @@ def select_artifact(source_sha, run_id, request=api, *, prefix="cloud-test-binar
     if not isinstance(artifact["size_in_bytes"], int) or artifact["size_in_bytes"] <= 0:
         raise ValueError("Cloud test artifact has no positive recorded size")
     digest = artifact.get("digest")
-    if digest and not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+    if (require_digest or digest) and not re.fullmatch(r"sha256:[a-f0-9]{64}", digest or ""):
         raise ValueError("Cloud test artifact has an unsupported digest")
     return artifact
+
+
+def select_artifact(source_sha, run_id, request=api, *, prefix="cloud-test-binaries"):
+    if not re.fullmatch(r"[a-f0-9]{40}", source_sha):
+        raise ValueError("Expected an immutable 40-character Cloud commit")
+    artifacts = run_artifacts(run_id, request)
+    return named_artifact(artifacts, f"{prefix}-{source_sha}", run_id, require_digest=False)
 
 
 def transfer(url, destination, artifact, token, *, timeout=ATTEMPT_SECONDS):
@@ -117,8 +125,17 @@ def transfer(url, destination, artifact, token, *, timeout=ATTEMPT_SECONDS):
                             resumable=True,
                         )
     except urllib.error.HTTPError as error:
-        # Throttling and server failures can succeed on a fresh request.
-        if error.code in (408, 429) or error.code >= 500:
+        if error.code in (403, 429):
+            # Only record a recognized throttle message. Blob errors may contain signed URLs.
+            with error:
+                body = error.read(4096).lower()
+            phrase = next((text for text in ("api rate limit exceeded", "secondary rate limit")
+                           if text.encode() in body), "")
+            limit = GitHubAPIError("GET", "artifact download", status=error.code,
+                                   headers=error.headers, message=phrase)
+            if limit.rate_limited:
+                raise limit from None
+        if error.code == 408 or error.code >= 500:
             raise TransferFailure(f"Artifact download HTTP {error.code}", resumable=True) from None
         raise ValueError(f"Artifact download HTTP {error.code}; verify artifact access") from None
     except (urllib.error.URLError, http.client.HTTPException, socket.timeout, ConnectionError):
@@ -133,7 +150,7 @@ def transfer(url, destination, artifact, token, *, timeout=ATTEMPT_SECONDS):
     print(f"Verified artifact {artifact['id']}: {received} bytes, {actual}", flush=True)
 
 
-def unpack_verified(download, destination, archive_name=ARCHIVE_NAME):
+def unpack_verified(download, destination, archive_name=ARCHIVE_NAME, *, verify_gzip=True):
     """Check both archive layers before publishing the one expected payload atomically."""
     with zipfile.ZipFile(download) as bundle:
         if bundle.namelist() != [archive_name]:
@@ -145,35 +162,47 @@ def unpack_verified(download, destination, archive_name=ARCHIVE_NAME):
             shutil.copyfileobj(source, output, CHUNK_BYTES)
     # A valid ZIP digest cannot establish the producer's inner gzip is complete. Read through
     # its trailer too; a malformed published artifact is a hard error, not a download retry.
-    with gzip.open(destination, "rb") as source:
-        while source.read(CHUNK_BYTES):
-            pass
+    if verify_gzip:
+        with gzip.open(destination, "rb") as source:
+            while source.read(CHUNK_BYTES):
+                pass
 
 
 def download_artifact(artifact, destination, token, *, attempts=ATTEMPTS,
-                      timeout=ATTEMPT_SECONDS, wait=time.sleep, url=None, archive_name=ARCHIVE_NAME):
+                      timeout=ATTEMPT_SECONDS, wait=time.sleep, url=None, archive_name=ARCHIVE_NAME,
+                      deadline=None, verify_gzip=True):
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     url = url or f"https://api.github.com/repos/{REPOSITORY}/actions/artifacts/{artifact['id']}/zip"
+    if deadline is None:
+        deadline = time.monotonic() + attempts * timeout + 60
     with tempfile.TemporaryDirectory(prefix=".cloud-test-download-", dir=destination.parent) as scratch:
         downloaded = Path(scratch) / "artifact.zip"
         for attempt in range(1, attempts + 1):
             try:
-                transfer(url, downloaded, artifact, token, timeout=timeout)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Private artifact download reached its deadline")
+                transfer(url, downloaded, artifact, token, timeout=min(timeout, remaining))
                 break
-            except TransferFailure as error:
+            except (TransferFailure, GitHubAPIError) as error:
                 # The immutable artifact ID and final digest still fence the complete payload.
                 # Keep an interrupted prefix so a slow 3 GiB transfer can progress across attempts.
-                if not error.resumable:
+                if isinstance(error, TransferFailure) and not error.resumable:
                     downloaded.unlink(missing_ok=True)
                 print(f"Artifact download attempt {attempt}/{attempts} failed: {error}", flush=True)
                 if attempt == attempts:
                     raise TransferFailure("Cloud test artifact download exhausted its attempts") from None
-                wait(min(2 ** attempt, 10))
+                delay = (error.retry_delay(attempt - 1, time.time())
+                         if isinstance(error, GitHubAPIError) else min(2 ** attempt, 10))
+                if time.monotonic() + delay >= deadline:
+                    raise TimeoutError("Next private artifact retry exceeds its deadline") from None
+                print(f"Retrying artifact {artifact['id']} in {delay:.0f}s", flush=True)
+                wait(delay)
         archive = Path(scratch) / archive_name
-        unpack_verified(downloaded, archive, archive_name)
+        unpack_verified(downloaded, archive, archive_name, verify_gzip=verify_gzip)
         archive.replace(destination)
-    print(f"Published verified Cloud test archive: {destination}", flush=True)
+    print(f"Published verified artifact: {destination}", flush=True)
 
 
 def main():

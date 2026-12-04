@@ -141,7 +141,9 @@ Merge the Cloud Premium builder's `ci_tools_sha` support before enabling this ca
 `AppFlowy-IO/AppFlowy-Cloud-Premium`; AppFlowy-CI needs no registered runner.
 
 Every integration run uses the private self-hosted image build. The workflow dispatches one private
-build and waits up to 330 minutes, reporting progress about once per minute. It links that build in
+build and waits up to 330 minutes. For the first three minutes, the image and contract observers
+check GitHub every 15 and 30 seconds respectively. After that, each polls every 90 seconds so
+concurrent revisions leave API capacity for downloading private artifacts. Each image job links its build in
 its job summary. Status/discovery/artifact reads receive at most four attempts within that original
 wait budget. Rate limits honor `Retry-After` and primary-limit reset headers; secondary limits without
 a hint wait at least a minute, while transient network/5xx failures use bounded exponential backoff.
