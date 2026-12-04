@@ -6,7 +6,9 @@ import signal
 import time
 from pathlib import Path
 
-from request_image_build import API_ROOT, REPOSITORY, ObservationUnavailable, api_once, read_with_retry
+from request_image_build import (
+    API_ROOT, REPOSITORY, GitHubAPIError, ObservationUnavailable, api_once, read_with_retry,
+)
 
 
 def run_contract(inputs, *, request=api_once, wait=time.sleep, now=time.monotonic):
@@ -30,11 +32,20 @@ def run_contract(inputs, *, request=api_once, wait=time.sleep, now=time.monotoni
 
     old = {sig: signal.signal(sig, cancel) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
-        deadline = now() + 350 * 60
+        start = now()
+        deadline = start + 350 * 60
+        visibility_deadline = start + 180
         previous = None
         while now() < deadline:
             try:
                 run = read_with_retry(request, path, deadline, wait, now, time.time)
+            except GitHubAPIError as error:
+                # The dispatch response can reach us before the run is visible on the reads API.
+                remaining = visibility_deadline - now()
+                if error.status != 404 or previous is not None or remaining <= 0:
+                    raise
+                wait(min(5, remaining))
+                continue
             except ObservationUnavailable:
                 if now() >= deadline:
                     break
