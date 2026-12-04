@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cancel merged-PR CI runs and obsolete Cloud integration image builds."""
+"""Cancel merged-PR validation and private builds owned by its public requesters."""
 
 import argparse
 from functools import cache
@@ -43,6 +43,11 @@ HOSTED_REQUEST_SUFFIX = (
 )
 IMAGE_REQUEST = re.compile("CI images " + HOSTED_REQUEST_SUFFIX)
 MEMBER_REQUEST = re.compile("CI member tests " + HOSTED_REQUEST_SUFFIX)
+CONTRACT_WORKFLOW_PATH = ".github/workflows/native_contract_self_hosted.yml"
+CONTRACT_REQUEST = re.compile(
+    r"Native contract (?:cache |all |presentation |permission (?:[1-9][0-9]*/[1-9][0-9]*)?)"
+    r" · [a-f0-9]{40} · ([1-9][0-9]*)-([1-9][0-9]*)"
+)
 # Commercial builds use brackets so that MCP's source-commit search sees only hosted images.
 COMMERCIAL_IMAGE_REQUEST = re.compile(
     r"CI images ([1-9][0-9]*)-([1-9][0-9]*) \[[a-f0-9]{40}\]"
@@ -95,13 +100,15 @@ def identity(run):
     )
 
 
-def native_pr_number(run, request=api):
+def native_pr_number(run, request=api, *, base_repo=CI_REPO):
     """Native PR ownership comes from GitHub's association, never the title."""
+    if base_repo not in {CI_REPO, CLOUD_REPO}:
+        raise ValueError("Unsupported native PR repository")
     associations = run.get("pull_requests")
     if run.get("event") != "pull_request" or not isinstance(associations, list):
         return None
     if not associations:
-        association = native_commit_association(run, request)
+        association = native_commit_association(run, request, base_repo=base_repo)
         if association is None:
             return None
         associations = [association]
@@ -114,7 +121,7 @@ def native_pr_number(run, request=api):
     if type(number) is not int or number <= 0 or not isinstance(base, dict):
         return None
     repo = base.get("repo")
-    repo_url = f"https://api.github.com/repos/{CI_REPO}"
+    repo_url = f"https://api.github.com/repos/{base_repo}"
     if not isinstance(repo, dict) or repo.get("url") != repo_url:
         return None
     if association.get("url") != f"{repo_url}/pulls/{number}":
@@ -122,7 +129,7 @@ def native_pr_number(run, request=api):
     return number
 
 
-def native_commit_association(run, request):
+def native_commit_association(run, request, *, base_repo):
     # GitHub can clear a native run's PR association after merge. Resolve only
     # its exact current PR head; branch names or ancestor commits are ambiguous.
     sha = run.get("head_sha")
@@ -142,7 +149,7 @@ def native_commit_association(run, request):
         return None
     # Two results already prove ambiguity; never select a merged PR while
     # another PR shares this commit, or paginate to search for a preferred match.
-    candidates = request("GET", f"repos/{CI_REPO}/commits/{sha}/pulls?per_page=2")
+    candidates = request("GET", f"repos/{base_repo}/commits/{sha}/pulls?per_page=2")
     if not isinstance(candidates, list) or len(candidates) != 1 or not isinstance(candidates[0], dict):
         return None
     candidate = candidates[0]
@@ -237,6 +244,30 @@ def find_children(names, parent, request=api, wait=time.sleep, now=time.monotoni
         wait(5)
 
 
+def private_requester(run):
+    """Return the expected public workflow and immutable requester ID/attempt."""
+    if run.get("event") != "workflow_dispatch":
+        return None
+    title = run.get("display_title") or ""
+    path = run.get("path")
+    workflow = INTEGRATION_WORKFLOW
+    if path == ".github/workflows/build_ci_member_tests.yml":
+        match = MEMBER_REQUEST.fullmatch(title)
+    elif path == CONTRACT_WORKFLOW_PATH and run.get("head_branch") == "main":
+        match = CONTRACT_REQUEST.fullmatch(title)
+    elif path == ".github/workflows/build_ci_images_self_hosted.yml":
+        match = COMMERCIAL_IMAGE_REQUEST.fullmatch(title)
+        if match:
+            workflow = CHILD_WORKFLOWS["commercial"]
+        else:
+            match = IMAGE_REQUEST.fullmatch(title)
+    else:
+        return None
+    if match:
+        return workflow, tuple(map(int, match.groups()))
+    return None
+
+
 def cleanup(request=api, *, apply=False):
     """Read trusted API identities; missing legacy dispatch metadata is never guessed."""
     cancelled = set()
@@ -263,12 +294,17 @@ def cleanup(request=api, *, apply=False):
             # immediately before writing if the run was retried during this scan.
             if current["status"] == "completed" or current["run_attempt"] != run["run_attempt"]:
                 return
+            if native_pr is None and any(
+                current.get(key) != run.get(key)
+                for key in ("path", "event", "display_title", "head_branch")
+            ):
+                return
             if native_pr is not None and run.get("pull_requests") == [] and any(
                 current.get(key) != run.get(key)
                 for key in ("head_sha", "head_branch", "head_repository")
             ):
                 return
-            if native_pr is not None and native_pr_number(current, request) != native_pr:
+            if native_pr is not None and native_pr_number(current, request, base_repo=repo) != native_pr:
                 return
         print(f"{'Cancel' if apply else 'Would cancel'} {repo} run {run['id']}: {reason}", flush=True)
         if apply:
@@ -287,12 +323,17 @@ def cleanup(request=api, *, apply=False):
         if repo == CI_REPO and cloud_integration(run):
             cancelled.add((run["id"], run["run_attempt"]))
 
+    def cancel_native(repo, run):
+        number = native_pr_number(run, request, base_repo=repo)
+        if number is None or not merged(repo, number):
+            return False
+        cancel(repo, run, f"{repo} PR #{number} is merged", native_pr=number)
+        return True
+
     runs = list(active_runs(CI_REPO, request))
     for run in runs:
         try:
-            native_pr = native_pr_number(run, request)
-            if native_pr is not None and merged(CI_REPO, native_pr):
-                cancel(CI_REPO, run, f"{CI_REPO} PR #{native_pr} is merged", native_pr=native_pr)
+            if cancel_native(CI_REPO, run):
                 continue
             info = identity(run)
             if info and info[1] and merged(info[0], info[1]):
@@ -313,32 +354,32 @@ def cleanup(request=api, *, apply=False):
             errors.append(str(error))
 
     for run in list(active_runs(CLOUD_REPO, request)):
-        title = run.get("display_title", "")
-        private_workflow = Path(run["path"]).name
-        commercial = None
-        if private_workflow == "build_ci_member_tests.yml":
-            match = MEMBER_REQUEST.fullmatch(title)
-        elif private_workflow == "build_ci_images_self_hosted.yml":
-            commercial = COMMERCIAL_IMAGE_REQUEST.fullmatch(title)
-            match = commercial or IMAGE_REQUEST.fullmatch(title)
-        else:
-            continue
-        if run["event"] != "workflow_dispatch" or not match:
-            continue
-        parent = tuple(map(int, match.groups()))
         try:
-            # Also scope already-finished requesters by workflow. A cancelled
-            # client run must never authorize a private image cancellation.
-            if commercial or parent not in cancelled:
-                workflow = CHILD_WORKFLOWS["commercial"] if commercial else INTEGRATION_WORKFLOW
-                requester = parent_run(*parent)
-                if (
-                    Path(requester["path"]).name != workflow
-                    or requester.get("event") not in {"repository_dispatch", "workflow_dispatch"}
-                    or not parent_cancelled(requester)
-                ):
-                    continue
-            cancel(CLOUD_REPO, run, f"requesting CI attempt {parent[0]}-{parent[1]} was cancelled")
+            if cancel_native(CLOUD_REPO, run):
+                continue
+            owner = private_requester(run)
+            if not owner:
+                continue
+            workflow, parent = owner
+            reason = f"requesting CI attempt {parent[0]}-{parent[1]}"
+            contract = run["path"] == CONTRACT_WORKFLOW_PATH
+            if not contract and workflow == INTEGRATION_WORKFLOW and parent in cancelled:
+                cancel(CLOUD_REPO, run, reason + " was cancelled")
+                continue
+
+            # The requester may have finished before the PR merged. Its own source
+            # identity determines ownership; a post-merge run can use the same SHA.
+            requester = parent_run(*parent)
+            if ((requester.get("id"), requester.get("run_attempt")) != parent
+                    or requester.get("path") != f".github/workflows/{workflow}"
+                    or requester.get("event") not in {"repository_dispatch", "workflow_dispatch"}):
+                continue
+            info = identity(requester)
+            if info and info[0] == CLOUD_REPO and info[1] and merged(CLOUD_REPO, info[1]):
+                cancel(CLOUD_REPO, run, reason + f" belongs to merged Cloud PR #{info[1]}")
+            elif not contract and parent_cancelled(requester):
+                # Preserve cancellation propagation for historical image/compiler requests.
+                cancel(CLOUD_REPO, run, reason + " was cancelled")
         except (ApiError, subprocess.TimeoutExpired) as error:
             errors.append(str(error))
     if errors:
