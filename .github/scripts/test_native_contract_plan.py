@@ -196,3 +196,134 @@ class PublishedImageTests(unittest.TestCase):
                                     {"artifacts":[dict(artifact,workflow_run={"id": 99})]}])
         with self.assertRaisesRegex(RuntimeError, "without its dependency manifest"):
             private_lock.locate(sha,"123",1,"2",request=request)
+
+    def test_manifest_survives_delayed_dispatch_and_queued_private_producer(self):
+        source = "a" * 40
+        elapsed = 0
+        discovery = []
+        polls = []
+        run = {"id": 42, "status": "in_progress", "display_title": f"CI images 123-2 ({source}) [PR #4]"}
+        artifact = {"name": "private-image-lock-123-2", "expired": False, "workflow_run": {"id": 42}}
+
+        def request(method, path):
+            self.assertEqual(method, "GET")
+            if path == f"repos/{private_lock.REPOSITORY}":
+                return {"private": True}
+            if "/workflows/" in path:
+                discovery.append(elapsed)
+                return {"workflow_runs": [run] if elapsed >= 12 * 60 else []}
+            if path.endswith("/runs/42"):
+                return run
+            if "/artifacts?" in path:
+                return {"artifacts": [artifact] if elapsed >= 45 * 60 else []}
+            if "/jobs?" in path:
+                return {"jobs": [{"name": "Pin published dependencies for integration tests", "status": "queued"}]}
+            self.fail(f"Unexpected endpoint {path}")
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            polls.append(seconds)
+            self.assertLessEqual(elapsed, 46 * 60)
+
+        self.assertEqual(private_lock.locate(source, "123", 2, "4", request=request,
+                                             now=lambda: elapsed, sleep=sleep),
+                         (42, artifact["name"]))
+        self.assertEqual(discovery[-1], 12 * 60)
+        self.assertLess(len(polls), 55)
+        self.assertEqual(elapsed, 45 * 60)
+
+    def test_manifest_reports_failed_requester_or_publisher_before_deadline(self):
+        source = "a" * 40
+        run = {"id": 42, "status": "in_progress", "display_title": f"CI images 123-1 ({source})"}
+        for name, responses in (
+            ("Wait for self-hosted images and Cloud test binaries", [{"workflow_runs": []}]),
+            ("Pin published dependencies for integration tests", [{"workflow_runs": [run]}, {"artifacts": []}]),
+        ):
+            with self.subTest(name=name):
+                failure = {"name": name, "status": "completed", "conclusion": "failure"}
+                request = Mock(side_effect=[{"private": True}, *responses, {"jobs": [failure]}])
+                with self.assertRaisesRegex(RuntimeError, f"{name} concluded failure"):
+                    private_lock.locate(source, "123", 1, "", request=request,
+                                        sleep=lambda _: self.fail("Failed producer must stop the wait"))
+
+    def test_manifest_stops_when_dispatch_never_arrives(self):
+        elapsed = 0
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            self.assertLessEqual(elapsed, 360 * 60)
+
+        def request(method, path):
+            if "/workflows/" in path:
+                return {"workflow_runs": []}
+            if "/jobs?" in path:
+                return {"jobs": []}
+            return {"private": True}
+
+        with self.assertRaisesRegex(TimeoutError, "in time"):
+            private_lock.locate("a" * 40, "123", 1, "", request=request,
+                                now=lambda: elapsed, sleep=sleep)
+        jobs = yaml.safe_load((Path(__file__).resolve().parents[1] / "workflows/cloud_integration_ci.yaml").read_text())["jobs"]
+        self.assertGreaterEqual(elapsed, 330 * 60)
+        self.assertLess(elapsed, jobs["published_images"]["timeout-minutes"] * 60)
+        self.assertEqual(jobs["published_images"]["timeout-minutes"], jobs["build_self_hosted"]["timeout-minutes"])
+
+    def test_manifest_is_available_while_private_run_is_still_queued(self):
+        sha = "a" * 40
+        run = {"id": 42, "display_title": f"CI images 123-1 ({sha})", "status": "queued"}
+        artifact = {"name": "private-image-lock-123-1", "expired": False, "workflow_run": {"id": 42}}
+        request = Mock(side_effect=[{"private": True}, {"workflow_runs": [run]}, {"artifacts": [artifact]}])
+        self.assertEqual(private_lock.locate(sha, "123", 1, "", request=request,
+                                             sleep=lambda _: self.fail("The artifact is already published")),
+                         (42, artifact["name"]))
+
+    def test_manifest_recovers_transient_reads_and_new_endpoint_visibility(self):
+        sha = "a" * 40
+        run = {"id": 42, "status": "queued", "display_title": f"CI images 123-1 ({sha})"}
+        artifact = {"name": "private-image-lock-123-1", "expired": False, "workflow_run": {"id": 42}}
+        invisible = private_lock.GitHubAPIError("GET", "new", status=404)
+        server = private_lock.GitHubAPIError("GET", "list", status=503)
+        limited = private_lock.GitHubAPIError("GET", "artifacts", status=429, headers={"Retry-After": "70"})
+        request = Mock(side_effect=[
+            {"private": True}, server, {"workflow_runs": []}, invisible,  # public attempt jobs
+            {"workflow_runs": [run]}, invisible,                        # private artifacts
+            invisible,                                                  # private run endpoint
+            run, limited, {"artifacts": []}, invisible,                 # private job list
+            run, {"artifacts": [artifact]},
+        ])
+        delays = []
+        self.assertEqual(private_lock.locate(sha, "123", 1, "", request=request,
+                                             now=lambda: sum(delays), sleep=delays.append),
+                         (42, artifact["name"]))
+        self.assertIn(2, delays)
+        self.assertIn(70, delays)
+
+    def test_manifest_denied_or_persistently_missing_endpoint_fails(self):
+        sha = "a" * 40
+        def request(_, path):
+            if "/attempts/" in path:
+                raise private_lock.GitHubAPIError("GET", path, status=404)
+            return {"workflow_runs": []} if "/workflows/" in path else {"private": True}
+
+        elapsed = []
+        with self.assertRaises(private_lock.GitHubAPIError) as caught:
+            private_lock.locate(sha, "123", 1, "", request=request,
+                                now=lambda: sum(elapsed), sleep=elapsed.append)
+        self.assertEqual(caught.exception.status, 404)
+        self.assertEqual(sum(elapsed), 180)
+        denied = private_lock.GitHubAPIError("GET", "repository", status=403)
+        with self.assertRaises(private_lock.GitHubAPIError):
+            private_lock.locate(sha, "123", 1, "", request=Mock(side_effect=denied),
+                                sleep=lambda _: self.fail("Denied access must fail promptly"))
+
+    def test_manifest_rate_limit_backoff_cannot_exceed_overall_deadline(self):
+        limited = private_lock.GitHubAPIError("GET", "runs", status=429, headers={"Retry-After": "86400"})
+        elapsed = []
+        request = Mock(side_effect=[{"private": True}, limited])
+        with self.assertRaisesRegex(TimeoutError, "in time"):
+            private_lock.locate("a" * 40, "123", 1, "", request=request,
+                                now=lambda: sum(elapsed), sleep=elapsed.append)
+        self.assertEqual(elapsed, [350 * 60])
+        self.assertEqual(request.call_count, 2)
