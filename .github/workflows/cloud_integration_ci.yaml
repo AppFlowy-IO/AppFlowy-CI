@@ -741,6 +741,14 @@ jobs:
             # the compiler outputs are cached, and a build on top the first time.
             timeout_minutes: 180
     steps:
+      - name: Require the shared member compiler request
+        if: >-
+          env.CLOUD_MEMBER_PREBUILT == 'true' && (needs.request_member_tests.result != 'success' ||
+          !needs.request_member_tests.outputs.run_id || !needs.request_member_tests.outputs.builder_sha ||
+          !needs.request_member_tests.outputs.request_id)
+        run: |
+          echo "::error::The private member compiler request did not supply a verified run. Check the request job."
+          exit 1
       - name: Checkout Private Repo
         uses: actions/checkout@v4
         with:

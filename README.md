@@ -332,7 +332,9 @@ The SQL fixtures use the job's PostgreSQL; MCP token fixtures use the isolated t
 These native package tests use the same resolved Cloud SHA as that run's images and root tests.
 
 With shared member compilation enabled on CI `main`, the integration workflow dispatches one private member compiler alongside the
-image build. Each member shard downloads the SHA-specific artifact from that exact compiler
+image build. The request waits up to three minutes for GitHub to identify the compiler run by
+its request title, workflow, branch and commit. If verification fails, the four member shards
+stop before fixture setup. Each member shard downloads the SHA-specific artifact from the verified
 run and checks its digest. Other integration lanes can start as soon as their images are ready.
 Failed-job reruns reuse the original compiler run ID. If the compiler itself failed, rerun that
 private run before retrying the public shards, or rerun the full public workflow for a fresh
