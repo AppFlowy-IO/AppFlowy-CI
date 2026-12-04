@@ -4,7 +4,7 @@ import unittest
 
 from ci_run_lifecycle import CHILD_WORKFLOWS, CI_REPO, CLIENT_REPO, CLOUD_REPO
 from request_image_build import GitHubAPIError
-from webhook_monitor import discover_runs, observe_children, requested_runs
+from webhook_monitor import discover_runs, merged_before_dispatch, observe_children, requested_runs
 
 
 IDS = {"rustlint": 10, "integration": 20, "commercial": 30}
@@ -22,6 +22,33 @@ def run(name, state, attempt=1, *, pr="42"):
 
 
 class WebhookMonitorTests(unittest.TestCase):
+    def test_dispatch_checks_only_known_pr_events_and_source(self):
+        calls = []
+        def verify(method, path):
+            calls.append((method, path))
+            return {"state": "closed", "merged": True}
+        for source in (CLIENT_REPO, CLOUD_REPO):
+            for kind in ("pr_opened", "pr_sync"):
+                self.assertTrue(merged_before_dispatch(source, "42", kind, verify))
+                self.assertEqual(calls.pop(), ("GET", f"repos/{source}/pulls/42"))
+            for kind, number in [("push", "42"), ("push", ""), ("", ""), ("", "42")]:
+                self.assertFalse(merged_before_dispatch(source, number, kind, verify))
+        for source, number in [(CI_REPO, "42"), ("other/repo", "42"), (CLIENT_REPO, ""),
+                               (CLOUD_REPO, "-1"), (CLIENT_REPO, "1/2")]:
+            with self.assertRaises(ValueError):
+                merged_before_dispatch(source, number, "pr_sync", verify)
+        self.assertEqual(calls, [])
+
+    def test_open_closed_unmerged_and_failed_reads_cannot_report_a_merge(self):
+        for state in ("open", "closed"):
+            self.assertFalse(merged_before_dispatch(CLOUD_REPO, "42", "pr_opened",
+                             lambda *_: {"state": state, "merged": False, "merged_at": None}))
+        for status in (403, 404, 503):
+            def unavailable(method, path):
+                raise GitHubAPIError(method, path, status=status)
+            with self.subTest(status=status), self.assertRaises(GitHubAPIError):
+                merged_before_dispatch(CLOUD_REPO, "42", "pr_sync", unavailable)
+
     def observe(self, responses, *, event="pr_sync", timeout=7200, parent=(90, 1)):
         self.reads, self.sleeps = [], []
         clock = 0

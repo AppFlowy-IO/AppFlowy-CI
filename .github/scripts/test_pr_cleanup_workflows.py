@@ -227,6 +227,36 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
         for job_name in ("dispatch-workflows", "create-pr-comment"):
             self.assertNotIn("event_type", workflow["jobs"][job_name].get("if", ""))
 
+    def test_merged_queue_entry_skips_fanout_discovery_pr_comment_and_review(self):
+        workflow = self.workflows["webhook_receiver.yaml"]
+        jobs = workflow["jobs"]
+        dispatch = jobs["dispatch-workflows"]
+        steps = dispatch["steps"]
+        by_id = {step["id"]: step for step in steps if "id" in step}
+        gate = by_id["source_pr"]
+        self.assertEqual(steps[0]["with"]["ref"], "${{ github.event.repository.default_branch }}")
+        self.assertEqual(steps[1], gate)
+        self.assertEqual(gate["env"]["GH_TOKEN"], "${{ secrets.ADMIN_GITHUB_TOKEN }}")
+        for kind in ("pr_opened", "pr_sync", "push", ""):
+            for ctx in (event_context(workflow, payload={"event_type": kind, "pr_number": 42}),
+                        event_context(workflow, event="workflow_dispatch", inputs={"event_type": kind})):
+                self.assertEqual(evaluate_expression(gate["if"], ctx), kind in ("pr_opened", "pr_sync"))
+        for result in ("true", "false", ""):
+            ctx = {"steps": {"source_pr": {"outputs": {"merged": result}}}}
+            parse = evaluate_expression(by_id["parse"]["if"], ctx)
+            self.assertEqual(parse, result != "true")
+            ctx["steps"]["parse"] = {"outcome": "success" if parse else "skipped", "outputs": {}}
+            self.assertEqual(evaluate_expression(by_id["get_run_urls"]["if"], ctx), parse)
+            if not parse:
+                triggers = [s for s in steps if "repository-dispatch@" in s.get("uses", "")]
+                self.assertTrue(triggers)
+                for trigger in triggers:
+                    self.assertFalse(evaluate_expression(trigger["if"], ctx), trigger["name"])
+        self.assertEqual(dispatch["outputs"]["pr_number"], "${{ steps.parse.outputs.pr_number }}")
+        self.assertEqual(jobs["create-pr-comment"]["if"], "needs.dispatch-workflows.outputs.pr_number")
+        self.assertIn("create-pr-comment", jobs["auto-approve-pr"]["needs"])
+        self.assertNotIn("always()", jobs["auto-approve-pr"]["if"])
+
     def test_approval_reads_public_actions_with_the_repo_token(self):
         jobs = self.workflows["webhook_receiver.yaml"]["jobs"]
         self.assertEqual(jobs["auto-approve-pr"]["permissions"],
