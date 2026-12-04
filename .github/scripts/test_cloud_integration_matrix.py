@@ -1161,6 +1161,37 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
 
 
 class PublishedGatewayWorkflowTests(unittest.TestCase):
+  def test_manifest_is_a_prerequisite_for_fanout_and_failure_is_reported(self):
+    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    for job in ("request_member_tests", "verify_test_module_coverage", "build_self_hosted"):
+      self.assertIn("published_images", jobs[job]["needs"], job)
+    for job in ("cache-contracts", "cache-observability", "presentation-contracts",
+                "presentation-acceptance"):
+      self.assertIn("verify_test_module_coverage", jobs[job]["needs"], job)
+    self.assertIn("needs.published_images.result == 'success'", jobs["test"]["if"])
+    self.assertIn("published_images", jobs["notify-webhook"]["needs"])
+
+  def test_cleanup_requires_a_failed_manifest_from_the_exact_cloud_pr_revision(self):
+    from test_pr_cleanup_workflows import evaluate_expression, event_context
+    workflow = yaml.safe_load(WORKFLOW.read_text())
+    job = workflow["jobs"]["stop_after_manifest_failure"]
+    sha = "c" * 40
+    def enabled(*, result="failure", event="pr_sync", revision=sha, number=1746,
+                branch="refs/heads/main", cancelled=False):
+      context = event_context(workflow, ref=branch, payload={
+        "event_type": event, "validation_sha": revision, "pr_number": number,
+      })
+      context["needs"] = {"published_images": {"result": result}, "image_source": {"outputs": {"sha": sha}}}
+      context["cancelled"] = cancelled
+      return bool(evaluate_expression(job["if"], context))
+    self.assertTrue(enabled())
+    self.assertTrue(enabled(event="pr_opened"))
+    for change in ({"result": "success"}, {"result": "skipped"}, {"result": "cancelled"},
+                   {"revision": ""}, {"revision": "d" * 40}, {"event": "push"}, {"number": None},
+                   {"branch": "refs/heads/feature"}, {"cancelled": True}):
+      with self.subTest(change=change):
+        self.assertFalse(enabled(**change))
+
   def test_public_image_jobs_have_no_image_export_or_public_artifact_upload(self):
     jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
     for job in ("published_images", "test", "presentation-acceptance"):

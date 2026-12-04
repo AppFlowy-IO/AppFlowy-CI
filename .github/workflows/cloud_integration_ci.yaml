@@ -2,7 +2,7 @@ name: AppFlowy-Cloud Integration Tests
 run-name: >-
   [ci-v2 source=${{ github.event_name == 'pull_request' && github.repository || 'AppFlowy-IO/AppFlowy-Cloud-Premium' }}
   pr=${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'workflow_dispatch' && inputs.pr_number || (github.event.client_payload.event_type == 'pr_opened' || github.event.client_payload.event_type == 'pr_sync') && github.event.client_payload.pr_number || 'none' }}
-  parent=${{ github.event.client_payload.parent_run_id && format('{0}-{1}', github.event.client_payload.parent_run_id, github.event.client_payload.parent_run_attempt) || 'none' }}]
+  parent=${{ github.event.client_payload.parent_run_id && format('{0}-{1}', github.event.client_payload.parent_run_id, github.event.client_payload.parent_run_attempt) || 'none' }}]${{ github.event.client_payload.validation_sha && format(' [validation={0}]', github.event.client_payload.validation_sha) || '' }}
   ${{ github.workflow }}
 
 on:
@@ -148,9 +148,35 @@ jobs:
           SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
         run: python3 -B .github/scripts/selected_image_build.py manifest
 
+  stop_after_manifest_failure:
+    name: Stop CI after a failed dependency manifest
+    needs: [image_source, published_images]
+    if: >-
+      !cancelled() && needs.published_images.result == 'failure' &&
+      github.repository == 'AppFlowy-IO/AppFlowy-CI' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'repository_dispatch' && github.event.client_payload.pr_number &&
+      (github.event.client_payload.event_type == 'pr_opened' || github.event.client_payload.event_type == 'pr_sync') &&
+      github.event.client_payload.validation_sha == needs.image_source.outputs.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Release runners working on this failed validation
+        env:
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
+        run: >-
+          python3 -B .github/scripts/ci_run_lifecycle.py
+          --failed-manifest "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" --source-sha "$SOURCE_SHA" --apply
+
   request_member_tests:
     name: Request shared library test binaries
-    needs: image_source
+    needs: [image_source, published_images]
     # The private compiler accepts tools from CI main. Manual workflow branches and
     # image-builder validation refs keep their original local compilation path.
     if: >-
@@ -212,7 +238,7 @@ jobs:
   # job fails naming any test-bearing module or target missing from the matrix.
   verify_test_module_coverage:
     name: Verify test module coverage
-    needs: image_source
+    needs: [image_source, published_images]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:

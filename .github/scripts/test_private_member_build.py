@@ -112,7 +112,7 @@ class PrivateMemberBuildTest(unittest.TestCase):
         self.assertIs(inputs["shared_member_tests"]["default"], False)
         self.assertEqual(inputs["shared_member_tests"]["type"], "boolean")
         dispatch = jobs["request_member_tests"]
-        self.assertEqual(dispatch["needs"], "image_source")
+        self.assertEqual(set(dispatch["needs"]), {"image_source", "published_images"})
         self.assertIn("github.ref == 'refs/heads/main'", dispatch["if"])
         self.assertIn("inputs.image_workflow_ref == 'main'", dispatch["if"])
         self.assertIn("(vars.CLOUD_SHARED_MEMBER_TESTS == 'true' || "
