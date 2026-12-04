@@ -2,9 +2,10 @@
 
 The implementation is in `cloud_integration_ci.yaml`. It adds four **Presentation contracts**
 jobs and the required **Presentation acceptance (native stack and Gateway)** job. All use the
-same immutable Cloud SHA as the image build and pinned CI tools from the public run. They wait
-for the image build gate. They do not change the existing Shared libraries feature graph or
-root binary archive, and they report failures through the existing integration aggregate.
+same immutable Cloud SHA as the image build and pinned CI tools from the public run. The four
+package checks start when source and coverage verification succeed. The native acceptance job
+also waits for the private dependency manifest. The final integration result includes the image
+build, package checks, and selected native acceptance job.
 
 The package setup step has a 20-minute limit. It selects Ubuntu's primary archive on runners
 configured with the Azure or US East 2 EC2 mirror and bounds retries before installing the

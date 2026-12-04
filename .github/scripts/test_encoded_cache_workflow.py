@@ -31,6 +31,7 @@ REPORTED_JOBS = (
     "image_build_gate",
     "test",
     "published_images",
+    "presentation-contracts",
     "presentation-acceptance",
     *CACHE_JOBS,
 )
@@ -228,11 +229,8 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
                     "needs.verify_test_module_coverage.outputs.encoded_cache_available == 'true'",
                     job["if"],
                 )
-                if name == "cache-observability":
-                    self.assertIn("image_build_gate", dependencies)
-                    self.assertIn("needs.image_build_gate.result == 'success'", job["if"])
-                else:
-                    self.assertNotIn("image_build_gate", dependencies)
+                self.assertEqual(set(dependencies), {"image_source", "verify_test_module_coverage"})
+                if name == "cache-contracts":
                     self.assertIn("needs.verify_test_module_coverage.outputs.run_cache", job["if"])
                 checkout = next(
                     step for step in job["steps"]
@@ -400,8 +398,8 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
                 with self.subTest(job=job, run=run):
                     self.assertEqual(self.aggregate({job: "skipped"}, {capability: "true", selection: run}), status)
 
-    def test_each_cache_failure_overrides_successful_integration_tests(self):
-        for job in CACHE_JOBS:
+    def test_contract_failures_override_successful_integration_tests(self):
+        for job in (*CACHE_JOBS, "presentation-contracts"):
             with self.subTest(job=job):
                 self.assertEqual(self.aggregate({job: "failure"}), "failure")
 
