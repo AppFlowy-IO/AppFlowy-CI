@@ -275,7 +275,7 @@ its test execution retains the default 50-minute deadline.
 Worker, Search and workspace-member lanes compile their different package selections as before.
 The configuration job also runs the source-owned AI web-search fixture tests when that test file
 exists; older Cloud revisions remain supported, while present fixture failures fail the job. The
-AI lane reads the fixture's opaque source URL and passes it to the strict citation assertions, so
+AI service lane reads the fixture's opaque source URL and passes it to the strict citation assertions, so
 an answer containing a guessed public URL cannot stand in for a successful tool response.
 
 Presentation contracts have separate package builds and an explicit ignored-test inventory, with
@@ -371,7 +371,7 @@ managed-user server changes because the new count guards are source-gated. Cloud
 branch name, which this workflow resolves once: verify the resolved source SHA matches the Cloud
 PR head when reviewing results. The CI workflow/tools SHA is the public run's `github.sha`.
 
-The integration matrix has 20 jobs, with `max-parallel: 20`, so no job waits for another job's
+The integration matrix has 21 jobs, with `max-parallel: 21`, so no job waits for another job's
 runner; a workflow test fails when the matrix has more jobs than `max-parallel`. Actions
 displays each job's topic:
 
@@ -384,7 +384,8 @@ displays each job's topic:
 | Import and publishing | Document/Notion imports, page views and publishing |
 | Databases | Database tests and automation user cases, excluding the index test |
 | Realtime collaboration | Collab integration tests |
-| AI and authentication | AI, GoTrue, OIDC and user APIs |
+| AI and authentication | Cloud's AI API tests, GoTrue, OIDC and user APIs |
+| AI service | The `appflowy-ai` service package, when the stack's AI image was built from this Cloud source |
 | SQL persistence | SQL core, permissions, collab and workspace persistence |
 | Shared libraries 1 to 4 | Workspace-member and extracted Cloud package tests, split by package over four jobs with one package selection |
 | Directory self-host contracts | The `self-host-af` Directory status SQL suite, including admin-audit rollback |
@@ -402,6 +403,13 @@ indexing backlog. Auth enables both Authentik and OpenLDAP profiles and runs SCI
 The standalone topic discovers generic non-`main` Cargo test targets, and the coverage gate requires a
 new target to be selected explicitly or by `test_targets: "*"`. Presentation acceptance requires
 `OWNED_TEST_TARGETS` in its dedicated job.
+
+**AI and authentication** and **AI service** were one topic until 2026-12-05. The `appflowy-ai`
+package started only after the root modules, about ten minutes into the 50-minute test deadline,
+and its failed tests are rerun up to twice. On 2026-12-04 the model server stalled during the
+package tests and the step ended at its deadline without a test report. On 2026-12-02 five slow
+failing tests and their reruns had used 46 of the 50 minutes when the run was cancelled. Each topic
+now has its own stack, runner and deadline. Both call the same model server, now at the same time.
 
 The **Released clients** topic compiles its crate in the lane: it is a Cargo workspace of its own
 and is not in the shared test archive. It runs the test once per released desktop in its list

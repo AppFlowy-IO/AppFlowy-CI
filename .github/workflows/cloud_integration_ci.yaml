@@ -535,7 +535,7 @@ jobs:
       CLOUD_NEEDS_SERVICES: ${{ matrix.member_shard != '3/4' || needs.request_member_tests.result != 'success' }}
       SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
       CI_TOOLS_SHA: ${{ github.sha }}
-      CLOUD_RUN_ROOT: ${{ (matrix.cache_group || 'root') == 'root' || matrix.test_package_search == true || matrix.test_package_ai == true || matrix.test_targets == '*' }}
+      CLOUD_RUN_ROOT: ${{ (matrix.cache_group || 'root') == 'root' || matrix.test_package_search == true || matrix.test_targets == '*' }}
       # Shared archive consumers only compile doctests and provider tests on shard 1.
       CLOUD_COMPILE_TESTS: >-
         ${{ (!matrix.member_shard || matrix.member_shard == '1/4' || needs.request_member_tests.result == 'skipped') &&
@@ -556,7 +556,7 @@ jobs:
       fail-fast: false
       # One runner per lane, so no lane waits for another's slot. A workflow test fails when
       # the matrix has more lanes than this.
-      max-parallel: 20
+      max-parallel: 21
       matrix:
         include:
           # Topic groups share artifact downloads and Docker setup. Run unfiltered
@@ -667,16 +667,25 @@ jobs:
             test_modules: "collab"
             # Indexing and search embed with Ollama's embedding model.
             ollama: true
-          # The AI service package (services/appflowy-ai) is tested here too, after the root
-          # modules, so one stack covers Cloud's AI proxy tests and the service's own suite. The
-          # package compiles on this runner, hence its own Cargo cache group; its tests run only
-          # when the AI image in the stack was built from this Cloud source.
+          # Cloud's AI proxy tests and the authentication suites, from the shared test archive.
+          # The AI service's own package has the next lane. In this one it started only after
+          # these modules, which left it too little of the 50 minutes of "Run Tests" when the
+          # model server stalled or slow failing tests were rerun.
           - test_service: "appflowy_cloud_api"
             topic: "AI and authentication"
             test_modules: "ai_test gotrue oidc user"
-            test_package_ai: true
             ollama: true
             # A small local model misses a graded answer now and then; see "Run Tests".
+            rerun_on_ollama: true
+          # The AI service package (services/appflowy-ai), against a stack of its own. The package
+          # compiles on this runner, hence its own Cargo cache group and no shared test archive.
+          # Its tests run only when the AI image in the stack was built from this Cloud source, so
+          # the lane only starts the stack for a Cloud ref whose image build produced none.
+          - test_service: "appflowy_cloud_ai_service"
+            topic: "AI service"
+            test_modules: ""
+            test_package_ai: true
+            ollama: true
             rerun_on_ollama: true
             cache_group: ai
             cache_writer: true
