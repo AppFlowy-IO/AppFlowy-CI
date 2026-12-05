@@ -371,9 +371,11 @@ managed-user server changes because the new count guards are source-gated. Cloud
 branch name, which this workflow resolves once: verify the resolved source SHA matches the Cloud
 PR head when reviewing results. The CI workflow/tools SHA is the public run's `github.sha`.
 
-The integration matrix has 21 jobs, with `max-parallel: 21`, so no job waits for another job's
-runner; a workflow test fails when the matrix has more jobs than `max-parallel`. Actions
-displays each job's topic:
+The integration matrix allows up to 21 parallel jobs. When the pinned Cloud source and repository
+configuration support Ollama, its five consumers share one GitHub Actions concurrency group across
+PRs and runs. Each waits before runner allocation until the previous consumer finishes. GitHub
+holds up to 100 waiting jobs in the group. Other topics and runs using provider keys get
+independent groups. [GitHub Actions concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
 
 | Topic | Suites |
 | --- | --- |
@@ -409,8 +411,14 @@ new target to be selected explicitly or by `test_targets: "*"`. Presentation acc
 test deadline, and its failed tests are rerun up to twice. On 2026-12-04 the model server stalled
 during the package tests and the step ended at its deadline without a test report. On 2026-12-02
 five slow failing tests and their reruns had used 46 of the 50 minutes when the run was cancelled.
-Each topic now has its own stack, runner and deadline. Both call the same model server, now at
-the same time.
+Each topic has its own stack, runner and execution deadline. Time in the Ollama queue comes
+before that deadline.
+
+Each Ollama lane probes the configured chat model before setup, periodically during tests and
+before releasing the runner.
+Two consecutive chat timeouts on a resident model trigger a native Ollama request to unload
+that model when its active requests finish. The check reports recovery after a new chat
+completion succeeds. Cloud's normal model warm-up and the test command determine the lane result.
 
 The **Released clients** topic compiles its crate in the lane: it is a Cargo workspace of its own
 and is not in the shared test archive. It runs the test once per released desktop in its list

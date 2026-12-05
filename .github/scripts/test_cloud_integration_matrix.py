@@ -116,6 +116,7 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
   def setUpClass(cls):
     workflow = yaml.safe_load(WORKFLOW.read_text())
     cls.job = workflow["jobs"]["test"]
+    cls.image_source = workflow["jobs"]["image_source"]
     cls.lanes = cls.job["strategy"]["matrix"]["include"]
 
   def lane(self, service):
@@ -1039,12 +1040,20 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     )
     steps = self.job["steps"]
     names = [step.get("name") for step in steps]
-    decide = steps[names.index("Decide where AI calls go")]
+    decide = next(step for step in self.image_source["steps"] if step.get("id") == "ollama")
+    self.assertEqual(self.image_source["outputs"]["ollama_available"], "${{ steps.ollama.outputs.enabled }}")
     join = steps[names.index("Join the tailnet that serves Ollama")]
     check = steps[names.index("Check that Ollama answers over the tailnet")]
     point = steps[names.index("Point the AI at Ollama")]
-    for step in (join, check, point):
+    recover = steps[names.index("Check the Ollama chat slot")]
+    for step in (join, check, recover, point):
       self.assertEqual(step["if"], "env.AI_ON_OLLAMA == 'true'")
+    self.assertTrue(recover["continue-on-error"])
+    self.assertIn("ci-tools/.github/scripts/ollama_chat_slot.py", recover["run"])
+    release = steps[names.index("Check the Ollama chat slot before releasing the runner")]
+    self.assertEqual(release["run"], recover["run"])
+    self.assertEqual(release["if"], "always() && env.AI_ON_OLLAMA == 'true' && steps.integration_ci_tools.outcome == 'success'")
+    self.assertEqual(steps[names.index("Checkout CI tools")]["id"], "integration_ci_tools")
     self.assertTrue(join["uses"].startswith("tailscale/github-action@"))
     self.assertEqual(join["with"], {
       "oauth-client-id": "${{ secrets.TS_OAUTH_CLIENT_ID }}",
@@ -1056,9 +1065,11 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     # nginx sends /ai to the web frontend, so the Admin AI API is called on Cloud's own port.
     self.assertIn("--cloud-url http://localhost:8000", point["run"])
     order = [names.index(name) for name in (
-      "Checkout Private Repo", "Decide where AI calls go", "Join the tailnet that serves Ollama",
-      "Check that Ollama answers over the tailnet", "Replace values in .env", "Run Docker-Compose",
+      "Checkout Private Repo", "Join the tailnet that serves Ollama",
+      "Check that Ollama answers over the tailnet", "Checkout CI tools", "Check the Ollama chat slot",
+      "Replace values in .env", "Run Docker-Compose",
       "Wait for the fake AI provider", "Point the AI at Ollama", "Run Tests",
+      "Check the Ollama chat slot before releasing the runner",
     )]
     self.assertEqual(order, sorted(order))
     # Paid provider keys are blanked, and the fake provider generates images.
@@ -1068,37 +1079,38 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     compose = steps[names.index("Run Docker-Compose")]
     self.assertIn('[ "$AI_ON_OLLAMA" = "true" ]', compose["run"])
 
-    def decide_with(ollama, base_url, client_id, secret, has_script):
+    def decide_with(base_url, client_id, secret, has_script):
       with tempfile.TemporaryDirectory() as directory:
         if has_script:
           Path(directory, "script/ci").mkdir(parents=True)
           Path(directory, "script/ci/configure_ollama_ai.py").write_text("")
-        github_env = Path(directory, "github-env")
-        run = decide["run"].replace("${{ matrix.ollama == true }}", str(ollama).lower())
+        output = Path(directory, "github-output")
+        configured = render_expression(decide["env"]["CONFIGURED"], {
+          "vars": {"CI_OLLAMA_BASE_URL": base_url},
+          "secrets": {"TS_OAUTH_CLIENT_ID": client_id, "TS_OAUTH_SECRET": secret},
+        }).lower()
         result = subprocess.run(
-          ["bash", "-e", "-o", "pipefail", "-c", run], cwd=directory,
-          env={**os.environ, "GITHUB_ENV": str(github_env), "CI_OLLAMA_BASE_URL": base_url,
-               "TAILSCALE_CLIENT_ID": client_id, "TAILSCALE_SECRET": secret},
+          ["bash", "-e", "-o", "pipefail", "-c", decide["run"]], cwd=directory,
+          env={**os.environ, "GITHUB_OUTPUT": str(output), "CONFIGURED": configured},
           capture_output=True, text=True, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        return github_env.read_text().strip(), result.stdout
+        return output.read_text().strip(), result.stdout
 
     url = "http://100.64.0.7:11434/v1"
-    self.assertEqual(decide_with(True, url, "id", "secret", True)[0], "AI_ON_OLLAMA=true")
-    self.assertEqual(decide_with(False, url, "id", "secret", True)[0], "AI_ON_OLLAMA=false")
-    unconfigured, output = decide_with(True, "", "id", "secret", True)
-    self.assertEqual(unconfigured, "AI_ON_OLLAMA=false")
+    self.assertEqual(decide_with(url, "id", "secret", True)[0], "enabled=true")
+    unconfigured, output = decide_with("", "id", "secret", True)
+    self.assertEqual(unconfigured, "enabled=false")
     self.assertIn("::warning::", output)
-    self.assertEqual(decide_with(True, url, "", "", True)[0], "AI_ON_OLLAMA=false")
-    old_source, output = decide_with(True, url, "id", "secret", False)
-    self.assertEqual(old_source, "AI_ON_OLLAMA=false")
+    self.assertEqual(decide_with(url, "id", "", True)[0], "enabled=false")
+    self.assertEqual(decide_with(url, "", "secret", True)[0], "enabled=false")
+    old_source, output = decide_with(url, "id", "secret", False)
+    self.assertEqual(old_source, "enabled=false")
     self.assertIn("predates", output)
 
     # The Ollama rerun wrapper comes from the same tools checkout as the other lanes.
     tools = steps[names.index("Checkout CI tools")]
     self.assertNotIn("if", tools)
-    self.assertLess(names.index("Decide where AI calls go"), names.index("Checkout CI tools"))
 
     # On Ollama, every test that calls a provider and the package's grader use Ollama, and the
     # whole package runs: every model a test names falls back to Ollama's model. In the lanes that
@@ -1153,6 +1165,33 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     # Every package test binary runs, so one rerun covers all of their failures.
     self.assertIn("-p\tappflowy-ai\t--no-fail-fast\t--\t", first_attempts[0])
     self.assertNotIn("no_context_test", first_attempts[0])
+
+  def test_only_lanes_using_ollama_queue_across_runs_and_monitor_their_tests(self):
+    policy = self.job["concurrency"]
+    self.assertEqual(policy["queue"], "max")
+    self.assertFalse(policy["cancel-in-progress"])
+    shell = next(step["shell"] for step in self.job["steps"] if step.get("name") == "Run Tests")
+    self.assertEqual(shell, "python3 -IB ci-tools/.github/scripts/ollama_chat_slot.py {0}")
+    independent_groups = {}
+    ollama_groups = set()
+    for run, attempt in [(1, 1), (1, 2), (2, 1)]:
+      for source_available in ("false", "true"):
+        for lane in self.lanes:
+          context = {
+            "matrix": lane, "github": {"run_id": run, "run_attempt": attempt},
+            "needs": {"image_source": {"outputs": {"ollama_available": source_available}}},
+          }
+          enabled = render_expression(self.job["env"]["AI_ON_OLLAMA"], context)
+          uses_ollama = bool(lane.get("ollama")) and source_available == "true"
+          self.assertEqual(enabled, str(uses_ollama).lower())
+          group = render_expression(policy["group"], context).lower()
+          if uses_ollama:
+            ollama_groups.add(group)
+          else:
+            owner = (run, attempt, lane["topic"])
+            self.assertEqual(independent_groups.setdefault(group, owner), owner)
+    self.assertEqual(len(ollama_groups), 1)
+    self.assertTrue(ollama_groups.isdisjoint(independent_groups))
 
   def test_ollama_lanes_that_grade_no_answers_do_not_rerun_failed_tests(self):
     # The collab lane only embeds with Ollama, so a flaky test fails it as on hosted providers.
