@@ -1,3 +1,8 @@
+import os
+import signal
+import subprocess
+import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -66,3 +71,65 @@ class NativeContractDispatchTests(unittest.TestCase):
                     forwarded = step.get("name") in ("Checkout private dispatch helper", "Run the contract on the private runner pool")
                     self.assertIn(guard + (" == 'true'" if forwarded else " != 'true'"), condition)
                 self.assertIn(guard + " != 'true'", job["services"]["postgres"]["image"])
+
+
+# Stands in for the follower: it records the signal that would make it cancel its private run.
+FOLLOWER = """import signal, sys, time
+def cancel(signum, _frame):
+    open("cancelled", "w").write(str(signum))
+    sys.exit(128 + signum)
+for sig in (signal.SIGINT, signal.SIGTERM):
+    signal.signal(sig, cancel)
+open("ready", "w").write("ready")
+time.sleep(60)
+"""
+
+
+def wait_for(path, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.exists() and path.read_text():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+class CancellationTests(unittest.TestCase):
+    """GitHub cancels a run step by sending SIGINT, then SIGTERM, to the step's shell only."""
+
+    def follower_steps(self):
+        steps = []
+        for path in sorted((Path(__file__).resolve().parents[1] / "workflows").glob("*.y*ml")):
+            if "request_native_contract.py" not in path.read_text():
+                continue
+            for name, job in yaml.safe_load(path.read_text())["jobs"].items():
+                steps += [(f"{path.name}:{name}", step["run"]) for step in job["steps"]
+                          if "request_native_contract.py" in step.get("run", "")]
+        return steps
+
+    def test_a_cancelled_step_reaches_the_follower(self):
+        steps = self.follower_steps()
+        self.assertEqual(len(steps), 2)
+        for job, run in steps:
+            with self.subTest(job=job), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                follower = root / "contract-dispatch/.github/scripts/request_native_contract.py"
+                follower.parent.mkdir(parents=True)
+                follower.write_text(FOLLOWER)
+                # A script file, as on a runner. bash -c runs a lone command in place of the shell,
+                # which would hide the problem, so run_step cannot be used here.
+                (root / "step.sh").write_text(run + "\n")
+                shell = subprocess.Popen(["bash", "--noprofile", "--norc", "-eo", "pipefail", "step.sh"],
+                                         cwd=root, start_new_session=True)
+                try:
+                    self.assertTrue(wait_for(root / "ready", 10))
+                    shell.send_signal(signal.SIGINT)
+                    self.assertTrue(wait_for(root / "cancelled", 5), "the follower never saw the cancel")
+                finally:
+                    # Without exec the follower outlives its shell, as it does on a runner. macOS
+                    # refuses to signal a group whose processes have all exited.
+                    try:
+                        os.killpg(shell.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    shell.wait()
