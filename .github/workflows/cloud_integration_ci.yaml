@@ -73,6 +73,7 @@ jobs:
       ref: ${{ steps.source.outputs.ref }}
       rust_toolchain: ${{ steps.toolchain.outputs.rust_toolchain }}
       ai_available: ${{ steps.ai.outputs.enabled }}
+      ollama_available: ${{ steps.ollama.outputs.enabled }}
     steps:
       - name: Checkout requested Cloud ref
         uses: actions/checkout@v4
@@ -118,6 +119,21 @@ jobs:
             echo '::notice::This Cloud ref predates the merged AI service; using the standalone AI image.'
             echo 'enabled=false' >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Decide where AI calls go
+        id: ollama
+        env:
+          CONFIGURED: ${{ vars.CI_OLLAMA_BASE_URL != '' && secrets.TS_OAUTH_CLIENT_ID != '' && secrets.TS_OAUTH_SECRET != '' }}
+        run: |
+          enabled=false
+          if [[ "$CONFIGURED" != true ]]; then
+            echo "::warning::Using the provider keys because CI Ollama or Tailscale is unconfigured"
+          elif [[ ! -f script/ci/configure_ollama_ai.py ]]; then
+            echo "::notice::This Cloud source predates script/ci/configure_ollama_ai.py and uses the provider keys"
+          else
+            enabled=true
+          fi
+          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
 
   published_images:
     name: Wait for the private dependency manifest
@@ -519,6 +535,11 @@ jobs:
   test:
     name: Integration Tests (${{ matrix.topic }})
     runs-on: ubuntu-24.04
+    # The shared Ollama host has one chat slot. Queue every consumer, including other PRs.
+    concurrency:
+      group: ${{ matrix.ollama == true && needs.image_source.outputs.ollama_available == 'true' && 'cloud-integration-ollama' || format('cloud-integration-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.topic) }}
+      queue: max
+      cancel-in-progress: false
     needs: [image_source, build_self_hosted, published_images, request_member_tests]
     if: >-
       always() && !cancelled() &&
@@ -547,6 +568,7 @@ jobs:
       # instead of paid provider APIs, once its URL and the tailnet's OAuth client are configured
       # (see "Decide where AI calls go"). The URL is Ollama's OpenAI-compatible API (…/v1).
       CI_OLLAMA_BASE_URL: ${{ matrix.ollama == true && vars.CI_OLLAMA_BASE_URL || '' }}
+      AI_ON_OLLAMA: ${{ matrix.ollama == true && needs.image_source.outputs.ollama_available == 'true' && 'true' || 'false' }}
       CI_OLLAMA_CHAT_MODEL: ${{ vars.CI_OLLAMA_CHAT_MODEL || 'qwen3.5:4b' }}
       CI_OLLAMA_EMBEDDING_MODEL: ${{ vars.CI_OLLAMA_EMBEDDING_MODEL || 'bge-m3:latest' }}
       # Restore Cargo artifacts before enabling the optional compiler wrapper so
@@ -554,8 +576,7 @@ jobs:
       RUSTC_WRAPPER: ""
     strategy:
       fail-fast: false
-      # One runner per lane, so no lane waits for another's slot. A workflow test fails when
-      # the matrix has more lanes than this.
+      # Independent lanes can all acquire runners while the Ollama lanes share their queue.
       max-parallel: 21
       matrix:
         include:
@@ -836,23 +857,6 @@ jobs:
           git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
             fetch --quiet --no-tags "$depth" https://github.com/AppFlowy-IO/AppFlowy-Cloud-Premium.git "${commits[@]}"
 
-      - name: Decide where AI calls go
-        env:
-          TAILSCALE_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          TAILSCALE_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
-        run: |
-          ai_on_ollama=false
-          if [[ "${{ matrix.ollama == true }}" == true ]]; then
-            if [[ -z "$CI_OLLAMA_BASE_URL" || -z "$TAILSCALE_CLIENT_ID" || -z "$TAILSCALE_SECRET" ]]; then
-              echo "::warning::This lane runs its AI tests on Ollama once the CI_OLLAMA_BASE_URL variable and the TS_OAUTH_CLIENT_ID and TS_OAUTH_SECRET secrets are set; using the provider keys meanwhile"
-            elif [[ ! -f script/ci/configure_ollama_ai.py ]]; then
-              echo "::notice::This Cloud source predates script/ci/configure_ollama_ai.py; using the provider keys"
-            else
-              ai_on_ollama=true
-            fi
-          fi
-          echo "AI_ON_OLLAMA=$ai_on_ollama" >> "$GITHUB_ENV"
-
       # Ollama listens on the tailnet only. The OAuth client's tag limits this ephemeral node to
       # what the tailnet policy grants `tag:ci`: Ollama's port on its host.
       - name: Join the tailnet that serves Ollama
@@ -869,11 +873,18 @@ jobs:
 
       # Both prebuilt test archives and crates compiled on the runner use pinned CI scripts.
       - name: Checkout CI tools
+        id: integration_ci_tools
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           path: ci-tools
           persist-credentials: false
+      - name: Check the Ollama chat slot
+        if: env.AI_ON_OLLAMA == 'true'
+        timeout-minutes: 4
+        # The Cloud warm-up later in this job owns readiness retries for cold loads and provider errors.
+        continue-on-error: true
+        run: python3 -IB ci-tools/.github/scripts/ollama_chat_slot.py
       - &cloud_rust_toolchain
         if: env.CLOUD_COMPILE_TESTS == 'true' || env.CLOUD_MEMBER_PREBUILT == 'true'
         uses: dtolnay/rust-toolchain@stable
@@ -1373,6 +1384,7 @@ jobs:
 
       - name: Run Tests
         timeout-minutes: ${{ matrix.test_timeout_minutes || 50 }}
+        shell: python3 -IB ci-tools/.github/scripts/ollama_chat_slot.py {0}
         env:
           RUN_ROOT_UNIT_TESTS: ${{ matrix.test_root_unit == true }}
           TEST_SKIPS: ${{ matrix.test_skips }}
@@ -1693,6 +1705,12 @@ jobs:
       - name: Report container status on failure
         if: failure()
         run: docker ps -a --format 'table {{.Names}}\t{{.Status}}'
+
+      - name: Check the Ollama chat slot before releasing the runner
+        if: always() && env.AI_ON_OLLAMA == 'true' && steps.integration_ci_tools.outcome == 'success'
+        timeout-minutes: 4
+        continue-on-error: true
+        run: python3 -IB ci-tools/.github/scripts/ollama_chat_slot.py
 
   presentation-contracts:
     name: Presentation contracts (${{ matrix.package }})
