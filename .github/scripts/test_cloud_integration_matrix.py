@@ -832,16 +832,48 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     coverage = (REPO / "scripts/check_test_module_coverage.py").read_text()
     self.assertIn('parse_covered_tokens(args.workflow, "test_targets")', coverage)
 
-  def test_ai_lane_runs_root_modules_then_the_package_built_from_source(self):
-    ai = self.lane("appflowy_cloud_api")
-    self.assertEqual(ai["topic"], "AI and authentication")
-    self.assertEqual(ai["cache_group"], "ai")
-    self.assertTrue(ai["test_package_ai"])
-    self.assertIn("ai_test", ai["test_modules"].split())
-    self.assertFalse(any(lane["test_service"] == "appflowy_cloud_ai_service" for lane in self.lanes))
-    run = render_run_tests(ai)
+  def test_only_lanes_with_root_tests_fetch_the_shared_test_archive(self):
+    # The archive holds the root Cloud tests only: a package-only lane compiles its own tests
+    # and has nothing to run from it.
+    steps = {step.get("name"): step for step in self.job["steps"]}
+    for name in ("Download shared Cloud test binaries",
+                 "Restore and verify shared Cloud test binaries"):
+      self.assertEqual(steps[name]["if"], "env.CLOUD_RUN_ROOT == 'true'")
+    condition = self.job["env"]["CLOUD_RUN_ROOT"]
+    for lane in self.lanes:
+      with self.subTest(topic=lane["topic"]):
+        runs_root = bool(lane.get("test_root_unit") or lane.get("test_modules")
+                         or lane.get("test_targets"))
+        self.assertEqual(bool(evaluate_expression(condition[3:-2], {"matrix": lane})), runs_root)
+    # The final seeded deletion runs from the archive as well, in the lanes with root modules.
+    self.assertTrue(steps["Final seeded account deletion"]["if"]
+                    .startswith("matrix.test_modules != '' && "))
 
-    def execute(extra_env):
+  def test_ai_package_runs_on_its_own_runner_apart_from_the_root_ai_modules(self):
+    root = self.lane("appflowy_cloud_api")
+    package = self.lane("appflowy_cloud_ai_service")
+    self.assertEqual((root["topic"], package["topic"]), ("AI and authentication", "AI service"))
+    # In one lane the package started only after the root modules, which left it too little of
+    # the 50 minutes of "Run Tests" when the model server stalled or slow failing tests were rerun.
+    modules = root["test_modules"].split()
+    self.assertEqual(modules, ["ai_test", "gotrue", "oidc", "user"])
+    self.assertEqual(package["test_modules"], "")
+    self.assertEqual([lane["test_service"] for lane in self.lanes if lane.get("test_package_ai")],
+                     ["appflowy_cloud_ai_service"])
+    # The root modules come from the shared test archive, as in every root lane. Only the
+    # package compiles on its runner, with the Cargo cache group it had before the split.
+    self.assertNotIn("cache_group", root)
+    self.assertEqual((package["cache_group"], package["cache_writer"]), ("ai", True))
+    for lane, runs_root in ((root, True), (package, False)):
+      context = {"matrix": lane, "needs": {"request_member_tests": {"result": "skipped"}}}
+      settings = {name: bool(evaluate_expression(self.job["env"][name].strip()[3:-2], context))
+                  for name in ("CLOUD_RUN_ROOT", "CLOUD_COMPILE_TESTS")}
+      self.assertEqual(settings, {"CLOUD_RUN_ROOT": runs_root, "CLOUD_COMPILE_TESTS": not runs_root},
+                       lane["topic"])
+    run_tests = next(step for step in self.job["steps"] if step.get("name") == "Run Tests")
+    self.assertEqual(run_tests["env"]["RUN_AI_PACKAGE"], "${{ matrix.test_package_ai == true }}")
+
+    def execute(lane, extra_env):
       with tempfile.TemporaryDirectory() as directory:
         calls = Path(directory) / "cargo-calls"
         docker_calls = Path(directory) / "docker-calls"
@@ -861,7 +893,7 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
             printf '%s' "$MOCK_AI_JWT_SECRET"
             return "${MOCK_DOCKER_EXIT:-0}"
           }
-        ''' + run
+        ''' + render_run_tests(lane)
         result = subprocess.run(
           ["bash", "-e", "-o", "pipefail", "-c", fake_cargo],
           env={
@@ -873,7 +905,7 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
             "APPFLOWY_GOTRUE_JWT_SECRET": "stale-host-test-secret",
             "CLOUD_RUN_ROOT": "false",
             "RUN_SEARCH_PACKAGE": "false",
-            "RUN_AI_PACKAGE": "true",
+            "RUN_AI_PACKAGE": str(lane.get("test_package_ai", False)).lower(),
             "TEST_SKIPS": "",
             "AI_EVALUATOR_OPENAI_API_KEY": "",
             **extra_env,
@@ -888,48 +920,56 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
         self.assertNotIn("ai-container-test-secret", result.stdout + result.stderr)
         return result, commands, container_commands, secret
 
-    modules = ai["test_modules"].split()
-    # No AI archive from the Cloud image build: the root modules run, the package does not.
-    result, commands, container_commands, secret = execute({"AI_IMAGE_FROM_SOURCE": "false"})
+    # The root lane runs its modules in order and never the package, whatever image the stack has.
+    for from_source in ("true", "false"):
+      result, commands, container_commands, secret = execute(root, {"AI_IMAGE_FROM_SOURCE": from_source})
+      self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+      self.assertEqual(len(commands), len(modules))
+      for module, command in zip(modules, commands):
+        self.assertIn(f"\t{module}::\t", command)
+        self.assertNotIn("appflowy-ai", command)
+      self.assertEqual(container_commands, [])
+      self.assertIsNone(secret)
+      self.assertNotIn("appflowy-ai package", result.stdout)
+    # No AI archive from the Cloud image build: the package lane has nothing to run.
+    result, commands, container_commands, secret = execute(package, {"AI_IMAGE_FROM_SOURCE": "false"})
     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-    self.assertEqual(len(commands), len(modules))
-    self.assertFalse(any("-p\tappflowy-ai\t" in command for command in commands))
+    self.assertEqual(commands, [])
     self.assertEqual(container_commands, [])
     self.assertIsNone(secret)
     self.assertIn("was not built from this Cloud source", result.stdout)
     # Partial provider credentials: OpenAI and Anthropic models only, Gemini cases skipped.
-    result, commands, container_commands, secret = execute({"AI_IMAGE_FROM_SOURCE": "true", "AI_TEST_HAS_FULL_PROVIDERS": "false"})
+    result, commands, container_commands, secret = execute(package, {"AI_IMAGE_FROM_SOURCE": "true", "AI_TEST_HAS_FULL_PROVIDERS": "false"})
     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-    self.assertEqual(len(commands), len(modules) + 1)
-    package = commands[-1]
-    self.assertIn("-p\tappflowy-ai\t", package)
-    self.assertIn("--skip\tcommercial_test\t", package)
-    self.assertIn("--skip\tcompletion_test::no_context_test\t", package)
-    self.assertTrue(package.endswith("--test-threads=1\t"))
+    self.assertEqual(len(commands), 1)
+    self.assertIn("-p\tappflowy-ai\t", commands[0])
+    self.assertIn("--skip\tcommercial_test\t", commands[0])
+    self.assertIn("--skip\tcompletion_test::no_context_test\t", commands[0])
+    self.assertTrue(commands[0].endswith("--test-threads=1\t"))
     self.assertIn("::warning::", result.stdout)
     self.assertEqual(container_commands, [
       "compose\t-f\tdocker-compose-ci.yml\texec\t-T\tai\tprintenv\tAPPFLOWY_GOTRUE_JWT_SECRET\t"
     ])
     self.assertEqual(secret, "ai-container-test-secret")
-    # Every provider configured: the whole package runs after the root modules.
-    result, commands, _, secret = execute({"AI_IMAGE_FROM_SOURCE": "true", "AI_TEST_HAS_FULL_PROVIDERS": "true"})
+    # Every provider configured: the whole package runs.
+    result, commands, _, secret = execute(package, {"AI_IMAGE_FROM_SOURCE": "true", "AI_TEST_HAS_FULL_PROVIDERS": "true"})
     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-    self.assertEqual(len(commands), len(modules) + 1)
-    self.assertNotIn("completion_test::no_context_test", commands[-1])
+    self.assertEqual(len(commands), 1)
+    self.assertNotIn("completion_test::no_context_test", commands[0])
     self.assertNotIn("::warning::", result.stdout)
     self.assertEqual(secret, "ai-container-test-secret")
     # A missing/blank secret or failed container read must stop before package execution.
     for extra in ({"MOCK_AI_JWT_SECRET": ""}, {"MOCK_AI_JWT_SECRET": " \t\n"},
                   {"MOCK_DOCKER_EXIT": "1"}):
       with self.subTest(extra=extra):
-        result, commands, _, secret = execute({"AI_IMAGE_FROM_SOURCE": "true", **extra})
+        result, commands, _, secret = execute(package, {"AI_IMAGE_FROM_SOURCE": "true", **extra})
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(len(commands), len(modules))
+        self.assertEqual(commands, [])
         self.assertIsNone(secret)
         self.assertIn("AI container JWT secret", result.stdout + result.stderr)
-    result, commands, _, secret = execute({"AI_IMAGE_FROM_SOURCE": "true", "MOCK_AI_EXIT": "101"})
+    result, commands, _, secret = execute(package, {"AI_IMAGE_FROM_SOURCE": "true", "MOCK_AI_EXIT": "101"})
     self.assertEqual(result.returncode, 101)
-    self.assertEqual(len(commands), len(modules) + 1)
+    self.assertEqual(len(commands), 1)
     self.assertEqual(secret, "ai-container-test-secret")
 
   def test_search_admission_has_redis_without_application_consumers(self):
@@ -990,7 +1030,8 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
   def test_ollama_lanes_send_ai_calls_to_ollama_over_tailscale(self):
     ollama_lanes = [lane["test_service"] for lane in self.lanes if lane.get("ollama")]
     self.assertEqual(ollama_lanes, [
-      "appflowy_cloud_core", "appflowy_cloud_collab", "appflowy_cloud_api", "appflowy_cloud_search",
+      "appflowy_cloud_core", "appflowy_cloud_collab", "appflowy_cloud_api",
+      "appflowy_cloud_ai_service", "appflowy_cloud_search",
     ])
     self.assertEqual(
       self.job["env"]["CI_OLLAMA_BASE_URL"],
@@ -1064,38 +1105,54 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     # grade answers, every command runs through retry_failed_tests.py, so a test that fails once
     # is rerun.
     rerun_lanes = [lane["test_service"] for lane in self.lanes if lane.get("rerun_on_ollama")]
-    self.assertEqual(rerun_lanes, ["appflowy_cloud_api", "appflowy_cloud_search"])
+    self.assertEqual(rerun_lanes, [
+      "appflowy_cloud_api", "appflowy_cloud_ai_service", "appflowy_cloud_search",
+    ])
     self.assertEqual(steps[names.index("Run Tests")]["env"]["RERUN_ON_OLLAMA"],
                      "${{ matrix.rerun_on_ollama == true }}")
-    result, calls = self.run_tests_with_a_flaky_cargo("appflowy_cloud_api", {
-      "CLOUD_RUN_ROOT": "false", "RUN_SEARCH_PACKAGE": "false", "RUN_AI_PACKAGE": "true",
-      "TEST_SKIPS": "", "AI_IMAGE_FROM_SOURCE": "true", "AI_TEST_HAS_FULL_PROVIDERS": "false",
-      "AI_EVALUATOR_OPENAI_API_KEY": "paid-key", "AI_ON_OLLAMA": "true", "RERUN_ON_OLLAMA": "true",
-      "CI_OLLAMA_BASE_URL": url, "CI_OLLAMA_CHAT_MODEL": "qwen3.5:4b",
-    })
-    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-    self.assertNotIn("::warning::", result.stdout)
-    self.assertIn("against Ollama (qwen3.5:4b)", result.stdout)
-    commands = calls.splitlines()
-    first_attempts = [command for command in commands if "\t--exact\t" not in command]
-    reruns = [command for command in commands if "\t--exact\t" in command]
-    root_env = f"{url}||ollama|qwen3.5:4b|qwen3.5:4b|none"
-    package_env = f"{url}|ollama|ollama|qwen3.5:4b|qwen3.5:4b|none"
-    modules = self.lane("appflowy_cloud_api")["test_modules"].split()
-    self.assertEqual(len(first_attempts), len(modules) + 1)
-    self.assertTrue(all(command.startswith(root_env + "\t") for command in first_attempts[:-1]))
-    self.assertTrue(first_attempts[-1].startswith(package_env + "\t"), first_attempts[-1])
-    # Every package test binary runs, so one rerun covers all of their failures.
-    self.assertIn("-p\tappflowy-ai\t--no-fail-fast\t--\t", first_attempts[-1])
-    self.assertNotIn("no_context_test", first_attempts[-1])
-    self.assertNotIn("paid-key", calls)
     skips = "--skip\tai_test::grading_root\t--skip\tcompletion_test::grading_package\t"
-    self.assertTrue(all(skips in command for command in first_attempts), first_attempts)
-    self.assertNotIn("graded by a model", calls)
-    # Each command's failed test was rerun on its own, passed, and is reported.
-    self.assertEqual(len(reruns), len(modules) + 1)
-    self.assertTrue(all(command.endswith("\t--exact\tai_test::flaky\t") for command in reruns))
-    self.assertEqual(result.stdout.count("::warning title=Passed on a rerun::"), len(modules) + 1)
+
+    def first_attempts_on_ollama(service):
+      lane = self.lane(service)
+      result, calls = self.run_tests_with_a_flaky_cargo(service, {
+        "CLOUD_RUN_ROOT": "false", "RUN_SEARCH_PACKAGE": "false",
+        "RUN_AI_PACKAGE": str(lane.get("test_package_ai", False)).lower(),
+        "TEST_SKIPS": "", "AI_IMAGE_FROM_SOURCE": "true", "AI_TEST_HAS_FULL_PROVIDERS": "false",
+        "AI_EVALUATOR_OPENAI_API_KEY": "paid-key", "AI_ON_OLLAMA": "true",
+        "RERUN_ON_OLLAMA": str(lane.get("rerun_on_ollama", False)).lower(),
+        "CI_OLLAMA_BASE_URL": url, "CI_OLLAMA_CHAT_MODEL": "qwen3.5:4b",
+      })
+      self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+      self.assertNotIn("::warning::", result.stdout)
+      self.assertNotIn("paid-key", calls)
+      self.assertNotIn("graded by a model", calls)
+      commands = calls.splitlines()
+      first_attempts = [command for command in commands if "\t--exact\t" not in command]
+      reruns = [command for command in commands if "\t--exact\t" in command]
+      self.assertTrue(all(skips in command for command in first_attempts), first_attempts)
+      # Each command's failed test was rerun on its own, passed, and is reported.
+      self.assertEqual(len(reruns), len(first_attempts))
+      self.assertTrue(all(command.endswith("\t--exact\tai_test::flaky\t") for command in reruns))
+      self.assertEqual(result.stdout.count("::warning title=Passed on a rerun::"),
+                       len(first_attempts))
+      return result, first_attempts
+
+    # The root modules call the provider themselves; their process gets no OpenAI key.
+    modules = self.lane("appflowy_cloud_api")["test_modules"].split()
+    result, first_attempts = first_attempts_on_ollama("appflowy_cloud_api")
+    self.assertEqual(len(first_attempts), len(modules))
+    root_env = f"{url}||ollama|qwen3.5:4b|qwen3.5:4b|none"
+    self.assertTrue(all(command.startswith(root_env + "\t") for command in first_attempts))
+    self.assertNotIn("appflowy-ai", result.stdout)
+    # The package lane runs the package alone, and its answer grader uses Ollama too.
+    result, first_attempts = first_attempts_on_ollama("appflowy_cloud_ai_service")
+    self.assertIn("against Ollama (qwen3.5:4b)", result.stdout)
+    self.assertEqual(len(first_attempts), 1)
+    package_env = f"{url}|ollama|ollama|qwen3.5:4b|qwen3.5:4b|none"
+    self.assertTrue(first_attempts[0].startswith(package_env + "\t"), first_attempts[0])
+    # Every package test binary runs, so one rerun covers all of their failures.
+    self.assertIn("-p\tappflowy-ai\t--no-fail-fast\t--\t", first_attempts[0])
+    self.assertNotIn("no_context_test", first_attempts[0])
 
   def test_ollama_lanes_that_grade_no_answers_do_not_rerun_failed_tests(self):
     # The collab lane only embeds with Ollama, so a flaky test fails it as on hosted providers.

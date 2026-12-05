@@ -13,7 +13,8 @@ test tools. These jobs use the runner's standard package cache.
 
 On 2026-10-30, fetched AppFlowy-CI `origin/main` was
 `5702dcbb32252bbf466b6d9a660d2aa2be165519`. It already runs the `appflowy-ai` service package in
-**AI and authentication**, with source-image, Ollama/provider and commercial exclusions. It
+**AI and authentication** (since #155 in a topic of its own, **AI service**), with
+source-image, Ollama/provider and commercial exclusions. It
 still omits the three libraries below and does not select ignored database cases. This change is
 based on that main commit and preserves its AI/Ollama wiring, encoded-cache phase selection, and
 nightly-only Backup qualification.
@@ -24,7 +25,7 @@ Each package has its own runner, Cargo cache and Cargo invocation with its defau
 the `ci` profile. Cargo JSON identifies each executable and owning manifest; discovery and
 execution reuse those binaries from their package directory. `appflowy-presentation` includes
 all three Cargo integration targets as well as its library. The AI job selects only the
-`appflowy_ai` binary's unit tests; live service integration targets stay in main's existing AI lane.
+`appflowy_ai` binary's unit tests; live service integration targets stay in main's AI service lane.
 The three libraries also run Cargo doctests.
 
 | Package | Ordinary test minimum | Explicit ignored database cases | Other execution |

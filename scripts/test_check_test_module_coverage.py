@@ -32,6 +32,9 @@ class TestModuleCoverage(unittest.TestCase):
       f"            test_targets: '{targets}'\n"
       f"    env:\n      OWNED_TEST_TARGETS: '{owned_targets}'\n"
     )
+    return self.check_workflow()
+
+  def check_workflow(self):
     return subprocess.run(
       [sys.executable, str(pathlib.Path(coverage.__file__).resolve()),
        "--tests", str(self.tests), "--workflow", str(self.workflow)],
@@ -67,6 +70,40 @@ class TestModuleCoverage(unittest.TestCase):
   def test_ignore_attribute_does_not_silently_exempt_a_module(self):
     self.sample.write_text("#[ignore]\n#[sqlx::test]\nasync fn sample() {}\n")
     result = self.run_checker("")
+    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+    self.assertIn("sql_test::sample", result.stdout)
+
+  def test_keys_after_an_empty_module_list_are_not_modules(self):
+    # A package-only lane lists no modules. Its other keys were read as the continuation of a
+    # folded list, so `cache_group: sql_test` counted the whole `sql_test` tree as covered.
+    self.workflow.write_text(
+      "jobs:\n  tests:\n    strategy:\n      matrix:\n        include:\n"
+      '          - test_service: "package_only"\n'
+      '            test_modules: ""\n'
+      "            cache_group: sql_test\n"
+      "            cache_writer: true\n"
+    )
+    self.assertEqual(coverage.parse_covered_tokens([self.workflow]), set())
+    result = self.check_workflow()
+    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+    self.assertIn("sql_test::sample", result.stdout)
+
+  def test_a_folded_module_list_ends_at_the_next_key(self):
+    # The list's lines are indented deeper than its key; a sibling key is not one of them.
+    self.workflow.write_text(
+      "jobs:\n  tests:\n    strategy:\n      matrix:\n        include:\n"
+      "          - test_modules: >-\n"
+      "              sql_test::other\n"
+      "              user gotrue\n"
+      "            cache_group: sql_test\n"
+      "          - test_service: second\n"
+      "            test_modules: >-\n"
+      "              oidc\n"
+      "            cache_writer: true\n"
+    )
+    self.assertEqual(coverage.parse_covered_tokens([self.workflow]),
+                     {"sql_test::other", "user", "gotrue", "oidc"})
+    result = self.check_workflow()
     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
     self.assertIn("sql_test::sample", result.stdout)
 
