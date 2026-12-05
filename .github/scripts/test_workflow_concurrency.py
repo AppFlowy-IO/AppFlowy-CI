@@ -159,6 +159,44 @@ class CloudContractConcurrencyTest(unittest.TestCase):
                 self.assertEqual(int(render_expression(expression, context)), expected)
 
 
+class PostMergeConcurrencyTest(unittest.TestCase):
+    """Merges to a branch wait for its running post-merge run; the newest waiting one wins."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.workflows = {name: yaml.safe_load((WORKFLOWS / name).read_text())
+                         for name in ("cloud_integration_ci.yaml", "cloud_commercial_integration_ci.yaml")}
+
+    @staticmethod
+    def cancels_in_progress(workflow, **event):
+        policy = workflow["concurrency"]["cancel-in-progress"]
+        return render_expression(policy, event_context(workflow, **event)).lower() == "true"
+
+    def test_merges_to_one_branch_share_a_group_that_lets_the_running_run_finish(self):
+        for name, workflow in self.workflows.items():
+            with self.subTest(workflow=name):
+                merge = {"event_type": "push", "pr_number": "1752", "pr_ref": "main"}
+                newer = {**merge, "pr_number": "1754"}
+                release = {**newer, "pr_ref": "release/0.18"}
+                self.assertEqual(concurrency_group(workflow, payload=merge),
+                                 concurrency_group(workflow, payload=newer))
+                self.assertNotEqual(concurrency_group(workflow, payload=newer),
+                                    concurrency_group(workflow, payload=release))
+                self.assertFalse(self.cancels_in_progress(workflow, payload=newer))
+
+    def test_pull_request_and_manual_runs_still_cancel_superseded_runs(self):
+        for name, workflow in self.workflows.items():
+            with self.subTest(workflow=name):
+                for kind in ("pr_opened", "pr_sync"):
+                    self.assertTrue(self.cancels_in_progress(workflow, payload={
+                        "event_type": kind, "pr_number": "1754", "pr_ref": "a" * 40}))
+                self.assertTrue(self.cancels_in_progress(workflow, event="workflow_dispatch", inputs={
+                    "pr_number": "1754", "pr_ref": "a" * 40}))
+                self.assertNotEqual(
+                    concurrency_group(workflow, payload={"event_type": "pr_sync", "pr_number": "1752"}),
+                    concurrency_group(workflow, payload={"event_type": "pr_sync", "pr_number": "1754"}))
+
+
 class WorkflowChecksConcurrencyTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

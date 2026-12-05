@@ -22,9 +22,11 @@ on:
         type: string
         default: main
 
+# Merges to one branch share a group: a running post-merge run finishes, and a newer merge
+# replaces a run that is still waiting. Each run tests the branch head when it starts.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' && format('manual-{0}', github.ref) || github.event.client_payload.event_type == 'push' && 'push' || 'validation' }}-${{ github.event.client_payload.pr_number || inputs.pr_number || github.run_id }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' && format('manual-{0}', github.ref) || github.event.client_payload.event_type == 'push' && 'push' || 'validation' }}-${{ github.event.client_payload.event_type == 'push' && github.event.client_payload.pr_ref || github.event.client_payload.pr_number || inputs.pr_number || github.run_id }}
+  cancel-in-progress: ${{ github.event.client_payload.event_type != 'push' }}
 
 env:
   LOCALHOST_URL: http://localhost

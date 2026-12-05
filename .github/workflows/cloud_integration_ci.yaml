@@ -33,9 +33,11 @@ on:
         type: boolean
         default: false
 
+# Merges to one branch share a group: a running post-merge run finishes, and a newer merge
+# replaces a run that is still waiting. Each run tests the branch head when it starts.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' && format('manual-{0}', github.ref) || github.event.client_payload.event_type == 'push' && 'push' || 'validation' }}-${{ github.event.client_payload.pr_number || inputs.pr_number || github.run_id }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' && format('manual-{0}', github.ref) || github.event.client_payload.event_type == 'push' && 'push' || 'validation' }}-${{ github.event.client_payload.event_type == 'push' && github.event.client_payload.pr_ref || github.event.client_payload.pr_number || inputs.pr_number || github.run_id }}
+  cancel-in-progress: ${{ github.event.client_payload.event_type != 'push' }}
 
 env:
   LOCALHOST_URL: http://localhost
@@ -386,9 +388,9 @@ jobs:
     # that declares permission shards gets one job per shard, each building its own owners.
     strategy:
       fail-fast: false
-      # A burst of merges can fill both build machines with long-running contract VMs.
-      # Limit each merged push before dispatching its private jobs. The largest supported
-      # matrix otherwise has one cache phase and eight permission shards.
+      # One merged push could fill the contract VMs with long-running jobs. Limit each merged
+      # push before dispatching its private jobs. The largest supported matrix otherwise has one
+      # cache phase and eight permission shards.
       max-parallel: >-
         ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.event_type == 'push' &&
         github.event.client_payload.pr_number && needs.verify_test_module_coverage.outputs.private_contracts == 'true' &&
