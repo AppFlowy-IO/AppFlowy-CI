@@ -226,7 +226,8 @@ def wait_for_terminal(run, read, now, wait, started, deadline, *, minimum_attemp
 def request_build(source_sha, request_id, request=None, wait=time.sleep,
                   now=time.monotonic, timeout=330 * 60, *, wall_time=time.time, ci_tools_sha=None,
                   test_features=None, test_rust_toolchain=None, pr_number=None,
-                  image_workflow_ref="main", lock_published_images=False, commercial=False, select_manifest=None):
+                  image_workflow_ref="main", lock_published_images=False, commercial=False, select_manifest=None,
+                  contract_binaries=False):
     if not re.fullmatch(r"[a-f0-9]{40}", source_sha):
         raise ValueError("Expected an immutable 40-character Cloud commit")
     if not re.fullmatch(r"[0-9]+-[0-9]+", request_id):
@@ -253,6 +254,10 @@ def request_build(source_sha, request_id, request=None, wait=time.sleep,
     if lock_published_images:
         inputs["lock_published_images"] = "true"
         required_artifacts.add(f"private-image-lock-{request_id}")
+    # The private contract runs come from main and use only an archive that main's builder made.
+    # It is never required: without it their guests compile their own tests.
+    if contract_binaries and not commercial and image_workflow_ref == "main":
+        inputs["contract_binaries"] = "true"
     if ci_tools_sha:
         if not re.fullmatch(r"[a-f0-9]{40}", ci_tools_sha):
             raise ValueError("Expected an immutable AppFlowy-CI tools commit")
@@ -430,6 +435,7 @@ def main(*, select_manifest=None):
         lock_published_images=os.environ.get("LOCK_PUBLISHED_IMAGES") == "true",
         commercial=os.environ.get("COMMERCIAL_IMAGES") == "true",
         select_manifest=select_manifest,
+        contract_binaries=os.environ.get("CONTRACT_BINARIES") == "true",
     )
 
 

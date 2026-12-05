@@ -229,9 +229,12 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
                     "needs.verify_test_module_coverage.outputs.encoded_cache_available == 'true'",
                     job["if"],
                 )
-                self.assertEqual(set(dependencies), {"image_source", "verify_test_module_coverage"})
+                expected = {"image_source", "verify_test_module_coverage"}
                 if name == "cache-contracts":
+                    # The image build also compiles the tests that the private contracts run.
+                    expected.add("build_self_hosted")
                     self.assertIn("needs.verify_test_module_coverage.outputs.run_cache", job["if"])
+                self.assertEqual(set(dependencies), expected)
                 checkout = next(
                     step for step in job["steps"]
                     if step.get("with", {}).get("repository")

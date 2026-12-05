@@ -159,6 +159,8 @@ jobs:
           RUST_TOOLCHAIN: ${{ needs.image_source.outputs.rust_toolchain }}
           CI_TOOLS_SHA: ${{ github.sha }}
           LOCK_PUBLISHED_IMAGES: 'true'
+          # The private contract guests run tests that this build compiles once for the commit.
+          CONTRACT_BINARIES: ${{ github.ref == 'refs/heads/main' && vars.APPFLOWY_PRIVATE_CONTRACTS == 'enabled' }}
           IMAGE_WORKFLOW_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.image_workflow_ref || 'main' }}
           PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number || '' }}
           SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
@@ -377,8 +379,13 @@ jobs:
 
   cache-contracts:
     name: ${{ matrix.phase == 'cache' && 'Cache and snapshot recovery' || matrix.shard && format('Permission contracts ({0})', matrix.shard) || matrix.phase == 'permission' && 'Permission contracts' || 'Cache, snapshot and permission contracts (all)' }}
-    needs: [verify_test_module_coverage, image_source]
+    # The private image build also compiles these contracts' tests, once for the commit. A
+    # contract dispatched after that build runs the compiled tests; one dispatched earlier
+    # compiles its own. The contracts need no image, so they also follow a failed build.
+    needs: [verify_test_module_coverage, image_source, build_self_hosted]
     if: >-
+      !cancelled() && needs.verify_test_module_coverage.result == 'success' &&
+      needs.image_source.result == 'success' &&
       needs.verify_test_module_coverage.outputs.encoded_cache_available == 'true' &&
       needs.verify_test_module_coverage.outputs.run_cache == 'true'
     runs-on: ubuntu-latest
