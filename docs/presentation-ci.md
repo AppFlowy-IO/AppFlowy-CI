@@ -13,7 +13,7 @@ test tools. These jobs use the runner's standard package cache.
 
 On 2026-10-30, fetched AppFlowy-CI `origin/main` was
 `5702dcbb32252bbf466b6d9a660d2aa2be165519`. It already runs the `appflowy-ai` service package in
-**AI and authentication** (since 2026-12-05 in a topic of its own, **AI service**), with
+**AI and authentication** (since #155 in a topic of its own, **AI service**), with
 source-image, Ollama/provider and commercial exclusions. It
 still omits the three libraries below and does not select ignored database cases. This change is
 based on that main commit and preserves its AI/Ollama wiring, encoded-cache phase selection, and

@@ -404,12 +404,13 @@ The standalone topic discovers generic non-`main` Cargo test targets, and the co
 new target to be selected explicitly or by `test_targets: "*"`. Presentation acceptance requires
 `OWNED_TEST_TARGETS` in its dedicated job.
 
-**AI and authentication** and **AI service** were one topic until 2026-12-05. The `appflowy-ai`
-package started only after the root modules, about ten minutes into the 50-minute test deadline,
-and its failed tests are rerun up to twice. On 2026-12-04 the model server stalled during the
-package tests and the step ended at its deadline without a test report. On 2026-12-02 five slow
-failing tests and their reruns had used 46 of the 50 minutes when the run was cancelled. Each topic
-now has its own stack, runner and deadline. Both call the same model server, now at the same time.
+**AI and authentication** and **AI service** were one topic until #155 (December 2026). The
+`appflowy-ai` package started only after the root modules, about ten minutes into the 50-minute
+test deadline, and its failed tests are rerun up to twice. On 2026-12-04 the model server stalled
+during the package tests and the step ended at its deadline without a test report. On 2026-12-02
+five slow failing tests and their reruns had used 46 of the 50 minutes when the run was cancelled.
+Each topic now has its own stack, runner and deadline. Both call the same model server, now at
+the same time.
 
 The **Released clients** topic compiles its crate in the lane: it is a Cargo workspace of its own
 and is not in the shared test archive. It runs the test once per released desktop in its list
