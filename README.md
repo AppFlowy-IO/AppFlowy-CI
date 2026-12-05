@@ -216,6 +216,8 @@ or an unambiguous exact PR head. For private Cloud images, member-test compilers
 contracts, cleanup follows the public integration or commercial run ID and attempt. This can
 reclaim a queued child even if the public requester finished before its PR merged. Main pushes
 and PR-less manual runs can test the same commit and retain their independent work.
+When a newer push cancels an integration run, each of its contract jobs cancels the private
+contract run it started. The cleanup leaves contract runs alone until their PR merges.
 
 When a queued PR-open or PR-sync webhook obtains a runner, it checks the private source PR before
 dispatching any suites. If the PR has already merged, it skips the suites and PR notifications.

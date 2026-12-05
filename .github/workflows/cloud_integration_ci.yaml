@@ -475,7 +475,9 @@ jobs:
           GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
           SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
           PHASE: ${{ matrix.phase }}
-        run: python3 -B contract-dispatch/.github/scripts/request_native_contract.py
+        # A cancelled run signals only the step's shell. exec lets the follower receive the signal
+        # and cancel the private run it started, instead of leaving it on the runner pool.
+        run: exec python3 -B contract-dispatch/.github/scripts/request_native_contract.py
 
   cache-observability:
     name: Cache dashboard and CI configuration
@@ -1922,7 +1924,9 @@ jobs:
           PRESENTATION_IMAGES: ${{ needs.verify_test_module_coverage.outputs.presentation_images }}
           MANIFEST_RUN_ID: ${{ needs.published_images.outputs.run_id }}
           MANIFEST_ARTIFACT: ${{ needs.published_images.outputs.artifact }}
-        run: python3 -B contract-dispatch/.github/scripts/request_native_contract.py
+        # A cancelled run signals only the step's shell. exec lets the follower receive the signal
+        # and cancel the private run it started, instead of leaving it on the runner pool.
+        run: exec python3 -B contract-dispatch/.github/scripts/request_native_contract.py
 
   notify-webhook:
     name: Notify Webhook
