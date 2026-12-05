@@ -1,10 +1,14 @@
 import contextlib
 import io
+import os
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from ci_run_lifecycle import CHILD_WORKFLOWS, CI_REPO, CLIENT_REPO, CLOUD_REPO
 from request_image_build import GitHubAPIError
-from webhook_monitor import discover_runs, observe_children, requested_runs, source_pr
+from webhook_monitor import discover_runs, main, observe_children, requested_runs, source_pr
 
 
 IDS = {"rustlint": 10, "integration": 20, "commercial": 30}
@@ -58,9 +62,27 @@ class WebhookMonitorTests(unittest.TestCase):
             return pr
         for ref in ("feature", "refs/heads/feature", "refs/pull/42/head", sha, "other-ref"):
             self.assertEqual(source_pr(CLOUD_REPO, "42", "pr_sync", ref, request),
-                             (False, "" if ref == "other-ref" else sha))
+                             ("", "" if ref == "other-ref" else sha))
         self.assertEqual(reads, [("GET", f"repos/{CLOUD_REPO}/pulls/42")] * 5)
-        self.assertEqual(source_pr(CLIENT_REPO, "42", "pr_opened", "feature", request), (False, ""))
+        self.assertEqual(source_pr(CLIENT_REPO, "42", "pr_opened", "feature", request), ("", ""))
+
+    def test_queued_desktop_dispatch_rechecks_draft_status(self):
+        pr = {"state": "open", "draft": True}
+        for event in ("pr_opened", "pr_sync"):
+            self.assertEqual(source_pr(CLIENT_REPO, "42", event, "", lambda *_: pr), ("draft", ""))
+        self.assertEqual(source_pr(CLOUD_REPO, "42", "pr_sync", "", lambda *_: pr), ("", ""))
+        pr["draft"] = False
+        self.assertEqual(source_pr(CLIENT_REPO, "42", "pr_sync", "", lambda *_: pr), ("", ""))
+
+    def test_draft_blocks_queued_receivers_using_either_output_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "outputs"
+            env = {"SOURCE_REPO": CLIENT_REPO, "PR_NUMBER": "42", "EVENT_TYPE": "pr_sync",
+                   "GITHUB_OUTPUT": str(output)}
+            with patch.dict(os.environ, env), patch("sys.argv", ["monitor", "--check-source-pr"]), \
+                    patch("webhook_monitor.source_pr", return_value=("draft", "")):
+                main()
+            self.assertEqual(output.read_text().splitlines(), ["skip=true", "merged=true", "validation_sha="])
 
     def observe(self, responses, *, event="pr_sync", timeout=7200, parent=(90, 1)):
         self.reads, self.sleeps = [], []

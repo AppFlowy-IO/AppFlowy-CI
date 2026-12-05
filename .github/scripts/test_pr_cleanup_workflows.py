@@ -161,6 +161,12 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
         # Every CI PR gets the same check, including documentation and Docker-only changes.
         self.assertNotIn("paths", trigger)
         self.assertNotIn("paths-ignore", trigger)
+        self.assertIn("ready_for_review", trigger["types"])
+        self.assertIn("converted_to_draft", trigger["types"])
+        job = self.workflows["workflow_checks.yaml"]["jobs"]["workflow-tests"]
+        for draft in (False, True):
+            self.assertEqual(evaluate_expression(job["if"], {"github": {"event": {
+                "pull_request": {"draft": draft}}}}), not draft)
 
     def test_desktop_suites_still_accept_source_events_and_manual_validation(self):
         for suite in ("rust", "flutter", "ios"):
@@ -263,10 +269,11 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
             for ctx in (event_context(workflow, payload={"event_type": kind, "pr_number": 42}),
                         event_context(workflow, event="workflow_dispatch", inputs={"event_type": kind})):
                 self.assertEqual(evaluate_expression(gate["if"], ctx), kind in ("pr_opened", "pr_sync"))
-        for result in ("true", "false", ""):
-            ctx = {"steps": {"source_pr": {"outputs": {"merged": result}}}}
+        for outputs, expected in (({"merged": "true"}, False), ({"skip": "true"}, False),
+                                  ({"merged": "false", "skip": "false"}, True), ({}, True)):
+            ctx = {"steps": {"source_pr": {"outputs": outputs}}}
             parse = evaluate_expression(by_id["parse"]["if"], ctx)
-            self.assertEqual(parse, result != "true")
+            self.assertEqual(parse, expected)
             ctx["steps"]["parse"] = {"outcome": "success" if parse else "skipped", "outputs": {}}
             self.assertEqual(evaluate_expression(by_id["get_run_urls"]["if"], ctx), parse)
             if not parse:
@@ -303,7 +310,7 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
         self.assertEqual(workflow["on"]["push"], {"branches": ["main"]})
         self.assertNotIn("pull_request_target", workflow["on"])
         self.assertNotIn("pull_request", workflow["on"])
-        self.assertEqual(workflow["on"]["repository_dispatch"]["types"], ["ci-pr-closed"])
+        self.assertEqual(workflow["on"]["repository_dispatch"]["types"], ["ci-pr-closed", "ci-pr-drafted"])
 
         def enabled(**event):
             return evaluate_expression(workflow["jobs"]["cancel"]["if"],
