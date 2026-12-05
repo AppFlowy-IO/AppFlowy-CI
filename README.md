@@ -221,8 +221,10 @@ contract run it started. The cleanup leaves contract runs alone until their PR m
 
 When a queued PR-open or PR-sync webhook obtains a runner, it checks the private source PR before
 dispatching any suites. If the PR has already merged, it skips the suites and PR notifications.
-Post-merge pushes continue to dispatch their own suites. The webhook links requested workflows
-created after dispatch began and checks their source PR.
+Post-merge pushes continue to dispatch their own suites. Cloud integration and commercial runs
+for merges to one branch run one at a time: a newer merge replaces a run that is still waiting, and
+each run tests the branch head when it starts. A replaced merge's PR comment links a cancelled run.
+The webhook links requested workflows created after dispatch began and checks their source PR.
 Cloud integration also records the specific parent dispatch attempt. Missing or ambiguous links
 prevent approval. On a Cloud push attributed to a merged PR, the suites still run and the webhook
 skips the PR approval monitor. For PR requests the monitor uses the CI repository's read-only
