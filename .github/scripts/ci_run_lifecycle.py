@@ -15,6 +15,8 @@ from urllib.parse import urlencode
 CI_REPO = "AppFlowy-IO/AppFlowy-CI"
 CLIENT_REPO = "AppFlowy-IO/AppFlowy-Premium"
 CLOUD_REPO = "AppFlowy-IO/AppFlowy-Cloud-Premium"
+WEB_REPO = "AppFlowy-IO/AppFlowy-Web"
+WEB_INTEROP_WORKFLOW = "playwright-test.yml"
 ACTIVE = ("queued", "in_progress", "pending", "waiting", "requested")
 CANCELLED = {"cancelled", "timed_out"}
 # This is the only public workflow that requests laptop image builds.
@@ -108,10 +110,17 @@ def identity(run):
 
 def native_pr_number(run, request=api, *, base_repo=CI_REPO):
     """Native PR ownership comes from GitHub's association, never the title."""
-    if base_repo not in {CI_REPO, CLOUD_REPO}:
+    if base_repo not in {CI_REPO, CLOUD_REPO, CLIENT_REPO}:
         raise ValueError("Unsupported native PR repository")
     associations = run.get("pull_requests")
-    if run.get("event") != "pull_request" or not isinstance(associations, list):
+    # PR-target lint runs use the default branch SHA, so only their explicit PR
+    # association identifies an owner. Never cancel the draft cleanup notifier.
+    if not isinstance(associations, list):
+        return None
+    if run.get("event") != "pull_request" and not (
+        base_repo == CLIENT_REPO and run.get("event") == "pull_request_target"
+        and run.get("path") == ".github/workflows/ninja_i18n.yml" and associations
+    ):
         return None
     if not associations:
         association = native_commit_association(run, request, base_repo=base_repo)
@@ -183,6 +192,27 @@ def is_merged(pr):
     )
 
 
+def is_open_draft(pr):
+    return pr.get("state") == "open" and pr.get("draft") is True
+
+
+def desktop_interop_pr(run, request):
+    # Desktop passes its run ID and attempt as the Web workflow's correlation_id.
+    # Manual Desktop runs, push runs and ordinary Web tests have no source PR.
+    if (run.get("event") != "workflow_dispatch" or run.get("head_branch") != "main"
+            or run.get("path") != f".github/workflows/{WEB_INTEROP_WORKFLOW}"):
+        return None
+    match = re.fullmatch(r"desktop-template-([1-9][0-9]*)-([1-9][0-9]*)", run.get("display_title", ""))
+    if not match:
+        return None
+    run_id, attempt = map(int, match.groups())
+    parent = request("GET", f"repos/{CLIENT_REPO}/actions/runs/{run_id}/attempts/{attempt}")
+    if ((parent.get("id"), parent.get("run_attempt")) != (run_id, attempt)
+            or parent.get("path") != ".github/workflows/desktop_template_interop.yml"):
+        return None
+    return native_pr_number(parent, request, base_repo=CLIENT_REPO)
+
+
 def cloud_integration(run):
     info = identity(run)
     if info and info[0] == CLOUD_REPO and Path(run["path"]).name == INTEGRATION_WORKFLOW:
@@ -237,13 +267,16 @@ def failed_manifest(run, request=api):
     return manifest_gate_state(run, request) in FATAL_MANIFEST
 
 
-def active_runs(repo, request):
+def active_runs(repo, request, *, workflow=None):
     seen = set()
+    route = f"repos/{repo}/actions"
+    if workflow:
+        route += f"/workflows/{workflow}"
     for status in ACTIVE:
         page = 1
         while True:
             runs = request(
-                "GET", f"repos/{repo}/actions/runs?status={status}&per_page=100&page={page}",
+                "GET", f"{route}/runs?status={status}&per_page=100&page={page}",
             )["workflow_runs"]
             for run in runs:
                 if run["status"] != "completed" and run["id"] not in seen:
@@ -537,7 +570,7 @@ def cleanup(request=api, *, apply=False, peers=public_manifest_peers):
     def manifest_failure(parent):
         return failed_manifest(parent_run(*parent), request)
 
-    def cancel(repo, run, reason, *, native_pr=None):
+    def cancel(repo, run, reason, *, native_pr=None, draft_pr=None):
         if apply:
             current = request("GET", f"repos/{repo}/actions/runs/{run['id']}")
             # The cancellation endpoint targets the current attempt, so recheck
@@ -555,6 +588,9 @@ def cleanup(request=api, *, apply=False, peers=public_manifest_peers):
             ):
                 return
             if native_pr is not None and native_pr_number(current, request, base_repo=repo) != native_pr:
+                return
+            # Draft status can change back to ready while queued runs are being listed.
+            if draft_pr is not None and not is_open_draft(request("GET", f"repos/{CLIENT_REPO}/pulls/{draft_pr}")):
                 return
         print(f"{'Cancel' if apply else 'Would cancel'} {repo} run {run['id']}: {reason}", flush=True)
         if apply:
@@ -580,12 +616,25 @@ def cleanup(request=api, *, apply=False, peers=public_manifest_peers):
         cancel(repo, run, f"{repo} PR #{number} is merged", native_pr=number)
         return True
 
+    @cache
+    def desktop_draft(number):
+        return is_open_draft(request("GET", f"repos/{CLIENT_REPO}/pulls/{number}"))
+
+    def cancel_draft(repo, run, number):
+        if not number or not desktop_draft(number):
+            return False
+        cancel(repo, run, f"{CLIENT_REPO} PR #{number} is a draft",
+               native_pr=number if repo == CLIENT_REPO else None, draft_pr=number)
+        return True
+
     runs = list(active_runs(CI_REPO, request))
     for run in runs:
         try:
             if cancel_native(CI_REPO, run):
                 continue
             info = identity(run)
+            if info and info[0] == CLIENT_REPO and cancel_draft(CI_REPO, run, info[1]):
+                continue
             if info and info[1] and merged(info[0], info[1]):
                 cancel(CI_REPO, run, f"{info[0]} PR #{info[1]} is merged")
         except (ApiError, subprocess.TimeoutExpired) as error:
@@ -689,6 +738,20 @@ def cleanup(request=api, *, apply=False, peers=public_manifest_peers):
                         commercial_builds.remove((run, commercial))
     except (ApiError, subprocess.TimeoutExpired) as error:
         errors.append(str(error))
+    # A cancelled Desktop dispatcher can leave a queued Web child. The periodic
+    # sweep also catches runs GitHub had not yet indexed at draft conversion.
+    for repo in (CLIENT_REPO, WEB_REPO):
+        try:
+            workflow = WEB_INTEROP_WORKFLOW if repo == WEB_REPO else None
+            for run in active_runs(repo, request, workflow=workflow):
+                try:
+                    number = (desktop_interop_pr(run, request) if repo == WEB_REPO
+                              else native_pr_number(run, request, base_repo=CLIENT_REPO))
+                    cancel_draft(repo, run, number)
+                except (ApiError, subprocess.TimeoutExpired) as error:
+                    errors.append(str(error))
+        except (ApiError, subprocess.TimeoutExpired) as error:
+            errors.append(str(error))
     if errors:
         raise RuntimeError("\n".join(errors))
     print(f"{len(planned)} obsolete runs {'cancelled' if apply else 'identified'}.", flush=True)

@@ -9,7 +9,7 @@ import time
 
 from ci_run_lifecycle import (
     ACTIVE, CHILD_WORKFLOWS, CI_REPO, CLIENT_REPO, CLOUD_REPO, dispatched_since, identity,
-    is_merged, validation_sha,
+    is_merged, is_open_draft, validation_sha,
 )
 from request_image_build import GitHubAPIError, ObservationUnavailable, api, api_once, read_with_retry
 
@@ -20,12 +20,14 @@ CONCLUSIONS = {"success", "failure", "cancelled", "timed_out", "action_required"
 
 def source_pr(source, number, event, ref, request=api):
     if event not in {"pr_opened", "pr_sync"}:
-        return False, ""
+        return "", ""
     if source not in {CLIENT_REPO, CLOUD_REPO} or not re.fullmatch(r"[1-9][0-9]*", number):
         raise ValueError("A PR validation request needs a supported source and positive PR number")
     pr = request("GET", f"repos/{source}/pulls/{number}")
     if is_merged(pr):
-        return True, ""
+        return "merged", ""
+    if source == CLIENT_REPO and is_open_draft(pr):
+        return "draft", ""
     if source == CLOUD_REPO and pr.get("state") == "open" and ref:
         head = pr["head"]
         sha, branch = head["sha"], head["ref"]
@@ -34,8 +36,8 @@ def source_pr(source, number, event, ref, request=api):
         # Preserve manual requests for another ref. Only this PR's actual head can
         # authorize cancellation of its siblings.
         if ref in {sha, branch, f"refs/heads/{branch}", f"refs/pull/{number}/head"}:
-            return False, sha
-    return False, ""
+            return "", sha
+    return "", ""
 
 
 def matches_request(run, name, source, pr, event, parent, revision=""):
@@ -157,12 +159,15 @@ def observe_children(runs, source, pr, event, parent, *, revision="", request=ap
 def main():
     source, pr, event = os.environ["SOURCE_REPO"], os.environ["PR_NUMBER"], os.environ["EVENT_TYPE"]
     if sys.argv[1:] == ["--check-source-pr"]:
-        merged, sha = source_pr(source, pr, event, os.environ.get("PR_REF", ""))
+        reason, sha = source_pr(source, pr, event, os.environ.get("PR_REF", ""))
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-            print(f"merged={'true' if merged else 'false'}", file=output)
+            skip = "true" if reason else "false"
+            print(f"skip={skip}", file=output)
+            # Earlier queued workflows read "merged" as their sole dispatch gate.
+            print(f"merged={skip}", file=output)
             print(f"validation_sha={sha}", file=output)
-        if merged:
-            print(f"Skipping dispatch for merged {source} PR #{pr}")
+        if reason:
+            print(f"Skipping dispatch for {reason} {source} PR #{pr}")
         return
     workflows = os.environ["WORKFLOWS"]
     revision = os.environ.get("VALIDATION_SHA", "")

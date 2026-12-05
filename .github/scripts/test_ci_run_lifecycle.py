@@ -96,7 +96,8 @@ def merged_native_fixture():
 
 class FakeGitHub:
     def __init__(self):
-        self.runs = {lifecycle.CI_REPO: [], lifecycle.CLOUD_REPO: []}
+        self.runs = {repo: [] for repo in (lifecycle.CI_REPO, lifecycle.CLOUD_REPO,
+                                           CLIENT_REPO, lifecycle.WEB_REPO)}
         self.prs = {}
         self.parents = {}
         self.calls = []
@@ -153,6 +154,55 @@ class CleanupTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             return lifecycle.cleanup(self.api.request, apply=apply)
 
+    def test_draft_cancels_only_this_desktop_pr_and_its_web_child(self):
+        self.api.prs[(CLIENT_REPO, 42)] = {"state": "open", "draft": True}
+        self.api.prs[(CLIENT_REPO, 43)] = {"state": "open", "draft": False}
+        self.api.runs[lifecycle.CI_REPO] = [
+            run(1, source=CLIENT_REPO, pr=42, workflow="webhook_receiver.yaml"),
+            run(2, source=CLIENT_REPO, pr=42, workflow="flutter_ci.yaml", status="in_progress"),
+            run(3, source=CLIENT_REPO, pr=43, workflow="ios_ci.yaml"),
+            run(4, source=CLIENT_REPO, pr=None, workflow="rust_ci.yaml"),
+        ]
+        parent = native_run(10, base_repo=CLIENT_REPO, pr=42, workflow="desktop_template_interop.yml")
+        self.api.runs[CLIENT_REPO] = [
+            parent,
+            dict(native_run(11, base_repo=CLIENT_REPO, pr=42, workflow="ninja_i18n.yml"),
+                 event="pull_request_target"),
+            dict(native_run(12, base_repo=CLIENT_REPO, pr=42, workflow="cancel_public_ci.yml"),
+                 event="pull_request_target"),
+            dict(parent, id=13, event="push"),
+            native_run(14, base_repo=CLIENT_REPO, pr=43),
+        ]
+        web_child = dict(run(20, workflow="playwright-test.yml", event="workflow_dispatch"),
+                         head_branch="main", display_title="desktop-template-10-1")
+        self.api.parents[(10, 1)] = parent
+        self.api.parents[(13, 1)] = self.api.runs[CLIENT_REPO][3]
+        self.api.runs[lifecycle.WEB_REPO] = [
+            web_child, dict(web_child, id=21, display_title="desktop-template-13-1"),
+            dict(web_child, id=22, display_title="manual test"), dict(web_child, id=23, event="schedule"),
+        ]
+        expected = {(lifecycle.CI_REPO, 1), (lifecycle.CI_REPO, 2), (CLIENT_REPO, 10),
+                    (CLIENT_REPO, 11), (lifecycle.WEB_REPO, 20)}
+        self.assertCountEqual(self.cleanup(), expected)
+        # A child can enter GitHub's queue after the parent is already cancelled.
+        self.api.runs[CLIENT_REPO] = []
+        self.api.runs[lifecycle.CI_REPO] = []
+        self.assertEqual(self.cleanup(), [(lifecycle.WEB_REPO, 20)])
+        self.api.prs[(CLIENT_REPO, 42)]["draft"] = False
+        self.assertEqual(self.cleanup(), [])
+
+    def test_a_pr_marked_ready_during_a_cleanup_keeps_its_run(self):
+        self.api.runs[lifecycle.CI_REPO] = [run(1, source=CLIENT_REPO, workflow="rust_ci.yaml")]
+        states = iter((True, False))
+
+        def mark_ready(method, path):
+            if path == f"repos/{CLIENT_REPO}/pulls/123":
+                return {"state": "open", "draft": next(states)}
+            return self.api.request(method, path)
+
+        self.assertEqual(lifecycle.cleanup(mark_ready, apply=True), [])
+        self.assertEqual(self.api.cancellations, [])
+
     def test_merged_pr_cancels_running_and_queued_jobs_and_laptop_build(self):
         self.api.runs[lifecycle.CI_REPO] = [
             run(1), run(2, status="in_progress"), run(3, status="pending"),
@@ -170,7 +220,7 @@ class CleanupTests(unittest.TestCase):
             run(2, source=CLIENT_REPO),
         ]
         self.assertEqual(self.cleanup(), [(lifecycle.CI_REPO, 1)])
-        self.assertFalse(any(CLIENT_REPO in path for _, path in self.api.calls))
+        self.assertFalse(any(f"{CLIENT_REPO}/pulls/" in path for _, path in self.api.calls))
 
     def test_unrelated_old_metadata_survives_closed_pr_and_cancelled_parent(self):
         self.api.parents[(9, 1)] = {"status": "completed", "conclusion": "cancelled"}

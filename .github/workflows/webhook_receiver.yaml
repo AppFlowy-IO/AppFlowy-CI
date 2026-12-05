@@ -86,7 +86,7 @@ jobs:
           sparse-checkout: .github/scripts
           persist-credentials: false
 
-      - name: Check whether the source PR merged while queued
+      - name: Check whether the source PR still needs validation
         id: source_pr
         if: >-
           (github.event.client_payload.event_type || inputs.event_type) == 'pr_opened' ||
@@ -99,11 +99,11 @@ jobs:
           EVENT_TYPE: ${{ github.event.client_payload.event_type || inputs.event_type }}
         run: python3 -B .github/scripts/webhook_monitor.py --check-source-pr
 
-      # Every child dispatch consumes this step's workflow list. A merged request
-      # leaves both the list and downstream PR number empty.
+      # Skipping the parser leaves both the child workflow list and the PR
+      # number empty, including for queued receivers using the older gate.
       - name: Parse event data
         id: parse
-        if: steps.source_pr.outputs.merged != 'true'
+        if: steps.source_pr.outputs.skip != 'true' && steps.source_pr.outputs.merged != 'true'
         env:
           EVENT_ACTION: ${{ github.event.action }}
           REQUEST_SOURCE_REPO: ${{ inputs.source_repo || 'AppFlowy-Premium' }}
