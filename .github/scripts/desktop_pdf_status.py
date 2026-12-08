@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -26,6 +28,14 @@ PROTECTED = {f"frontend/rust-lib/{CONTRACT.as_posix()}",
              "frontend/rust-lib/flowy-database2/tests/pdf_export_columns.rs",
              "frontend/appflowy_flutter/integration_test/desktop/bdd/database/grid/database_export_test.dart",
              "frontend/appflowy_flutter/integration_test/desktop/bdd/database/cloud_database_export/cloud_database_export_test.dart"}
+
+
+def api_addresses() -> str:
+    try:
+        found = socket.getaddrinfo("api.github.com", 443, type=socket.SOCK_STREAM)
+    except OSError as error:
+        return f"api.github.com did not resolve: {error}"
+    return "api.github.com resolved to " + ", ".join(sorted({info[4][0] for info in found}))
 
 
 def github_json(method: str, path: str, data: dict | None = None):
@@ -57,6 +67,12 @@ def github_json(method: str, path: str, data: dict | None = None):
                 raise failure from error
             print(f"GitHub requested a {delay:.0f}s pause before retrying. {failure}", flush=True)
             time.sleep(delay)
+        except urllib.error.URLError as error:
+            # An untrusted or wrong-host certificate means this runner reached another
+            # peer (e.g. the job's own test server); record where the name pointed.
+            if isinstance(error.reason, ssl.SSLCertVerificationError):
+                raise OSError(f"{error}; {api_addresses()}") from error
+            raise
 
 
 def removed_contract_files(pr_number: str) -> set[str]:

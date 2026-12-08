@@ -125,6 +125,11 @@ jobs:
     env:
       # Matches the disposable Compose PostgreSQL exposed to this host runner.
       APPFLOWY_TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/postgres
+      # Tests use http://localhost only, so nginx's TLS port gets an ephemeral
+      # loopback port and nothing from this job answers host :443. A wildcard
+      # :443 binding answered this job's api.github.com status call on some
+      # hosted runners.
+      NGINX_TLS_PORT: "127.0.0.1:"
     strategy:
       fail-fast: false
       matrix:
@@ -329,6 +334,19 @@ jobs:
             sleep 5
           done
           echo "Health check timeout after 300 seconds - proceeding anyway"
+
+      - name: Keep the Cloud TLS port off non-loopback addresses
+        run: |
+          # The PDF status publish calls api.github.com from this runner. Only a
+          # loopback binding (NGINX_TLS_PORT) may publish host port 443.
+          containers=$(docker ps --quiet)
+          [ -n "$containers" ] || exit 0
+          bindings=$(docker inspect --format '{{range $p, $b := .NetworkSettings.Ports}}{{range $b}}{{.HostIp}}:{{.HostPort}} {{end}}{{end}}' $containers)
+          leaks=$(tr ' ' '\n' <<< "$bindings" | grep ':443$' | grep -vxE '127\.0\.0\.1:443|::1:443' || true)
+          if [ -n "$leaks" ]; then
+            echo "::error::Host port 443 is published beyond loopback: $(echo $leaks)"
+            exit 1
+          fi
 
       - name: AppFlowy-Cloud Logs
         working-directory: AppFlowy-Cloud-Premium
