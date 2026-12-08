@@ -3,12 +3,19 @@
 import hashlib
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
-from configure_flutter_apt import ARCHIVES, configure_apt, restore_archives
+from configure_flutter_apt import (
+    ARCHIVES,
+    configure_apt,
+    fetch,
+    prefer_independent_mirror,
+    restore_archives,
+)
 
 FALLBACK_LINES = (
     "https://mirrors.edge.kernel.org/ubuntu/\tpriority:20\n"
@@ -61,21 +68,108 @@ class FlutterAptConfigurationTest(unittest.TestCase):
                 self.assertEqual(backup.read_text(), mirrorlist)
                 self.assertEqual(configure_apt(root), 0)
 
-    def test_resolute_runner_skips_the_slow_ec2_mirror(self):
+    def test_resolute_runner_skips_every_regional_ec2_mirror(self):
+        # AWS-hosted runners prefer the archive of their own region; us-east-2 and
+        # us-west-2 both trickled packages past the 10-minute setup budget.
+        for region in ("us-east-2", "us-west-2", "us-east-1", "eu-central-1", "us-gov-west-1"):
+            with self.subTest(region=region), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                mirrors = root / "apt-mirrors.txt"
+                others = (
+                    "https://archive.ubuntu.com/ubuntu/\tpriority:2\n"
+                    "https://security.ubuntu.com/ubuntu/\tpriority:3\n"
+                )
+                mirrors.write_text(f"http://{region}.ec2.archive.ubuntu.com/ubuntu/\tpriority:1\n{others}")
+                self.assertEqual(configure_apt(root), 1)
+                self.assertEqual(
+                    mirrors.read_text(),
+                    f"https://archive.ubuntu.com/ubuntu/\tpriority:1\n{others}" + FALLBACK_LINES,
+                )
+                self.assertEqual(configure_apt(root), 0)
+
+    def test_lookalike_archive_hosts_are_not_rewritten(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             mirrors = root / "apt-mirrors.txt"
-            mirror = "http://us-east-2.ec2.archive.ubuntu.com/ubuntu/"
-            others = (
-                "https://security.ubuntu.com/ubuntu/\tpriority:2\n"
-                "https://us-west-2.ec2.archive.ubuntu.com/ubuntu/\tpriority:3\n"
+            original = (
+                "https://us-west-2.ec2.archive.ubuntu.com.example/ubuntu/\tpriority:1\n"
+                "https://mirror.ec2.archive.ubuntu.com/ubuntu-ports/\tpriority:2\n"
             )
-            mirrors.write_text(f"{mirror}\tpriority:1\n{others}")
-            self.assertEqual(configure_apt(root), 1)
-            self.assertEqual(
-                mirrors.read_text(), f"https://archive.ubuntu.com/ubuntu/\tpriority:1\n{others}" + FALLBACK_LINES
-            )
+            mirrors.write_text(original)
             self.assertEqual(configure_apt(root), 0)
+            self.assertEqual(mirrors.read_text(), original)
+
+    def test_retry_prefers_an_independent_mirror_over_every_canonical_host(self):
+        # security.ubuntu.com is served by the same machines as archive.ubuntu.com.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mirrors = root / "apt-mirrors.txt"
+            mirrors.write_text(
+                "https://archive.ubuntu.com/ubuntu/\tpriority:1\n"
+                "https://archive.ubuntu.com/ubuntu/\tpriority:2\n"
+                "https://security.ubuntu.com/ubuntu/\tpriority:3\n" + FALLBACK_LINES
+            )
+            self.assertEqual(prefer_independent_mirror(root), "https://mirrors.edge.kernel.org/ubuntu/")
+            self.assertEqual(
+                mirrors.read_text(),
+                "https://archive.ubuntu.com/ubuntu/\tpriority:22\n"
+                "https://archive.ubuntu.com/ubuntu/\tpriority:22\n"
+                "https://security.ubuntu.com/ubuntu/\tpriority:22\n" + FALLBACK_LINES,
+            )
+            # The independent mirrors already lead, so a second call changes nothing.
+            self.assertIsNone(prefer_independent_mirror(root))
+
+    def test_retry_needs_a_configured_independent_mirror(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertIsNone(prefer_independent_mirror(root))
+            mirrors = root / "apt-mirrors.txt"
+            original = "https://archive.ubuntu.com/ubuntu/\tpriority:1\n"
+            mirrors.write_text(original)
+            self.assertIsNone(prefer_independent_mirror(root))
+            self.assertEqual(mirrors.read_text(), original)
+
+    def test_fetch_retries_a_stalled_download_once_on_the_next_mirror(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mirrors = root / "apt-mirrors.txt"
+            mirrors.write_text("https://archive.ubuntu.com/ubuntu/\tpriority:1\n" + FALLBACK_LINES)
+            stalled, finished = MagicMock(pid=101), MagicMock(pid=102)
+            stalled.wait.side_effect = [subprocess.TimeoutExpired("apt-get", 5), -15]
+            finished.wait.return_value = 0
+            with patch("configure_flutter_apt.subprocess.Popen", side_effect=[stalled, finished]) as popen, \
+                    patch("configure_flutter_apt.os.killpg") as killpg:
+                self.assertEqual(fetch(["install", "-y", "--download-only", "cmake"], root, seconds=5), 0)
+            self.assertEqual(popen.call_count, 2)
+            for call in popen.call_args_list:
+                self.assertEqual(call.args[0], ["apt-get", "install", "-y", "--download-only", "cmake"])
+                self.assertTrue(call.kwargs["start_new_session"])
+            self.assertEqual(stalled.wait.call_args_list[0].kwargs, {"timeout": 5})
+            # The retry keeps the rest of the step's own timeout.
+            self.assertEqual(finished.wait.call_args.kwargs, {"timeout": None})
+            killpg.assert_called_once_with(101, signal.SIGTERM)
+            self.assertTrue(mirrors.read_text().startswith("https://archive.ubuntu.com/ubuntu/\tpriority:22\n"))
+
+    def test_fetch_fails_after_the_second_mirror_instead_of_retrying_forever(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "apt-mirrors.txt").write_text("https://archive.ubuntu.com/ubuntu/\tpriority:1\n" + FALLBACK_LINES)
+            failing = [MagicMock(pid=pid) for pid in (201, 202)]
+            for process in failing:
+                process.wait.return_value = 100
+            with patch("configure_flutter_apt.subprocess.Popen", side_effect=failing) as popen:
+                self.assertEqual(fetch(["update"], root, seconds=5), 1)
+            self.assertEqual(popen.call_count, 2)
+
+    def test_fetch_without_an_independent_mirror_keeps_the_step_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failing = MagicMock(pid=301)
+            failing.wait.return_value = 100
+            with patch("configure_flutter_apt.subprocess.Popen", return_value=failing) as popen:
+                self.assertEqual(fetch(["update"], Path(directory), seconds=5), 1)
+            popen.assert_called_once()
+            # Nothing to retry on, so no earlier deadline than the workflow step's.
+            self.assertEqual(failing.wait.call_args.kwargs, {"timeout": None})
 
     def test_existing_mirror_and_its_priority_are_preserved_without_duplication(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -199,6 +293,56 @@ class FlutterAptConfigurationTest(unittest.TestCase):
             self.assertEqual(list(target.iterdir()), [target / current])
             self.assertEqual((target / current).read_bytes(), contents)
             self.assertFalse((root / "outside.deb").exists())
+
+    def test_restore_requests_the_dpkg_architecture_of_variant_archives(self):
+        # Ubuntu 26.04 runners select amd64v3 builds and APT stores them as
+        # <name>_<version>_amd64v3.deb, but `apt-get download` only knows amd64.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            seed, target = root / "seed", root / "apt"
+            seed.mkdir()
+            target.mkdir()
+            table = root / "varianttable"
+            table.write_text("# <variant> <arch> <flags>\namd64v3     amd64  lm,cmov,avx2\n")
+            contents = {
+                "bsdutils_1%3a2.41.3-3ubuntu2.4_amd64v3.deb": b"variant build",
+                "cmake-data_4.2.3-2ubuntu2_all.deb": b"architecture independent",
+                "libsndio7.0_1.10.0-0.2_amd64.deb": b"baseline build",
+            }
+            records = []
+            for name, data in contents.items():
+                (seed / name).write_bytes(data)
+                records.append(f"'https://archive.example/{name}' {name} {len(data)} "
+                               f"SHA256:{hashlib.sha256(data).hexdigest()}")
+            with patch("configure_flutter_apt.subprocess.run") as apt:
+                apt.return_value = subprocess.CompletedProcess([], 0, "\n".join(records), "")
+                self.assertEqual(restore_archives(seed, target, variant_table=table), 3)
+                self.assertEqual(apt.call_args.args[0][-3:],
+                                 ["bsdutils:amd64", "cmake-data:all", "libsndio7.0:amd64"])
+            self.assertEqual(sorted(path.name for path in target.iterdir()), sorted(contents))
+
+    def test_restore_skips_only_packages_missing_from_the_index(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            seed, target = root / "seed", root / "apt"
+            seed.mkdir()
+            target.mkdir()
+            data = b"still published"
+            (seed / "kept_1_amd64.deb").write_bytes(data)
+            (seed / "removed_1_amd64.deb").write_bytes(b"gone")
+            record = f"'https://archive.example/k' kept_1_amd64.deb {len(data)} SHA256:{hashlib.sha256(data).hexdigest()}"
+            (seed / "virtual_1_amd64.deb").write_bytes(b"no candidate")
+            with patch("configure_flutter_apt.subprocess.run") as apt:
+                apt.side_effect = [
+                    subprocess.CompletedProcess([], 100, "", (
+                        "E: Unable to locate package removed:amd64\n"
+                        "E: Can't select candidate version from package virtual as it has no candidate\n"
+                    )),
+                    subprocess.CompletedProcess([], 0, record, ""),
+                ]
+                self.assertEqual(restore_archives(seed, target, variant_table=root / "none"), 1)
+                self.assertEqual(apt.call_args.args[0][-1:], ["kept:amd64"])
+            self.assertEqual([path.name for path in target.iterdir()], ["kept_1_amd64.deb"])
 
     def test_empty_seed_and_changed_distribution_fall_back_to_normal_apt(self):
         with tempfile.TemporaryDirectory() as directory:

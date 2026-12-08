@@ -72,8 +72,53 @@ class FlutterPrerequisitesWorkflowTest(unittest.TestCase):
                 self.assertTrue(download["with"]["merge-multiple"])
                 self.assertTrue(download["continue-on-error"])
                 self.assertLess(steps.index(download), steps.index(install))
-                self.assertLess(install["run"].index("apt-get update"), install["run"].index("--restore"))
-                self.assertLess(install["run"].index("--restore"), install["run"].index("apt-get install"))
+                self.assertLess(install["run"].index("apt_fetch update"), install["run"].index("--restore"))
+                self.assertLess(install["run"].index("--restore"), install["run"].index("apt_install build-essential"))
+
+    def test_package_downloads_have_a_deadline_and_a_mirror_retry(self):
+        jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+        for name in ("prepare-linux", "unit_test", "pdf_export_ui", "cloud_integration_test", "integration_test"):
+            with self.subTest(job=name):
+                install = next(step for step in jobs[name]["steps"] if step.get("name") == "Install prerequisites")
+                commands = [line.strip() for line in install["run"].splitlines()]
+                self.assertIn('apt_fetch() { sudo --preserve-env=GITHUB_ACTIONS,RUNNER_OS python3 "$apt_tool" --fetch "$@"; }',
+                              commands)
+                self.assertIn('apt_install() { apt_fetch install -y --download-only "$@" && sudo apt-get install -y "$@"; }',
+                              commands)
+                # Every network command goes through the bounded retry; dpkg itself is never interrupted.
+                self.assertNotIn("sudo apt-get update", commands)
+                self.assertFalse([line for line in commands
+                                  if line.startswith(("sudo apt-get install", "sudo apt-get -y install"))
+                                  and "--fix-broken" not in line])
+
+    def test_preparation_downloads_what_only_the_test_shards_install(self):
+        jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+
+        def requested(name):
+            install = next(step for step in jobs[name]["steps"] if step.get("name") == "Install prerequisites")
+            packages = set()
+            for line in install["run"].replace("\\\n", " ").splitlines():
+                words = shlex.split(line, comments=True)
+                if words[:1] == ["apt_install"] or words[:2] == ["apt_fetch", "install"]:
+                    for word in words[1:]:
+                        if word in ("||", "&&"):
+                            break
+                        if word != "install" and not word.startswith("-"):
+                            packages.add(word)
+            return packages
+
+        seeded = requested("prepare-linux")
+        for name in ("unit_test", "pdf_export_ui", "cloud_integration_test", "integration_test"):
+            with self.subTest(job=name):
+                self.assertTrue(requested(name))
+                self.assertEqual(requested(name) - seeded, set())
+
+    def test_extending_the_shared_packages_cannot_fail_the_preparation_job(self):
+        jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+        prepare = next(step for step in jobs["prepare-linux"]["steps"] if step.get("name") == "Install prerequisites")
+        script = prepare["run"].replace("\\\n", " ")
+        extension = next(line for line in script.splitlines() if "--download-only network-manager" in line)
+        self.assertIn("|| echo \"::warning::", extension)
 
 
 class DesktopRunnerWorkflowTest(unittest.TestCase):
@@ -468,7 +513,7 @@ class CloudRunnerWorkflowTest(unittest.TestCase):
                     if step.get("name") == "Install prerequisites")
         stub = '''sudo() {
           echo "setup-command: $*"
-          if [ "$*" = "apt-get update" ]; then
+          if [[ "$*" == *" --fetch update" ]]; then
             for ((i=0; i<150; i++)); do echo "package progress $i"; done
             echo "package repository result"
             return "$STUB_EXIT"
