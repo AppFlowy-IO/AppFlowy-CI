@@ -4,6 +4,7 @@ on:
   # CI-repository PRs validate the orchestration itself. Application suites use
   # private-source dispatches or explicit manual validation of this CI revision.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   push:
     branches: [main]
     paths:
@@ -23,6 +24,7 @@ concurrency:
 
 jobs:
   workflow-tests:
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

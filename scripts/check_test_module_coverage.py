@@ -46,8 +46,8 @@ def parse_covered_tokens(
   """All tokens inside one matrix key across the workflows."""
   tokens: set[str] = set()
   token_re = re.compile(r"\*|[A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*")
-  key_re = re.compile(r"^(\s*)(?:-\s*)?" + re.escape(key) + r":\s*(.*)$")
-  module_line_re = re.compile(r"^\s+[A-Za-z0-9_: ]+$")
+  key_re = re.compile(r"^(\s*(?:-\s*)?)" + re.escape(key) + r":\s*(.*)$")
+  module_line_re = re.compile(r"^(\s+)[A-Za-z0-9_: ]+$")
   for path in workflow_paths:
     lines = path.read_text().splitlines()
     index = 0
@@ -56,13 +56,20 @@ def parse_covered_tokens(
       index += 1
       if not key_match:
         continue
-      inline = key_match.group(2).strip().strip("\"'")
-      if inline and inline not in {">-", ">", "|-", "|"}:
-        tokens.update(t for t in inline.split() if token_re.fullmatch(t))
+      value = key_match.group(2).strip()
+      if value not in {"", ">-", ">", "|-", "|"}:
+        # An inline value, which may be an explicitly empty string (a lane
+        # without root modules): the lines after it are the lane's other keys.
+        tokens.update(t for t in value.strip("\"'").split() if token_re.fullmatch(t))
         continue
-      # Folded block: consume the more-indented continuation lines that hold
-      # only module tokens (a new `key:` or `- item` line ends the block).
-      while index < len(lines) and module_line_re.match(lines[index]):
+      # Folded block: consume the continuation lines that hold only module
+      # tokens. They are indented deeper than the key, so a sibling key such
+      # as `cache_group: ai` ends the block instead of naming a module.
+      key_column = len(key_match.group(1))
+      while index < len(lines):
+        line_match = module_line_re.match(lines[index])
+        if not line_match or len(line_match.group(1)) <= key_column:
+          break
         tokens.update(
           t for t in lines[index].split() if token_re.fullmatch(t)
         )

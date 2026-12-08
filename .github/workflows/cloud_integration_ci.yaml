@@ -2,7 +2,7 @@ name: AppFlowy-Cloud Integration Tests
 run-name: >-
   [ci-v2 source=${{ github.event_name == 'pull_request' && github.repository || 'AppFlowy-IO/AppFlowy-Cloud-Premium' }}
   pr=${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'workflow_dispatch' && inputs.pr_number || (github.event.client_payload.event_type == 'pr_opened' || github.event.client_payload.event_type == 'pr_sync') && github.event.client_payload.pr_number || 'none' }}
-  parent=${{ github.event.client_payload.parent_run_id && format('{0}-{1}', github.event.client_payload.parent_run_id, github.event.client_payload.parent_run_attempt) || 'none' }}]
+  parent=${{ github.event.client_payload.parent_run_id && format('{0}-{1}', github.event.client_payload.parent_run_id, github.event.client_payload.parent_run_attempt) || 'none' }}]${{ github.event.client_payload.validation_sha && format(' [validation={0}]', github.event.client_payload.validation_sha) || '' }}
   ${{ github.workflow }}
 
 on:
@@ -27,10 +27,17 @@ on:
         required: false
         type: string
         default: main
+      shared_member_tests:
+        description: Use the private shared library compiler for this run on main
+        required: false
+        type: boolean
+        default: false
 
+# Merges to one branch share a group: a running post-merge run finishes, and a newer merge
+# replaces a run that is still waiting. Each run tests the branch head when it starts.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' && format('manual-{0}', github.ref) || github.event.client_payload.event_type == 'push' && 'push' || 'validation' }}-${{ github.event.client_payload.pr_number || inputs.pr_number || github.run_id }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' && format('manual-{0}', github.ref) || github.event.client_payload.event_type == 'push' && 'push' || 'validation' }}-${{ github.event.client_payload.event_type == 'push' && github.event.client_payload.pr_ref || github.event.client_payload.pr_number || inputs.pr_number || github.run_id }}
+  cancel-in-progress: ${{ github.event.client_payload.event_type != 'push' }}
 
 env:
   LOCALHOST_URL: http://localhost
@@ -68,6 +75,7 @@ jobs:
       ref: ${{ steps.source.outputs.ref }}
       rust_toolchain: ${{ steps.toolchain.outputs.rust_toolchain }}
       ai_available: ${{ steps.ai.outputs.enabled }}
+      ollama_available: ${{ steps.ollama.outputs.enabled }}
     steps:
       - name: Checkout requested Cloud ref
         uses: actions/checkout@v4
@@ -114,9 +122,109 @@ jobs:
             echo 'enabled=false' >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Decide where AI calls go
+        id: ollama
+        env:
+          CONFIGURED: ${{ vars.CI_OLLAMA_BASE_URL != '' && secrets.TS_OAUTH_CLIENT_ID != '' && secrets.TS_OAUTH_SECRET != '' }}
+        run: |
+          enabled=false
+          if [[ "$CONFIGURED" != true ]]; then
+            echo "::warning::Using the provider keys because CI Ollama or Tailscale is unconfigured"
+          elif [[ ! -f script/ci/configure_ollama_ai.py ]]; then
+            echo "::notice::This Cloud source predates script/ci/configure_ollama_ai.py and uses the provider keys"
+          else
+            enabled=true
+          fi
+          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
+
+  published_images:
+    name: Wait for the private dependency manifest
+    needs: image_source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    outputs:
+      run_id: ${{ steps.images.outputs.run_id }}
+      artifact: ${{ steps.images.outputs.artifact }}
+      manifest_digest: ${{ steps.images.outputs.manifest_digest }}
+      request_id: ${{ steps.images.outputs.request_id }}
+      builder_sha: ${{ steps.images.outputs.builder_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      # A failed-only rerun retains this successful job's exact private run and lock.
+      - name: Request the private build and select its manifest
+        id: images
+        env:
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          RUST_TOOLCHAIN: ${{ needs.image_source.outputs.rust_toolchain }}
+          CI_TOOLS_SHA: ${{ github.sha }}
+          LOCK_PUBLISHED_IMAGES: 'true'
+          IMAGE_WORKFLOW_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.image_workflow_ref || 'main' }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number || '' }}
+          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
+        run: python3 -B .github/scripts/selected_image_build.py manifest
+
+  stop_after_manifest_failure:
+    name: Stop CI after a failed dependency manifest
+    needs: [image_source, published_images]
+    if: >-
+      !cancelled() && (needs.published_images.result == 'failure' || needs.published_images.result == 'timed_out') &&
+      github.repository == 'AppFlowy-IO/AppFlowy-CI' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'repository_dispatch' && github.event.client_payload.pr_number &&
+      (github.event.client_payload.event_type == 'pr_opened' || github.event.client_payload.event_type == 'pr_sync') &&
+      github.event.client_payload.validation_sha == needs.image_source.outputs.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Release runners working on this failed validation
+        env:
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
+        run: >-
+          python3 -B .github/scripts/ci_run_lifecycle.py
+          --failed-manifest "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" --source-sha "$SOURCE_SHA" --apply
+
+  request_member_tests:
+    name: Request shared library test binaries
+    needs: [image_source, published_images]
+    # The private compiler accepts tools from CI main. Manual workflow branches and
+    # image-builder validation refs keep their original local compilation path.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_dispatch' || inputs.image_workflow_ref == 'main') &&
+      (vars.CLOUD_SHARED_MEMBER_TESTS == 'true' || (github.event_name == 'workflow_dispatch' && inputs.shared_member_tests))
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    outputs:
+      run_id: ${{ steps.compiler.outputs.run_id }}
+      builder_sha: ${{ steps.compiler.outputs.builder_sha }}
+      request_id: ${{ steps.compiler.outputs.request_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Dispatch the private member compiler
+        id: compiler
+        env:
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
+          CI_TOOLS_SHA: ${{ github.sha }}
+          RUST_TOOLCHAIN: ${{ needs.image_source.outputs.rust_toolchain }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number || '' }}
+        run: python3 -B .github/scripts/private_member_build.py dispatch
+
   build_self_hosted:
     name: Wait for self-hosted images and Cloud test binaries
-    needs: image_source
+    needs: [image_source, published_images]
     runs-on: ubuntu-latest
     timeout-minutes: 360
     outputs:
@@ -125,17 +233,22 @@ jobs:
       - name: Checkout CI tools
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Request one private build and wait for its artifacts
+      - name: Verify the selected private build and its artifacts
         id: images
         env:
           GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
           SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
-          RUST_TOOLCHAIN: ${{ needs.image_source.outputs.rust_toolchain }}
-          CI_TOOLS_SHA: ${{ github.sha }}
+          PRIVATE_BUILD_RUN_ID: ${{ needs.published_images.outputs.run_id }}
+          PRIVATE_BUILD_REQUEST: ${{ needs.published_images.outputs.request_id }}
+          PRIVATE_BUILDER_SHA: ${{ needs.published_images.outputs.builder_sha }}
+          PRIVATE_MANIFEST_NAME: ${{ needs.published_images.outputs.artifact }}
+          PRIVATE_MANIFEST_DIGEST: ${{ needs.published_images.outputs.manifest_digest }}
+          SOURCE_HAS_AI: ${{ needs.image_source.outputs.ai_available }}
           PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number || '' }}
           IMAGE_WORKFLOW_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.image_workflow_ref || 'main' }}
-        run: python3 .github/scripts/request_image_build.py
+        run: python3 -B .github/scripts/selected_image_build.py wait
 
   # The matrices below select test modules and standalone targets through
   # explicit allow-lists (or the deliberate wildcard target lane). Their
@@ -143,17 +256,23 @@ jobs:
   # job fails naming any test-bearing module or target missing from the matrix.
   verify_test_module_coverage:
     name: Verify test module coverage
-    needs: image_source
+    needs: [image_source, published_images]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
+      private_contracts: ${{ github.ref == 'refs/heads/main' && vars.APPFLOWY_PRIVATE_CONTRACTS == 'enabled' && 'true' || 'false' }}
       encoded_cache_available: ${{ steps.encoded_cache.outputs.enabled }}
-      encoded_cache_phases: ${{ steps.encoded_cache.outputs.phases }}
+      run_cache: ${{ steps.plan.outputs.cache }}
+      encoded_cache_matrix: ${{ steps.plan.outputs.matrix }}
+      share_permission_owners: ${{ steps.plan.outputs.share }}
+      run_presentation: ${{ steps.plan.outputs.presentation }}
+      presentation_images: ${{ steps.presentation.outputs.images }}
       presentation_available: ${{ steps.presentation.outputs.enabled }}
     steps:
       - name: Checkout CI Repo
         uses: actions/checkout@v4
         with:
+          persist-credentials: false
           path: appflowy-ci
 
       - name: Checkout Private Repo
@@ -163,6 +282,7 @@ jobs:
           token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
           ref: ${{ needs.image_source.outputs.sha }}
           path: appflowy-cloud-premium
+          persist-credentials: false
 
       - name: Record Cloud test source
         working-directory: appflowy-cloud-premium
@@ -190,18 +310,29 @@ jobs:
 
           # Older refs do not understand phase selection: run their combined gate once.
           phases = ['all']
+          # Schema 2 also splits the permission phase into owner shards; 0 keeps one job.
+          shards = 0
           if manifest_path.exists():
               manifest = json.loads(manifest_path.read_text())
-              expected = {'schema_version': 1, 'phases': ['cache', 'permission']}
-              if (manifest != expected or not isinstance(manifest, dict)
-                      or type(manifest.get('schema_version')) is not int):
-                  raise SystemExit('::error::Unsupported cache test phase manifest; expected schema 1 with cache and permission.')
+              legacy = {'schema_version': 1, 'phases': ['cache', 'permission']}
+              sharded = (isinstance(manifest, dict)
+                         and set(manifest) == {'schema_version', 'phases', 'permission_shards'}
+                         and type(manifest['schema_version']) is int
+                         and manifest['schema_version'] == 2
+                         and manifest['phases'] == ['cache', 'permission']
+                         and type(manifest['permission_shards']) is int
+                         and 2 <= manifest['permission_shards'] <= 8)
+              if not sharded and (manifest != legacy or not isinstance(manifest, dict)
+                                  or type(manifest.get('schema_version')) is not int):
+                  raise SystemExit('::error::Unsupported cache test phase manifest; expected schema 1 with cache and permission, or schema 2 that adds permission_shards from 2 to 8.')
               phases = manifest['phases']
+              shards = manifest['permission_shards'] if sharded else 0
           if present == 0:
               print('::notice::This Cloud ref predates the encoded cache suite; skipping its jobs.')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write(f'enabled={str(present == len(scripts)).lower()}\n')
               output.write(f'phases={json.dumps(phases, separators=(",", ":"))}\n')
+              output.write(f'permission_shards={shards}\n')
           PY
 
       - name: Detect presentation acceptance capability
@@ -221,10 +352,23 @@ jobs:
             echo 'enabled=false' >> "$GITHUB_OUTPUT"
           elif (( present == ${#files[@]} )); then
             echo 'enabled=true' >> "$GITHUB_OUTPUT"
+            if [[ -f script/presentation_service_images.py ]]; then echo 'images=true' >> "$GITHUB_OUTPUT"; fi
           else
             echo '::error::Incomplete presentation acceptance suite; all owned entrypoints are required.'
             exit 1
           fi
+
+      - name: Select native contracts for the private source changes
+        id: plan
+        working-directory: appflowy-cloud-premium
+        env:
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          AVAILABLE_PHASES: ${{ steps.encoded_cache.outputs.phases }}
+          PERMISSION_SHARDS: ${{ steps.encoded_cache.outputs.permission_shards }}
+          SOURCE_EVENT: ${{ github.event.client_payload.event_type }}
+          SOURCE_PR: ${{ github.event.client_payload.pr_number }}
+          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
+        run: python3 -I -B ../appflowy-ci/.github/scripts/native_contract_plan.py
 
       - name: Every test-bearing module must be in a matrix
         run: |
@@ -234,33 +378,46 @@ jobs:
             --workflow appflowy-ci/.github/workflows/cloud_commercial_integration_ci.yaml
 
   cache-contracts:
-    name: ${{ matrix.phase == 'cache' && 'Cache and snapshot recovery' || matrix.phase == 'permission' && 'Permission contracts' || 'Cache, snapshot and permission contracts (all)' }}
-    needs: [verify_test_module_coverage, image_source, image_build_gate]
+    name: ${{ matrix.phase == 'cache' && 'Cache and snapshot recovery' || matrix.shard && format('Permission contracts ({0})', matrix.shard) || matrix.phase == 'permission' && 'Permission contracts' || 'Cache, snapshot and permission contracts (all)' }}
+    needs: [verify_test_module_coverage, image_source]
     if: >-
-      always() && !cancelled() &&
       needs.verify_test_module_coverage.outputs.encoded_cache_available == 'true' &&
-      needs.image_build_gate.result == 'success'
+      needs.verify_test_module_coverage.outputs.run_cache == 'true'
     runs-on: ubuntu-latest
-    # Source-owned phases split cold build cost without changing package feature graphs.
+    # Source-owned phases split cold build cost without changing package feature graphs. A source
+    # that declares permission shards gets one job per shard, each building its own owners.
     strategy:
       fail-fast: false
+      # One merged push could fill the contract VMs with long-running jobs. Limit each merged
+      # push before dispatching its private jobs. The largest supported matrix otherwise has one
+      # cache phase and eight permission shards.
+      max-parallel: >-
+        ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.event_type == 'push' &&
+        github.event.client_payload.pr_number && needs.verify_test_module_coverage.outputs.private_contracts == 'true' &&
+        2 || 9 }}
       matrix:
-        phase: ${{ fromJSON(needs.verify_test_module_coverage.outputs.encoded_cache_phases) }}
+        include: ${{ fromJSON(needs.verify_test_module_coverage.outputs.encoded_cache_matrix) }}
     # Two cold permission builds exhausted 180 minutes while compiling the Cloud graph.
-    # Keep the smaller cache phase and the legacy combined job at their existing bound.
-    timeout-minutes: ${{ matrix.phase == 'permission' && 300 || 180 }}
+    # Keep the smaller cache phase and the legacy combined job at their existing bound;
+    # a shard builds only part of the permission owners.
+    timeout-minutes: ${{ needs.verify_test_module_coverage.outputs.private_contracts == 'true' && 360 || matrix.shard && 120 || matrix.phase == 'permission' && 300 || 180 }}
     env:
       DATABASE_URL: postgres://postgres:password@localhost:5432/postgres
       SQLX_OFFLINE: 'true'
-      CARGO_BUILD_JOBS: '2'
+      # No CARGO_BUILD_JOBS in this job or the presentation jobs: they spend their time compiling
+      # workspace crates, which no dependency snapshot covers, so Cargo uses every core. With all
+      # four cores of a 16 GB runner, their builds left more than 7 GB of memory free.
       APPFLOWY_CACHE_TEST_THREADS: '4'
       APPFLOWY_CACHE_TEST_PHASE: ${{ matrix.phase }}
+      # Empty for unsharded jobs, which the source runner treats as unset.
+      APPFLOWY_PERMISSION_OWNER_SHARD: ${{ matrix.shard }}
+      APPFLOWY_SHARE_PERMISSION_OWNERS: ${{ needs.verify_test_module_coverage.outputs.share_permission_owners }}
       RUST_LOG: warn
       DISABLE_CI_TEST_LOG: 'true'
     services:
       postgres:
         # SQLx creates disposable databases. Redis and S3 fixtures run private local servers.
-        image: pgvector/pgvector:pg15
+        image: ${{ needs.verify_test_module_coverage.outputs.private_contracts != 'true' && 'pgvector/pgvector:pg15' || '' }}
         env:
           POSTGRES_PASSWORD: password
         ports:
@@ -272,6 +429,7 @@ jobs:
           --health-retries 12
     steps:
       - name: Checkout Private Repo
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         uses: actions/checkout@v4
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
@@ -279,16 +437,23 @@ jobs:
           ref: ${{ needs.image_source.outputs.sha }}
           persist-credentials: false
       - name: Record Cloud test source
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         run: printf 'AF_TEST_SOURCE_SHA=%s\n' "$(git rev-parse HEAD)"
 
       - uses: dtolnay/rust-toolchain@1.98.1
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
       - uses: Swatinem/rust-cache@v2
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         with:
           key: encoded-cache-parallel-ci-${{ matrix.phase }}
           # Retain compiled dependencies if a later contract fails. Keep separate
           # snapshots so concurrent phases do not race to save the same cache key.
           cache-on-failure: true
+          # Permission shards restore the phase's one snapshot; only the first saves it, so
+          # shards neither race nor multiply the repository's cache storage.
+          save-if: ${{ !matrix.shard || startsWith(matrix.shard, '1/') }}
       - name: Install required test dependencies
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler redis-server locales
@@ -296,15 +461,30 @@ jobs:
           locale -a | grep -qi 'en_US.utf8'
           redis-server --version
       - name: Run the selected contract phase
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         run: bash script/test_encoded_cache.sh
+
+      - name: Checkout private dispatch helper
+        if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: contract-dispatch
+          persist-credentials: false
+      - name: Run the contract on the private runner pool
+        if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
+          PHASE: ${{ matrix.phase }}
+        # A cancelled run signals only the step's shell. exec lets the follower receive the signal
+        # and cancel the private run it started, instead of leaving it on the runner pool.
+        run: exec python3 -B contract-dispatch/.github/scripts/request_native_contract.py
 
   cache-observability:
     name: Cache dashboard and CI configuration
-    needs: [verify_test_module_coverage, image_source, image_build_gate]
-    if: >-
-      always() && !cancelled() &&
-      needs.verify_test_module_coverage.outputs.encoded_cache_available == 'true' &&
-      needs.image_build_gate.result == 'success'
+    needs: [verify_test_module_coverage, image_source]
+    if: needs.verify_test_module_coverage.outputs.encoded_cache_available == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -359,19 +539,32 @@ jobs:
   test:
     name: Integration Tests (${{ matrix.topic }})
     runs-on: ubuntu-24.04
-    needs: [image_source, build_self_hosted]
+    # The shared Ollama host has one chat slot. Queue every consumer, including other PRs.
+    concurrency:
+      group: ${{ matrix.ollama == true && needs.image_source.outputs.ollama_available == 'true' && 'cloud-integration-ollama' || format('cloud-integration-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.topic) }}
+      queue: max
+      cancel-in-progress: false
+    needs: [image_source, build_self_hosted, published_images, request_member_tests]
     if: >-
       always() && !cancelled() &&
       needs.image_source.result == 'success' &&
-      needs.build_self_hosted.result == 'success'
+      needs.build_self_hosted.result == 'success' && needs.published_images.result == 'success'
     # Keep each lane's execution deadline separate from its bounded preparation and transfer.
-    timeout-minutes: ${{ matrix.timeout_minutes || 60 }}
+    timeout-minutes: ${{ matrix.member_shard && needs.request_member_tests.result != 'skipped' && 300 || matrix.timeout_minutes || 60 }}
     env:
       MINIO_DATA_DIR: /tmp/minio-data
       CLOUD_CACHE_GROUP: ${{ matrix.cache_group || 'root' }}
       CLOUD_CACHE_WRITER: ${{ matrix.cache_writer == true }}
-      CLOUD_RUN_ROOT: ${{ (matrix.cache_group || 'root') == 'root' || matrix.test_package_search == true || matrix.test_package_ai == true || matrix.test_targets == '*' }}
-      CLOUD_COMPILE_TESTS: ${{ matrix.cache_group != '' || matrix.test_package_search == true || matrix.test_targets == '*' }}
+      CLOUD_MEMBER_PREBUILT: ${{ matrix.member_shard && needs.request_member_tests.result != 'skipped' && 'true' || 'false' }}
+      # The prebuilt third shard owns only pdf-exporter. Local Cargo runs retain the full fixture.
+      CLOUD_NEEDS_SERVICES: ${{ matrix.member_shard != '3/4' || needs.request_member_tests.result != 'success' }}
+      SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
+      CI_TOOLS_SHA: ${{ github.sha }}
+      CLOUD_RUN_ROOT: ${{ (matrix.cache_group || 'root') == 'root' || matrix.test_package_search == true || matrix.test_targets == '*' }}
+      # Shared archive consumers only compile doctests and provider tests on shard 1.
+      CLOUD_COMPILE_TESTS: >-
+        ${{ (!matrix.member_shard || matrix.member_shard == '1/4' || needs.request_member_tests.result == 'skipped') &&
+            (matrix.cache_group != '' || matrix.test_package_search == true || matrix.test_targets == '*') }}
       # Search reads the Admin AI models at this interval. The image search tests wait one refresh
       # after adding or removing their vision model; the Compose Search service reads it too.
       APPFLOWY_AI_PROVIDER_REFRESH_INTERVAL_SECS: ${{ matrix.fake_vision == true && '2' || '15' }}
@@ -379,6 +572,7 @@ jobs:
       # instead of paid provider APIs, once its URL and the tailnet's OAuth client are configured
       # (see "Decide where AI calls go"). The URL is Ollama's OpenAI-compatible API (…/v1).
       CI_OLLAMA_BASE_URL: ${{ matrix.ollama == true && vars.CI_OLLAMA_BASE_URL || '' }}
+      AI_ON_OLLAMA: ${{ matrix.ollama == true && needs.image_source.outputs.ollama_available == 'true' && 'true' || 'false' }}
       CI_OLLAMA_CHAT_MODEL: ${{ vars.CI_OLLAMA_CHAT_MODEL || 'qwen3.5:4b' }}
       CI_OLLAMA_EMBEDDING_MODEL: ${{ vars.CI_OLLAMA_EMBEDDING_MODEL || 'bge-m3:latest' }}
       # Restore Cargo artifacts before enabling the optional compiler wrapper so
@@ -386,7 +580,8 @@ jobs:
       RUSTC_WRAPPER: ""
     strategy:
       fail-fast: false
-      max-parallel: 15
+      # Independent lanes can all acquire runners while the Ollama lanes share their queue.
+      max-parallel: 21
       matrix:
         include:
           # Topic groups share artifact downloads and Docker setup. Run unfiltered
@@ -497,16 +692,25 @@ jobs:
             test_modules: "collab"
             # Indexing and search embed with Ollama's embedding model.
             ollama: true
-          # The AI service package (services/appflowy-ai) is tested here too, after the root
-          # modules, so one stack covers Cloud's AI proxy tests and the service's own suite. The
-          # package compiles on this runner, hence its own Cargo cache group; its tests run only
-          # when the AI image in the stack was built from this Cloud source.
+          # Cloud's AI proxy tests and the authentication suites, from the shared test archive.
+          # The AI service's own package has the next lane. In this one it started only after
+          # these modules, which left it too little of the 50 minutes of "Run Tests" when the
+          # model server stalled or slow failing tests were rerun.
           - test_service: "appflowy_cloud_api"
             topic: "AI and authentication"
             test_modules: "ai_test gotrue oidc user"
-            test_package_ai: true
             ollama: true
             # A small local model misses a graded answer now and then; see "Run Tests".
+            rerun_on_ollama: true
+          # The AI service package (services/appflowy-ai), against a stack of its own. The package
+          # compiles on this runner, hence its own Cargo cache group and no shared test archive.
+          # Its tests run only when the AI image in the stack was built from this Cloud source, so
+          # the lane only starts the stack for a Cloud ref whose image build produced none.
+          - test_service: "appflowy_cloud_ai_service"
+            topic: "AI service"
+            test_modules: ""
+            test_package_ai: true
+            ollama: true
             rerun_on_ollama: true
             cache_group: ai
             cache_writer: true
@@ -519,15 +723,38 @@ jobs:
             test_modules: >-
               sql_test
               test_pg_pool
+          # The four lanes run disjoint package selections from one privately compiled
+          # graph. Shard 1 also runs Cargo doctests, PostgreSQL measurements and providers.
+          # Local compilation uses the same graph and per-package runner on historical runs.
           - test_service: "appflowy_cloud_member_packages"
-            topic: "Shared libraries"
-            # Serial package suites outgrew the 50-minute execution deadline even after
-            # preparation moved out. Keep both phases bounded without dropping coverage.
-            timeout_minutes: 145
-            test_timeout_minutes: 90
+            topic: "Shared libraries 1"
+            member_shard: "1/4"
+            timeout_minutes: 115
+            test_timeout_minutes: 60
             test_modules: ""
             cache_group: members
             cache_writer: true
+          - test_service: "appflowy_cloud_member_packages"
+            topic: "Shared libraries 2"
+            member_shard: "2/4"
+            timeout_minutes: 115
+            test_timeout_minutes: 60
+            test_modules: ""
+            cache_group: members
+          - test_service: "appflowy_cloud_member_packages"
+            topic: "Shared libraries 3"
+            member_shard: "3/4"
+            timeout_minutes: 115
+            test_timeout_minutes: 60
+            test_modules: ""
+            cache_group: members
+          - test_service: "appflowy_cloud_member_packages"
+            topic: "Shared libraries 4"
+            member_shard: "4/4"
+            timeout_minutes: 115
+            test_timeout_minutes: 60
+            test_modules: ""
+            cache_group: members
           # A separate feature graph must not consume the hosted members lane's
           # compile/test budget or change its unified Cargo feature selection.
           - test_service: "appflowy_cloud_directory_self_host"
@@ -590,34 +817,49 @@ jobs:
             topic: "Released clients"
             test_modules: ""
             cache_group: legacy-client-smoke
-            timeout_minutes: 90
+            # One run per released desktop the Cloud source lists: about ten minutes each once
+            # the compiler outputs are cached, and a build on top the first time.
+            timeout_minutes: 180
     steps:
+      - name: Require the shared member compiler request
+        if: >-
+          env.CLOUD_MEMBER_PREBUILT == 'true' && (needs.request_member_tests.result != 'success' ||
+          !needs.request_member_tests.outputs.run_id || !needs.request_member_tests.outputs.builder_sha ||
+          !needs.request_member_tests.outputs.request_id)
+        run: |
+          echo "::error::The private member compiler request did not supply a verified run. Check the request job."
+          exit 1
       - name: Checkout Private Repo
         uses: actions/checkout@v4
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
           token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          persist-credentials: false
           ref: ${{ needs.image_source.outputs.sha }}
 
       - name: Record Cloud test source
         run: printf 'AF_TEST_SOURCE_SHA=%s\n' "$(git rev-parse HEAD)"
 
-      - name: Decide where AI calls go
+      - name: Fetch released Cloud revisions for the legacy-client smoke test
+        if: >-
+          matrix.test_service == 'appflowy_cloud_legacy_client_smoke' &&
+          hashFiles('tests/legacy_client_smoke/checkout_legacy.sh') != ''
         env:
-          TAILSCALE_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          TAILSCALE_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
         run: |
-          ai_on_ollama=false
-          if [[ "${{ matrix.ollama == true }}" == true ]]; then
-            if [[ -z "$CI_OLLAMA_BASE_URL" || -z "$TAILSCALE_CLIENT_ID" || -z "$TAILSCALE_SECRET" ]]; then
-              echo "::warning::This lane runs its AI tests on Ollama once the CI_OLLAMA_BASE_URL variable and the TS_OAUTH_CLIENT_ID and TS_OAUTH_SECRET secrets are set; using the provider keys meanwhile"
-            elif [[ ! -f script/ci/configure_ollama_ai.py ]]; then
-              echo "::notice::This Cloud source predates script/ci/configure_ollama_ai.py; using the provider keys"
-            else
-              ai_on_ollama=true
-            fi
+          # Read release pins as data. The source-owned smoke script uses these local Git objects.
+          commits=()
+          while IFS= read -r commit; do commits+=("$commit"); done < <(
+            sed -nE 's/.*commit=([0-9a-f]{40})[[:space:]]*;;.*/\1/p' tests/legacy_client_smoke/checkout_legacy.sh | sort -u
+          )
+          depth=--depth=1
+          if (( ${#commits[@]} == 0 )); then
+            # A historical pin format can use the private main history.
+            depth=--unshallow
+            commits=(main)
           fi
-          echo "AI_ON_OLLAMA=$ai_on_ollama" >> "$GITHUB_ENV"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            fetch --quiet --no-tags "$depth" https://github.com/AppFlowy-IO/AppFlowy-Cloud-Premium.git "${commits[@]}"
 
       # Ollama listens on the tailnet only. The OAuth client's tag limits this ephemeral node to
       # what the tailnet policy grants `tag:ci`: Ollama's port on its host.
@@ -635,16 +877,23 @@ jobs:
 
       # Both prebuilt test archives and crates compiled on the runner use pinned CI scripts.
       - name: Checkout CI tools
+        id: integration_ci_tools
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           path: ci-tools
           persist-credentials: false
+      - name: Check the Ollama chat slot
+        if: env.AI_ON_OLLAMA == 'true'
+        timeout-minutes: 4
+        # The Cloud warm-up later in this job owns readiness retries for cold loads and provider errors.
+        continue-on-error: true
+        run: python3 -IB ci-tools/.github/scripts/ollama_chat_slot.py
       - &cloud_rust_toolchain
-        if: env.CLOUD_COMPILE_TESTS == 'true'
+        if: env.CLOUD_COMPILE_TESTS == 'true' || env.CLOUD_MEMBER_PREBUILT == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          toolchain: ${{ env.CLOUD_MEMBER_PREBUILT == 'true' && needs.image_source.outputs.rust_toolchain || env.RUST_TOOLCHAIN }}
 
       # Root suites have the same Cargo features. Keep package-only configurations
       # separate, and let one lane per group save each immutable snapshot.
@@ -714,6 +963,10 @@ jobs:
         run: |
           echo "Disk usage before cleanup:"
           df -h
+          if [[ "$CLOUD_NEEDS_SERVICES" == false ]] && (( $(df -Pk . | awk 'END {print $4}') >= 64*1024*1024 )); then
+            echo "At least 64 GiB available for the prebuilt PDF tests."
+            exit 0
+          fi
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /usr/local/lib/android
           sudo rm -rf /opt/hostedtoolcache/CodeQL
@@ -740,27 +993,27 @@ jobs:
           rm "$RUNNER_TEMP/cloud-test-binaries/cloud-tests.tar.gz"
 
       - name: Download Docker Images
-        uses: actions/download-artifact@v4
-        with:
-          pattern: docker-image-*
-          merge-multiple: true
-          repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          run-id: ${{ needs.build_self_hosted.outputs.run_id }}
-          github-token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
+        timeout-minutes: 21
+        env:
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          PRIVATE_BUILD_RUN_ID: ${{ needs.build_self_hosted.outputs.run_id }}
+        run: python3 ci-tools/.github/scripts/download_cloud_build_artifacts.py images
 
       - name: Load Docker Images
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
+        working-directory: ${{ runner.temp }}/private-cloud-images
         run: |
           set -euo pipefail
-          ls -lh appflowy_*.tar.gz
-          gunzip -c appflowy_cloud.tar.gz | docker load
-          gunzip -c appflowy_worker.tar.gz | docker load
-          gunzip -c appflowy_search.tar.gz | docker load
-          gunzip -c appflowy_mcp.tar.gz | docker load
+          gunzip -c appflowy_cloud.tar.gz | docker load --quiet >/dev/null 2>&1
+          gunzip -c appflowy_worker.tar.gz | docker load --quiet >/dev/null 2>&1
+          gunzip -c appflowy_search.tar.gz | docker load --quiet >/dev/null 2>&1
+          gunzip -c appflowy_mcp.tar.gz | docker load --quiet >/dev/null 2>&1
           # The AI archive exists only when the Cloud image workflow on main builds it for this
           # source. Decide from the artifact rather than the source tree, so a Cloud ref that
           # adds the service before main's workflow builds it still runs with the published image.
           if [[ -f appflowy_ai.tar.gz ]]; then
-            gunzip -c appflowy_ai.tar.gz | docker load
+            gunzip -c appflowy_ai.tar.gz | docker load --quiet >/dev/null 2>&1
             echo 'AI_IMAGE_FROM_SOURCE=true' >> "$GITHUB_ENV"
           else
             echo 'AI_IMAGE_FROM_SOURCE=false' >> "$GITHUB_ENV"
@@ -768,23 +1021,22 @@ jobs:
               echo "::warning::This Cloud ref carries services/appflowy-ai but the image build on Cloud main produced no appflowy_ai archive; using the published AI image and skipping the AI package tests."
             fi
           fi
-          echo "==> Loaded images:"
-          docker images --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep appflowy || true
 
       - name: Remove downloaded image archives
-        run: rm -f appflowy_cloud.tar.gz appflowy_worker.tar.gz appflowy_search.tar.gz appflowy_mcp.tar.gz appflowy_ai.tar.gz
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/private-cloud-images"
 
       - name: Copy and rename deploy.env to .env
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         run: cp deploy.env .env
 
       - name: Replace values in .env
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         run: |
           # log level
           # appflowy_search + search targets included so the search service's
           # startup decisions (S3 bootstrap, worker spawn/skip reasons) appear
-          # in the "Show appflowy_search startup logs" step — without them a
-          # skipped ensure worker is invisible and search test failures look
-          # like flaky timeouts.
+          # in the service's own runtime.
           sed -i 's|RUST_LOG=.*|RUST_LOG='appflowy_cloud=info,appflowy_worker=debug,appflowy_collaborate=info,indexer=info,appflowy_search=info,search=info,info'|' .env
           # GoTrue has a separate mailer from appflowy_cloud. Keep confirmation enabled so CI
           # exercises production-like repeated-signup behavior, but route all mail to Mailpit.
@@ -876,6 +1128,7 @@ jobs:
         shell: bash
 
       - name: Disable historical keyword warm-up in CI
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         run: |
           # The restored CI database marks many historical workspaces as recent. Rebuilding
           # those indexes competes with the integration test's explicit keyword tasks and makes
@@ -884,6 +1137,7 @@ jobs:
           grep -q 'APPFLOWY_SEARCH_REPAIR_RECENT_WORKSPACE_WARMUP_LIMIT=0' docker-compose-ci.yml
 
       - name: Update Nginx Configuration
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         # the wasm-pack headless tests will run on random ports, so we need to allow all origins
         run: |
           sed -i 's/http:\/\/127\.0\.0\.1:8000/http:\/\/127.0.0.1/g' nginx/nginx.conf
@@ -892,7 +1146,7 @@ jobs:
       - name: Install isolated test Redis
         if: >-
           matrix.test_service == 'appflowy_worker' ||
-          matrix.test_service == 'appflowy_cloud_member_packages' ||
+          (matrix.test_service == 'appflowy_cloud_member_packages' && env.CLOUD_NEEDS_SERVICES == 'true') ||
           matrix.test_service == 'appflowy_cloud_directory_self_host' ||
           matrix.test_package_search == true
         run: |
@@ -905,7 +1159,7 @@ jobs:
       - name: Start Search admission test Redis
         if: >-
           matrix.test_service == 'appflowy_worker' ||
-          matrix.test_service == 'appflowy_cloud_member_packages' ||
+          (matrix.test_service == 'appflowy_cloud_member_packages' && env.CLOUD_NEEDS_SERVICES == 'true') ||
           matrix.test_service == 'appflowy_cloud_directory_self_host' ||
           matrix.test_package_search == true
         run: |
@@ -927,13 +1181,24 @@ jobs:
           echo 'Isolated Search test Redis did not become ready' >&2
           exit 1
 
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKER_HUB_USERNAME }}
-          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+      - name: Download the dependency manifest from the private build
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
+        timeout-minutes: 21
+        env: &cloud_published_image_inputs
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          PRIVATE_BUILD_RUN_ID: ${{ needs.published_images.outputs.run_id }}
+          PRIVATE_MANIFEST_NAME: ${{ needs.published_images.outputs.artifact }}
+          PRIVATE_MANIFEST_DIGEST: ${{ needs.published_images.outputs.manifest_digest }}
+        run: &cloud_download_manifest python3 ci-tools/.github/scripts/download_cloud_build_artifacts.py manifest
+      - name: Pull published dependencies with temporary registry credentials
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
+        env:
+          REGISTRY_USER: ${{ secrets.DOCKER_HUB_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+        run: python3 -I -B ci-tools/.github/scripts/published_cloud_images.py --lock "$RUNNER_TEMP/private-dependencies/published-images.json"
 
       - name: Run Docker-Compose
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         timeout-minutes: 15
         run: |
           export APPFLOWY_WORKER_VERSION=latest-amd64
@@ -959,23 +1224,15 @@ jobs:
           fi
 
           sudo rm -rf /tmp/minio-data || true
-          # Gateway is a published dependency selected by this Cloud source's Compose file.
-          # Older sources may retain a companion manifest; it no longer requires an archive.
-          if docker compose -f docker-compose-ci.yml config --services | grep -qx appflowy_gateway; then
-            APPFLOWY_CLOUD_GATEWAY_PULL_POLICY=always \
-              docker compose -f docker-compose-ci.yml pull appflowy_gateway
-          fi
-          echo "Starting services (using source-built images and the published Gateway)..."
-          docker compose -f docker-compose-ci.yml up -d --pull=missing
-          docker ps -a
-          docker compose -f docker-compose-ci.yml logs pg_snapshot_unpack
-          docker compose -f docker-compose-ci.yml logs appflowy_cloud
+          docker compose -f docker-compose-ci.yml -f "$RUNNER_TEMP/private-dependencies/published-images.json" up -d --no-build --quiet-pull >/dev/null 2>&1
+          docker ps -a --format 'table {{.Names}}\t{{.Status}}'
 
-      - name: Show appflowy_search startup logs
+      - name: Show Search container status
         if: matrix.test_service == 'appflowy_cloud_search'
-        run: docker compose -f docker-compose-ci.yml logs appflowy_search
+        run: docker compose -f docker-compose-ci.yml ps --format '{{.Service}} {{.Status}}' appflowy_search
 
       - name: Wait for appflowy cloud to be ready
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         run: |
           echo "Waiting for services to be ready..."
           for i in {1..60}; do
@@ -989,6 +1246,7 @@ jobs:
           echo "Health check timeout after 300 seconds - proceeding anyway"
 
       - name: Wait for Gateway admission
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         run: |
           if docker compose -f docker-compose-ci.yml config --services | grep -qx appflowy_gateway; then
             timeout 300 bash -c 'until curl -fsS http://localhost:8100/health >/dev/null; do sleep 3; done'
@@ -1021,33 +1279,44 @@ jobs:
           echo "OpenLDAP ready."
 
       - name: Wait for MinIO to be ready
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
         run: |
           echo "Waiting for MinIO to be ready..."
           for i in {1..30}; do
-            if curl -sf http://localhost:9000/minio/health/ready 2>/dev/null; then
-              echo "MinIO ready after $((i*3)) seconds"
+            if curl --max-time 3 -fsS http://localhost:9000/minio/health/ready >/dev/null 2>&1; then
+              echo "MinIO readiness endpoint answered."
               break
             fi
             echo "Attempt $i: MinIO not ready, waiting 3 seconds..."
             sleep 3
           done
 
-          # Verify bucket is accessible via S3 API
-          echo "Verifying MinIO bucket access..."
+          # A fresh stack can have zero buckets until Cloud creates one. Check the
+          # signed S3 ListBuckets operation using credentials from the running server.
+          list_buckets() {
+            timeout 6 docker compose -f docker-compose-ci.yml exec -T minio sh -eu -s <<'PROBE'
+          config=$(mktemp -d)
+          trap 'rm -rf "$config"' EXIT
+          mc --config-dir "$config" alias set ci http://127.0.0.1:9000 \
+            "${MINIO_ROOT_USER:-${MINIO_ACCESS_KEY:-minioadmin}}" \
+            "${MINIO_ROOT_PASSWORD:-${MINIO_SECRET_KEY:-minioadmin}}" --api S3v4
+          mc --config-dir "$config" ls ci/
+          PROBE
+          }
           for i in {1..10}; do
-            if docker compose -f docker-compose-ci.yml exec -T minio mc ls local/ 2>/dev/null; then
+            if list_buckets >/dev/null 2>&1; then
               echo "MinIO bucket listing succeeded"
               exit 0
             fi
-            if curl -sf http://localhost:9000/appflowy/ 2>/dev/null; then
+            # Historical installations can also expose this public bucket.
+            if curl --max-time 3 -fsS http://localhost:9000/appflowy/ >/dev/null 2>&1; then
               echo "MinIO bucket accessible via HTTP"
               exit 0
             fi
-            echo "Attempt $i: Bucket not accessible, waiting 3 seconds..."
-            sleep 3
+            if (( i < 10 )); then sleep 3; fi
           done
-          echo "::warning::MinIO bucket check did not confirm access - dumping MinIO logs"
-          docker compose -f docker-compose-ci.yml logs minio
+          echo "::warning::MinIO bucket check did not confirm access"
+          docker compose -f docker-compose-ci.yml ps --format '{{.Service}} {{.Status}}' minio
 
       # Cloud serves the Admin AI API under /ai, which the stack's nginx does not route (it sends
       # /ai to the web frontend), so the script calls Cloud's own port.
@@ -1096,6 +1365,22 @@ jobs:
                   print(f"APPFLOWY_TEST_WEB_SEARCH_SOURCE_URL={url}", file=output)
           PYTHON
 
+      - name: Download the shared member test archive
+        if: env.CLOUD_MEMBER_PREBUILT == 'true'
+        timeout-minutes: 182
+        env:
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number || '' }}
+          RUST_TOOLCHAIN: ${{ needs.image_source.outputs.rust_toolchain }}
+          MEMBER_REQUEST_ID: ${{ needs.request_member_tests.outputs.request_id }}
+          MEMBER_RUN_ID: ${{ needs.request_member_tests.outputs.run_id }}
+          MEMBER_BUILDER_SHA: ${{ needs.request_member_tests.outputs.builder_sha }}
+        run: python3 -B ci-tools/.github/scripts/private_member_build.py download
+
+      - name: Restore the shared member test binaries
+        if: env.CLOUD_MEMBER_PREBUILT == 'true'
+        run: python3 -B ci-tools/.github/scripts/cloud_member_binaries.py restore "$RUNNER_TEMP/cloud-member-tests.tar.gz"
+
       - name: Prepare shared library test binaries
         if: matrix.test_service == 'appflowy_cloud_member_packages'
         timeout-minutes: 45
@@ -1103,6 +1388,7 @@ jobs:
 
       - name: Run Tests
         timeout-minutes: ${{ matrix.test_timeout_minutes || 50 }}
+        shell: python3 -IB ci-tools/.github/scripts/ollama_chat_slot.py {0}
         env:
           RUN_ROOT_UNIT_TESTS: ${{ matrix.test_root_unit == true }}
           TEST_SKIPS: ${{ matrix.test_skips }}
@@ -1110,6 +1396,8 @@ jobs:
           RUN_SEARCH_PACKAGE: ${{ matrix.test_package_search == true }}
           RUN_AI_PACKAGE: ${{ matrix.test_package_ai == true }}
           RERUN_ON_OLLAMA: ${{ matrix.rerun_on_ollama == true }}
+          # Which Shared libraries shard this lane runs; empty in every other lane.
+          CLOUD_MEMBER_SHARD: ${{ matrix.member_shard }}
           APPFLOWY_FAKE_AI_IMAGE_SEARCH_TEST: ${{ matrix.fake_vision == true }}
           # The AI integration tests grade answers with an OpenAI client of their own and only
           # exercise every provider when the DeepSeek, Gemini and Azure credentials exist.
@@ -1321,7 +1609,7 @@ jobs:
         if: >-
           matrix.test_service == 'appflowy_cloud_legacy_client_smoke' &&
           hashFiles('tests/legacy_client_smoke/Cargo.toml') != ''
-        timeout-minutes: 60
+        timeout-minutes: 150
         env:
           # The test waits for the server to snapshot the workspace and fails if it did not.
           # Compose leaves the server's timer at its default: 60 s plus up to 60 s of jitter.
@@ -1337,10 +1625,20 @@ jobs:
           (cd web && npm ci)
           # One run per released desktop. The script extracts the Cloud commit that release's
           # client libraries were synced from, replacing the previous release's tree and
-          # lockfile. The checkout is shallow, so it fetches that one commit with the checkout's
-          # credentials. A failure with one release does not skip the next.
+          # lockfile. The authenticated fetch already placed those commits in the local repo.
+          # A failure with one release does not skip the next.
           failed=()
-          for release in 0.15.1 0.14.11; do
+          # The Cloud source names the releases it is tested with. A source from before it did
+          # is tested with the two releases this lane started with.
+          releases=()
+          while IFS= read -r release; do releases+=("$release"); done < <(
+            ./checkout_legacy.sh --list 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true
+          )
+          if (( ${#releases[@]} == 0 )); then
+            releases=(0.15.1 0.14.11)
+          fi
+          echo "Released desktops: ${releases[*]}"
+          for release in "${releases[@]}"; do
             echo "::group::Desktop $release"
             ./checkout_legacy.sh "$release"
             # The lockfile is the released one plus this crate, so Cargo must be free to add it.
@@ -1408,48 +1706,20 @@ jobs:
             docker rm --force --volumes "$SEARCH_ADMISSION_REDIS_CONTAINER"
           fi
 
-      - name: Collect Docker logs
+      - name: Report container status on failure
         if: failure()
-        run: |
-          docker ps -a > docker-ps-output.txt
-          docker compose -f docker-compose-ci.yml logs appflowy_cloud > appflowy_cloud_logs.txt
-          docker compose -f docker-compose-ci.yml logs appflowy_gateway > appflowy_gateway_logs.txt 2>&1 || true
-          docker compose -f docker-compose-ci.yml logs appflowy_mcp > appflowy_mcp_logs.txt
-          docker compose -f docker-compose-ci.yml logs appflowy_worker > appflowy_worker_logs.txt
-          docker compose -f docker-compose-ci.yml logs appflowy_search > appflowy_search_logs.txt 2>&1 || true
-          docker compose -f docker-compose-ci.yml logs ai > appflowy_ai_logs.txt 2>&1 || true
-          docker compose -f docker-compose-ci.yml logs gotrue > gotrue_logs.txt 2>&1 || true
-          if [ "${{ matrix.test_service }}" = "appflowy_cloud_auth" ]; then
-            docker compose -f docker-compose-ci.yml --profile authentik \
-              logs authentik-db authentik-server authentik-worker > authentik_logs.txt 2>&1 || true
-            docker compose -f docker-compose-ci.yml --profile ldap \
-              logs openldap > openldap_logs.txt 2>&1 || true
-          fi
+        run: docker ps -a --format 'table {{.Names}}\t{{.Status}}'
 
-      - name: Upload Logs as Artifact
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: appflowy-cloud-logs-${{ matrix.test_service }}-${{ github.run_id }}
-          path: |
-            docker-ps-output.txt
-            appflowy_cloud_logs.txt
-            appflowy_gateway_logs.txt
-            appflowy_mcp_logs.txt
-            appflowy_worker_logs.txt
-            appflowy_search_logs.txt
-            appflowy_ai_logs.txt
-            gotrue_logs.txt
-            authentik_logs.txt
-            openldap_logs.txt
-          retention-days: 1
+      - name: Check the Ollama chat slot before releasing the runner
+        if: always() && env.AI_ON_OLLAMA == 'true' && steps.integration_ci_tools.outcome == 'success'
+        timeout-minutes: 4
+        continue-on-error: true
+        run: python3 -IB ci-tools/.github/scripts/ollama_chat_slot.py
 
   presentation-contracts:
     name: Presentation contracts (${{ matrix.package }})
-    needs: [verify_test_module_coverage, image_source, image_build_gate]
-    if: >-
-      !cancelled() && needs.verify_test_module_coverage.outputs.presentation_available == 'true' &&
-      needs.image_build_gate.result == 'success'
+    needs: [verify_test_module_coverage, image_source]
+    if: needs.verify_test_module_coverage.outputs.presentation_available == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     strategy:
@@ -1479,7 +1749,6 @@ jobs:
       TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/presentation_ci
       APPFLOWY_PRESENTATION_CI_OWNED_POSTGRES: '1'
       TEST_REDIS_URL: ''
-      CARGO_BUILD_JOBS: '2'
     steps:
       - name: Checkout exact Cloud source
         uses: actions/checkout@v4
@@ -1523,17 +1792,17 @@ jobs:
 
   presentation-acceptance:
     name: Presentation acceptance (native stack and Gateway)
-    needs: [verify_test_module_coverage, image_source, image_build_gate]
+    needs: [verify_test_module_coverage, image_source, published_images]
     if: >-
-      !cancelled() && needs.verify_test_module_coverage.outputs.presentation_available == 'true' &&
-      needs.image_build_gate.result == 'success'
+      needs.verify_test_module_coverage.outputs.presentation_available == 'true' &&
+      needs.verify_test_module_coverage.outputs.run_presentation == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: ${{ needs.verify_test_module_coverage.outputs.private_contracts == 'true' && 360 || 180 }}
     # This target is intentionally excluded from the generic standalone wildcard. Missing
     # Service provenance fails this required lane instead of reporting 0 passed as green.
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: ${{ needs.verify_test_module_coverage.outputs.private_contracts != 'true' && 'pgvector/pgvector:pg16' || '' }}
         env:
           POSTGRES_PASSWORD: password
           POSTGRES_DB: presentation_ci
@@ -1547,11 +1816,11 @@ jobs:
       APPFLOWY_PRESENTATION_TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/presentation_ci
       TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/presentation_ci
       APPFLOWY_PRESENTATION_CI_OWNED_POSTGRES: '1'
-      CARGO_BUILD_JOBS: '2'
       PRESENTATION_SERVICE_REPOSITORY: ${{ vars.PRESENTATION_SERVICE_REPOSITORY || 'AppFlowy-IO/AppFlowy-Cloud-Service' }}
       PRESENTATION_SERVICE_SHA: ${{ vars.PRESENTATION_SERVICE_SHA }}
     steps:
       - name: Require pinned Service acceptance prerequisites
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images != 'true')
         shell: bash
         run: |
           if [[ ! "$PRESENTATION_SERVICE_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ||
@@ -1560,6 +1829,7 @@ jobs:
             exit 1
           fi
       - name: Checkout exact Cloud source
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         uses: actions/checkout@v4
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
@@ -1567,16 +1837,19 @@ jobs:
           ref: ${{ needs.image_source.outputs.sha }}
           persist-credentials: false
       - name: Checkout pinned CI tools
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           path: ci-tools
           persist-credentials: false
       - name: Resolve the Service revision for this Cloud bridge protocol
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images != 'true')
         run: >-
           python3 -B ci-tools/.github/scripts/presentation_gateway_protocol.py
           --source "$GITHUB_WORKSPACE" --github-env "$GITHUB_ENV"
       - name: Checkout pinned Billing and Gateway source
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images != 'true')
         uses: actions/checkout@v4
         with:
           repository: ${{ env.PRESENTATION_SERVICE_REPOSITORY }}
@@ -1585,13 +1858,17 @@ jobs:
           path: presentation-service
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.98.1
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
       - uses: Swatinem/rust-cache@v2
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         with:
           key: presentation-acceptance-ci-${{ env.PRESENTATION_SERVICE_SHA }}
           cache-on-failure: true
       - name: Free presentation compiler space
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - name: Install presentation test prerequisites
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         timeout-minutes: 20
         run: |
           sudo --preserve-env=GITHUB_ACTIONS,RUNNER_OS python3 "$GITHUB_WORKSPACE/ci-tools/.github/scripts/configure_flutter_apt.py" --network-only
@@ -1599,19 +1876,64 @@ jobs:
           sudo apt-get install -y protobuf-compiler postgresql-client redis-server ffmpeg poppler-utils locales
           sudo locale-gen en_US.UTF-8
       - name: Install SQLx CLI for the Service-owned migration ledgers
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images != 'true')
         run: cargo install sqlx-cli --version 0.8.6 --locked --no-default-features --features rustls,postgres
-      - name: Run native source ACL, private S3 and actual Gateway contracts
+      - name: Download the dependency manifest from the private build
+        timeout-minutes: 21
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
+        env: *cloud_published_image_inputs
+        run: *cloud_download_manifest
+      - name: Pull the published presentation dependencies
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images == 'true')
+        env:
+          REGISTRY_USER: ${{ secrets.DOCKER_HUB_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+        run: >-
+          python3 -I -B ci-tools/.github/scripts/published_cloud_images.py
+          --lock "$RUNNER_TEMP/private-dependencies/published-images.json"
+          appflowy_billing appflowy_gateway gotrue minio gateway_clickhouse
+      - name: Fetch private Cargo dependencies for historical source fixtures
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images != 'true')
+        working-directory: ${{ runner.temp }}
         env:
           PRESENTATION_CARGO_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+        run: |
+          for manifest in Cargo.toml presentation-service/appflowy-cloud-gateway/Cargo.toml presentation-service/appflowy-cloud-billing/Cargo.toml; do
+            python3 -I -B "$GITHUB_WORKSPACE/ci-tools/.github/scripts/with_private_cargo_auth.py" \
+              cargo fetch --locked --manifest-path "$GITHUB_WORKSPACE/$manifest"
+          done
+      - name: Run native source ACL, private S3 and actual Gateway contracts
+        if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
+        env:
+          PUBLISHED_IMAGE_LOCK: ${{ runner.temp }}/private-dependencies/published-images.json
         run: >-
-          python3 -B ci-tools/.github/scripts/with_private_cargo_auth.py
           python3 -B ci-tools/.github/scripts/presentation_acceptance_runner.py
           --source "$GITHUB_WORKSPACE" --service-source "$GITHUB_WORKSPACE/presentation-service"
+
+      - name: Checkout private dispatch helper
+        if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: contract-dispatch
+          persist-credentials: false
+      - name: Run the contract on the private runner pool
+        if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
+          PHASE: presentation
+          PRESENTATION_IMAGES: ${{ needs.verify_test_module_coverage.outputs.presentation_images }}
+          MANIFEST_RUN_ID: ${{ needs.published_images.outputs.run_id }}
+          MANIFEST_ARTIFACT: ${{ needs.published_images.outputs.artifact }}
+        # A cancelled run signals only the step's shell. exec lets the follower receive the signal
+        # and cancel the private run it started, instead of leaving it on the runner pool.
+        run: exec python3 -B contract-dispatch/.github/scripts/request_native_contract.py
 
   notify-webhook:
     name: Notify Webhook
     runs-on: ubuntu-latest
-    needs: [image_source, build_self_hosted, verify_test_module_coverage, image_build_gate, test, cache-contracts, cache-observability, presentation-contracts, presentation-acceptance]
+    needs: [image_source, build_self_hosted, published_images, request_member_tests, verify_test_module_coverage, image_build_gate, test, cache-contracts, cache-observability, presentation-contracts, presentation-acceptance]
     # Report failures and skipped dependencies, but let cancelled runs release
     # their PR concurrency slot without waiting for a notification runner.
     if: ${{ !cancelled() }}
@@ -1626,10 +1948,18 @@ jobs:
           import os
           needs = json.loads(os.environ['NEEDS_JSON'])
           results = [job['result'] for job in needs.values()]
-          if 'failure' in results:
+          plan = needs['verify_test_module_coverage'].get('outputs', {})
+          missing = [job for job, capability, selection in (
+              ('cache-contracts', 'encoded_cache_available', 'run_cache'),
+              ('presentation-acceptance', 'presentation_available', 'run_presentation'),
+          ) if plan.get(capability) == plan.get(selection) == 'true' and needs[job]['result'] == 'skipped']
+          if 'failure' in results or 'timed_out' in results:
               status = 'failure'
           elif 'cancelled' in results:
               status = 'cancelled'
+          elif missing:
+              print('::error::Selected native jobs were skipped: ' + ', '.join(missing))
+              status = 'failure'
           else:
               status = needs['test']['result']
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:

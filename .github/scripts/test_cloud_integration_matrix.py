@@ -10,7 +10,7 @@ import unittest
 
 import yaml
 
-from test_pr_cleanup_workflows import event_context, render_expression
+from test_pr_cleanup_workflows import evaluate_expression, event_context, render_expression
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -116,13 +116,52 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
   def setUpClass(cls):
     workflow = yaml.safe_load(WORKFLOW.read_text())
     cls.job = workflow["jobs"]["test"]
+    cls.image_source = workflow["jobs"]["image_source"]
     cls.lanes = cls.job["strategy"]["matrix"]["include"]
 
   def lane(self, service):
     return next(lane for lane in self.lanes if lane["test_service"] == service)
 
+  def test_minio_readiness_authenticates_and_preserves_optional_bucket(self):
+    probe = next(step["run"] for step in self.job["steps"] if step.get("name") == "Wait for MinIO to be ready")
+    mocks = """
+      sleep() { :; }
+      curl() { [[ "$*" == *minio/health/ready || "$PUBLIC_BUCKET" == yes ]]; }
+      timeout() { shift; "$@"; }
+      docker() {
+        [[ "$*" == *"exec -T minio"* ]] || return 0
+        echo attempt >> attempts
+        bash -eu -s
+      }
+      mc() {
+        # An authenticated empty listing succeeds. Keep command output out of the runner log.
+        echo private-storage-data
+        case "$*" in
+          *"alias set ci http://127.0.0.1:9000 fixture private-password --api S3v4") return 0 ;;
+          *"ls ci/") [[ $(wc -l < attempts) -ge "$READY_AFTER" ]] ;;
+          *) return 1 ;;
+        esac
+      }
+      export -f mc
+    """
+    for ready_after, public, calls, expected in (
+        (1, "no", 1, "MinIO bucket listing succeeded"), (3, "no", 3, "MinIO bucket listing succeeded"),
+        (11, "yes", 1, "MinIO bucket accessible via HTTP"), (11, "no", 10, "::warning::")):
+      with self.subTest(ready_after=ready_after, public=public), tempfile.TemporaryDirectory() as directory:
+        result = subprocess.run(
+          ["bash", "-e", "-c", mocks + probe], cwd=directory, capture_output=True, text=True,
+          env={**os.environ, "READY_AFTER": str(ready_after), "PUBLIC_BUCKET": public,
+               "MINIO_ROOT_USER": "fixture", "MINIO_ROOT_PASSWORD": "private-password"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len((Path(directory) / "attempts").read_text().splitlines()), calls)
+        self.assertIn(expected, result.stdout)
+        self.assertNotIn("private-", result.stdout + result.stderr)
+
   def test_sql_job_budget_includes_artifact_transfer_without_relaxing_test_deadline(self):
-    self.assertEqual(self.job["timeout-minutes"], "${{ matrix.timeout_minutes || 60 }}")
+    self.assertEqual(self.job["timeout-minutes"],
+                     "${{ matrix.member_shard && needs.request_member_tests.result != 'skipped' "
+                     "&& 300 || matrix.timeout_minutes || 60 }}")
     self.assertEqual(self.lane("appflowy_cloud_sql")["timeout_minutes"], 90)
     run_tests = next(step for step in self.job["steps"] if step.get("name") == "Run Tests")
     self.assertEqual(run_tests["timeout-minutes"], "${{ matrix.test_timeout_minutes || 50 }}")
@@ -155,9 +194,9 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     self.assertGreater(int(step["env"]["SMOKE_SNAPSHOT_WAIT_SECS"]), 120)
     self.assertNotIn("APPFLOWY_WORKSPACE_ACTOR_SNAPSHOT_INTERVAL_SECS", step["run"])
     run = step["run"]
-    # Both released desktops run, each from its own client libraries, and one failing does not
-    # skip the other.
-    self.assertIn("for release in 0.15.1 0.14.11; do", run)
+    # Every released desktop the Cloud source lists runs, each from its own client libraries,
+    # and one failing does not skip the others.
+    self.assertIn('for release in "${releases[@]}"; do', run)
     self.assertLess(run.index('./checkout_legacy.sh "$release"'), run.index("cargo test"))
     self.assertIn('cargo test || failed+=("$release")', run)
     self.assertLess(run.index("npm ci"), run.index("cargo test"))
@@ -165,6 +204,43 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     self.assertNotIn("--locked", run)
     # The audit credits a test only from libtest's own result lines for the recorded source.
     self.assertNotIn("--quiet", run)
+    # Five releases take about ten minutes each with a warm cache, and a build on top without.
+    self.assertGreaterEqual(step["timeout-minutes"], 120)
+    self.assertGreater(smoke["timeout_minutes"], step["timeout-minutes"])
+
+  def test_released_client_smoke_takes_its_releases_from_the_cloud_source(self):
+    names = [step.get("name") for step in self.job["steps"]]
+    run = self.job["steps"][names.index("Run the released-client smoke test")]["run"]
+    # The part of the step that decides which releases run, up to the loop over them.
+    selection = run[run.index("releases=()"):run.index('for release in "${releases[@]}"; do')]
+    listing = """#!/usr/bin/env bash
+      if [ "${1:-}" = "--list" ]; then printf '%s\\n' 0.3.0 0.2.1; exit 0; fi
+      exit 1
+    """
+    # A source from before the option takes "--list" for a release it does not know.
+    without_the_option = """#!/usr/bin/env bash
+      echo "no client commit recorded for desktop $1" >&2
+      exit 1
+    """
+    # Only lines that are a version count as releases.
+    noise = """#!/usr/bin/env bash
+      echo "usage: checkout_legacy.sh <release>"
+      echo "0.3.0 and more"
+    """
+    for name, script, expected in (
+      ("listed", listing, "0.3.0 0.2.1"),
+      ("without the option", without_the_option, "0.15.1 0.14.11"),
+      ("noise", noise, "0.15.1 0.14.11"),
+    ):
+      with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "checkout_legacy.sh"
+        path.write_text(textwrap.dedent(script))
+        path.chmod(0o755)
+        printed = subprocess.run(
+          ["bash", "-euo", "pipefail", "-c", selection],
+          cwd=directory, check=True, capture_output=True, text=True,
+        ).stdout
+        self.assertEqual(printed.strip(), f"Released desktops: {expected}")
 
   def test_auth_is_one_serial_topic_with_both_profiles(self):
     auth = self.lane("appflowy_cloud_auth")
@@ -525,7 +601,7 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     flag on in place, append it only to a deploy.env without it (a Cloud source from before the
     engine) and fail on a deploy.env that defines it twice. The test runs those steps on each of
     the three deploy.env files for lanes with and without Ollama, so they and every step that sets
-    the flag must run in every lane (no `if:`), and no later step may touch .env before "Run
+    the flag must run whenever Compose runs, and no later step may touch .env before "Run
     Docker-Compose" starts the stack.
     docker-compose-ci.yml gives Worker the 21 connections the engine needs and 10 runs per
     automation per minute through CI-only names. Neither the resolved .env nor any value the
@@ -548,7 +624,8 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     # The test runs these steps whatever a condition would say. CI must run them too, or a lane
     # could start the stack with deploy.env's false.
     for index in sorted({*range(copy, replace + 1), *writers}):
-      self.assertNotIn("if", steps[index], f"{names[index]} must run in every lane")
+      self.assertEqual(steps[index].get("if"), steps[compose].get("if"),
+                       f"{names[index]} must run whenever the stack starts")
       self.assertIn("run", steps[index], f"{names[index]} must be a script this test can run")
     # Compose reads .env as the steps above leave it, so a later change would go unchecked.
     for step in steps[replace + 1:compose + 1]:
@@ -651,17 +728,83 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     self.assertTrue(self_host["cache_writer"])
     self.assertEqual(self_host["test_modules"], "")
     self.assertEqual(self.job["runs-on"], "ubuntu-24.04")
-    self.assertEqual(self.job["timeout-minutes"], "${{ matrix.timeout_minutes || 60 }}")
+    self.assertEqual(self.job["timeout-minutes"],
+                     "${{ matrix.member_shard && needs.request_member_tests.result != 'skipped' "
+                     "&& 300 || matrix.timeout_minutes || 60 }}")
     self.assertNotIn("timeout_minutes", self.lane("appflowy_cloud_directory_self_host"))
-    self.assertEqual(self.job["strategy"]["max-parallel"], 15)
     steps = self.job["steps"]
     self.assertEqual(next(step for step in steps if step.get("name") == "Run Tests")["timeout-minutes"],
                      "${{ matrix.test_timeout_minutes || 50 }}")
     self.assertEqual(self_host.get("test_timeout_minutes", 50), 50)
-    self.assertEqual(steps[0]["with"]["ref"], "${{ needs.image_source.outputs.sha }}")
+    checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
+    self.assertEqual(checkout["with"]["repository"], "AppFlowy-IO/AppFlowy-Cloud-Premium")
+    self.assertEqual(checkout["with"]["ref"], "${{ needs.image_source.outputs.sha }}")
     self.assertIn("build_self_hosted", self.job["needs"])
     self.assertEqual(len([lane for lane in self.lanes
                          if lane.get("cache_group") == "directory-self-host"]), 1)
+
+  def test_every_lane_starts_without_waiting_for_another_lanes_runner(self):
+    # A cap below the lane count makes the extra lanes queue behind whole lanes: raise
+    # max-parallel with the matrix.
+    self.assertGreaterEqual(self.job["strategy"]["max-parallel"], len(self.lanes))
+    self.assertEqual(len({lane["topic"] for lane in self.lanes}), len(self.lanes))
+
+  def test_shared_libraries_run_as_four_shards_of_one_package_selection(self):
+    members = [lane for lane in self.lanes
+               if lane["test_service"] == "appflowy_cloud_member_packages"]
+    self.assertEqual([lane["topic"] for lane in members],
+                     [f"Shared libraries {index}" for index in range(1, 5)])
+    self.assertEqual([lane["member_shard"] for lane in members],
+                     [f"{index}/4" for index in range(1, 5)])
+    # The shards differ only in their shard, topic and cache writer: every other setting, and
+    # so the package selection and its features, is the same.
+    shard_keys = {"topic", "member_shard", "cache_writer"}
+    settings = [{key: value for key, value in lane.items() if key not in shard_keys}
+                for lane in members]
+    self.assertEqual(settings, [settings[0]] * 4)
+    self.assertEqual(settings[0]["cache_group"], "members")
+    self.assertEqual(settings[0]["test_modules"], "")
+    # All four restore the one members cache; only the first saves it.
+    self.assertEqual([lane.get("cache_writer", False) for lane in members],
+                     [True, False, False, False])
+    self.assertEqual([lane for lane in self.lanes if lane.get("cache_group") == "members"], members)
+    self.assertEqual([lane for lane in self.lanes if "member_shard" in lane], members)
+    run_tests = next(step for step in self.job["steps"] if step.get("name") == "Run Tests")
+    self.assertEqual(run_tests["env"]["CLOUD_MEMBER_SHARD"], "${{ matrix.member_shard }}")
+    # The shard runner accepts every lane's shard.
+    runner = REPO / ".github/scripts/cloud_member_shard_runner.sh"
+    for index, lane in enumerate(members, start=1):
+      result = subprocess.run([str(runner), "--index"], capture_output=True, text=True,
+                              env={**os.environ, "CLOUD_MEMBER_SHARD": lane["member_shard"]})
+      self.assertEqual((result.returncode, result.stdout), (0, f"{index}\n"), result.stderr)
+    # Every step that sets up the member lane selects it by service, so it applies to each shard.
+    for step in self.job["steps"]:
+      if "appflowy_cloud_member_packages" in str(step.get("if", "")):
+        self.assertNotIn("member_shard", step["if"])
+        self.assertNotIn("topic", step["if"])
+
+  def test_prebuilt_pdf_runs_without_application_services(self):
+    steps = {step.get("name"): step for step in self.job["steps"]}
+    condition = self.job["env"]["CLOUD_NEEDS_SERVICES"]
+    for lane in self.lanes:
+      for compiler in ("success", "skipped"):
+        with self.subTest(topic=lane["topic"], compiler=compiler):
+          context = {"matrix": lane, "needs": {"request_member_tests": {"result": compiler}}}
+          needs_services = lane.get("member_shard") != "3/4" or compiler != "success"
+          self.assertEqual(evaluate_expression(condition[3:-2], context), needs_services)
+          context["env"] = {"CLOUD_NEEDS_SERVICES": str(needs_services).lower()}
+          for name in ("Download Docker Images", "Load Docker Images", "Run Docker-Compose",
+                       "Download the dependency manifest from the private build",
+                       "Pull published dependencies with temporary registry credentials",
+                       "Wait for Gateway admission", "Wait for MinIO to be ready"):
+            self.assertEqual(evaluate_expression(steps[name]["if"], context), needs_services, name)
+          if lane.get("member_shard"):
+            for name in ("Install isolated test Redis", "Start Search admission test Redis"):
+              self.assertEqual(evaluate_expression(steps[name]["if"], context), needs_services, name)
+            self.assertTrue(evaluate_expression(steps["Prepare shared library test binaries"]["if"], context))
+    self.assertNotIn("if", steps["Run Tests"])
+    for name in ("Download the shared member test archive", "Restore the shared member test binaries"):
+      self.assertEqual(steps[name]["if"], "env.CLOUD_MEMBER_PREBUILT == 'true'")
 
   def test_permission_and_space_suites_are_partitioned_without_drops(self):
     lanes = [
@@ -690,16 +833,48 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     coverage = (REPO / "scripts/check_test_module_coverage.py").read_text()
     self.assertIn('parse_covered_tokens(args.workflow, "test_targets")', coverage)
 
-  def test_ai_lane_runs_root_modules_then_the_package_built_from_source(self):
-    ai = self.lane("appflowy_cloud_api")
-    self.assertEqual(ai["topic"], "AI and authentication")
-    self.assertEqual(ai["cache_group"], "ai")
-    self.assertTrue(ai["test_package_ai"])
-    self.assertIn("ai_test", ai["test_modules"].split())
-    self.assertFalse(any(lane["test_service"] == "appflowy_cloud_ai_service" for lane in self.lanes))
-    run = render_run_tests(ai)
+  def test_only_lanes_with_root_tests_fetch_the_shared_test_archive(self):
+    # The archive holds the root Cloud tests only: a package-only lane compiles its own tests
+    # and has nothing to run from it.
+    steps = {step.get("name"): step for step in self.job["steps"]}
+    for name in ("Download shared Cloud test binaries",
+                 "Restore and verify shared Cloud test binaries"):
+      self.assertEqual(steps[name]["if"], "env.CLOUD_RUN_ROOT == 'true'")
+    condition = self.job["env"]["CLOUD_RUN_ROOT"]
+    for lane in self.lanes:
+      with self.subTest(topic=lane["topic"]):
+        runs_root = bool(lane.get("test_root_unit") or lane.get("test_modules")
+                         or lane.get("test_targets"))
+        self.assertEqual(bool(evaluate_expression(condition[3:-2], {"matrix": lane})), runs_root)
+    # The final seeded deletion runs from the archive as well, in the lanes with root modules.
+    self.assertTrue(steps["Final seeded account deletion"]["if"]
+                    .startswith("matrix.test_modules != '' && "))
 
-    def execute(extra_env):
+  def test_ai_package_runs_on_its_own_runner_apart_from_the_root_ai_modules(self):
+    root = self.lane("appflowy_cloud_api")
+    package = self.lane("appflowy_cloud_ai_service")
+    self.assertEqual((root["topic"], package["topic"]), ("AI and authentication", "AI service"))
+    # In one lane the package started only after the root modules, which left it too little of
+    # the 50 minutes of "Run Tests" when the model server stalled or slow failing tests were rerun.
+    modules = root["test_modules"].split()
+    self.assertEqual(modules, ["ai_test", "gotrue", "oidc", "user"])
+    self.assertEqual(package["test_modules"], "")
+    self.assertEqual([lane["test_service"] for lane in self.lanes if lane.get("test_package_ai")],
+                     ["appflowy_cloud_ai_service"])
+    # The root modules come from the shared test archive, as in every root lane. Only the
+    # package compiles on its runner, with the Cargo cache group it had before the split.
+    self.assertNotIn("cache_group", root)
+    self.assertEqual((package["cache_group"], package["cache_writer"]), ("ai", True))
+    for lane, runs_root in ((root, True), (package, False)):
+      context = {"matrix": lane, "needs": {"request_member_tests": {"result": "skipped"}}}
+      settings = {name: bool(evaluate_expression(self.job["env"][name].strip()[3:-2], context))
+                  for name in ("CLOUD_RUN_ROOT", "CLOUD_COMPILE_TESTS")}
+      self.assertEqual(settings, {"CLOUD_RUN_ROOT": runs_root, "CLOUD_COMPILE_TESTS": not runs_root},
+                       lane["topic"])
+    run_tests = next(step for step in self.job["steps"] if step.get("name") == "Run Tests")
+    self.assertEqual(run_tests["env"]["RUN_AI_PACKAGE"], "${{ matrix.test_package_ai == true }}")
+
+    def execute(lane, extra_env):
       with tempfile.TemporaryDirectory() as directory:
         calls = Path(directory) / "cargo-calls"
         docker_calls = Path(directory) / "docker-calls"
@@ -719,7 +894,7 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
             printf '%s' "$MOCK_AI_JWT_SECRET"
             return "${MOCK_DOCKER_EXIT:-0}"
           }
-        ''' + run
+        ''' + render_run_tests(lane)
         result = subprocess.run(
           ["bash", "-e", "-o", "pipefail", "-c", fake_cargo],
           env={
@@ -731,7 +906,7 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
             "APPFLOWY_GOTRUE_JWT_SECRET": "stale-host-test-secret",
             "CLOUD_RUN_ROOT": "false",
             "RUN_SEARCH_PACKAGE": "false",
-            "RUN_AI_PACKAGE": "true",
+            "RUN_AI_PACKAGE": str(lane.get("test_package_ai", False)).lower(),
             "TEST_SKIPS": "",
             "AI_EVALUATOR_OPENAI_API_KEY": "",
             **extra_env,
@@ -746,48 +921,56 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
         self.assertNotIn("ai-container-test-secret", result.stdout + result.stderr)
         return result, commands, container_commands, secret
 
-    modules = ai["test_modules"].split()
-    # No AI archive from the Cloud image build: the root modules run, the package does not.
-    result, commands, container_commands, secret = execute({"AI_IMAGE_FROM_SOURCE": "false"})
+    # The root lane runs its modules in order and never the package, whatever image the stack has.
+    for from_source in ("true", "false"):
+      result, commands, container_commands, secret = execute(root, {"AI_IMAGE_FROM_SOURCE": from_source})
+      self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+      self.assertEqual(len(commands), len(modules))
+      for module, command in zip(modules, commands):
+        self.assertIn(f"\t{module}::\t", command)
+        self.assertNotIn("appflowy-ai", command)
+      self.assertEqual(container_commands, [])
+      self.assertIsNone(secret)
+      self.assertNotIn("appflowy-ai package", result.stdout)
+    # No AI archive from the Cloud image build: the package lane has nothing to run.
+    result, commands, container_commands, secret = execute(package, {"AI_IMAGE_FROM_SOURCE": "false"})
     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-    self.assertEqual(len(commands), len(modules))
-    self.assertFalse(any("-p\tappflowy-ai\t" in command for command in commands))
+    self.assertEqual(commands, [])
     self.assertEqual(container_commands, [])
     self.assertIsNone(secret)
     self.assertIn("was not built from this Cloud source", result.stdout)
     # Partial provider credentials: OpenAI and Anthropic models only, Gemini cases skipped.
-    result, commands, container_commands, secret = execute({"AI_IMAGE_FROM_SOURCE": "true", "AI_TEST_HAS_FULL_PROVIDERS": "false"})
+    result, commands, container_commands, secret = execute(package, {"AI_IMAGE_FROM_SOURCE": "true", "AI_TEST_HAS_FULL_PROVIDERS": "false"})
     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-    self.assertEqual(len(commands), len(modules) + 1)
-    package = commands[-1]
-    self.assertIn("-p\tappflowy-ai\t", package)
-    self.assertIn("--skip\tcommercial_test\t", package)
-    self.assertIn("--skip\tcompletion_test::no_context_test\t", package)
-    self.assertTrue(package.endswith("--test-threads=1\t"))
+    self.assertEqual(len(commands), 1)
+    self.assertIn("-p\tappflowy-ai\t", commands[0])
+    self.assertIn("--skip\tcommercial_test\t", commands[0])
+    self.assertIn("--skip\tcompletion_test::no_context_test\t", commands[0])
+    self.assertTrue(commands[0].endswith("--test-threads=1\t"))
     self.assertIn("::warning::", result.stdout)
     self.assertEqual(container_commands, [
       "compose\t-f\tdocker-compose-ci.yml\texec\t-T\tai\tprintenv\tAPPFLOWY_GOTRUE_JWT_SECRET\t"
     ])
     self.assertEqual(secret, "ai-container-test-secret")
-    # Every provider configured: the whole package runs after the root modules.
-    result, commands, _, secret = execute({"AI_IMAGE_FROM_SOURCE": "true", "AI_TEST_HAS_FULL_PROVIDERS": "true"})
+    # Every provider configured: the whole package runs.
+    result, commands, _, secret = execute(package, {"AI_IMAGE_FROM_SOURCE": "true", "AI_TEST_HAS_FULL_PROVIDERS": "true"})
     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-    self.assertEqual(len(commands), len(modules) + 1)
-    self.assertNotIn("completion_test::no_context_test", commands[-1])
+    self.assertEqual(len(commands), 1)
+    self.assertNotIn("completion_test::no_context_test", commands[0])
     self.assertNotIn("::warning::", result.stdout)
     self.assertEqual(secret, "ai-container-test-secret")
     # A missing/blank secret or failed container read must stop before package execution.
     for extra in ({"MOCK_AI_JWT_SECRET": ""}, {"MOCK_AI_JWT_SECRET": " \t\n"},
                   {"MOCK_DOCKER_EXIT": "1"}):
       with self.subTest(extra=extra):
-        result, commands, _, secret = execute({"AI_IMAGE_FROM_SOURCE": "true", **extra})
+        result, commands, _, secret = execute(package, {"AI_IMAGE_FROM_SOURCE": "true", **extra})
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(len(commands), len(modules))
+        self.assertEqual(commands, [])
         self.assertIsNone(secret)
         self.assertIn("AI container JWT secret", result.stdout + result.stderr)
-    result, commands, _, secret = execute({"AI_IMAGE_FROM_SOURCE": "true", "MOCK_AI_EXIT": "101"})
+    result, commands, _, secret = execute(package, {"AI_IMAGE_FROM_SOURCE": "true", "MOCK_AI_EXIT": "101"})
     self.assertEqual(result.returncode, 101)
-    self.assertEqual(len(commands), len(modules) + 1)
+    self.assertEqual(len(commands), 1)
     self.assertEqual(secret, "ai-container-test-secret")
 
   def test_search_admission_has_redis_without_application_consumers(self):
@@ -848,7 +1031,8 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
   def test_ollama_lanes_send_ai_calls_to_ollama_over_tailscale(self):
     ollama_lanes = [lane["test_service"] for lane in self.lanes if lane.get("ollama")]
     self.assertEqual(ollama_lanes, [
-      "appflowy_cloud_core", "appflowy_cloud_collab", "appflowy_cloud_api", "appflowy_cloud_search",
+      "appflowy_cloud_core", "appflowy_cloud_collab", "appflowy_cloud_api",
+      "appflowy_cloud_ai_service", "appflowy_cloud_search",
     ])
     self.assertEqual(
       self.job["env"]["CI_OLLAMA_BASE_URL"],
@@ -856,12 +1040,20 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     )
     steps = self.job["steps"]
     names = [step.get("name") for step in steps]
-    decide = steps[names.index("Decide where AI calls go")]
+    decide = next(step for step in self.image_source["steps"] if step.get("id") == "ollama")
+    self.assertEqual(self.image_source["outputs"]["ollama_available"], "${{ steps.ollama.outputs.enabled }}")
     join = steps[names.index("Join the tailnet that serves Ollama")]
     check = steps[names.index("Check that Ollama answers over the tailnet")]
     point = steps[names.index("Point the AI at Ollama")]
-    for step in (join, check, point):
+    recover = steps[names.index("Check the Ollama chat slot")]
+    for step in (join, check, recover, point):
       self.assertEqual(step["if"], "env.AI_ON_OLLAMA == 'true'")
+    self.assertTrue(recover["continue-on-error"])
+    self.assertIn("ci-tools/.github/scripts/ollama_chat_slot.py", recover["run"])
+    release = steps[names.index("Check the Ollama chat slot before releasing the runner")]
+    self.assertEqual(release["run"], recover["run"])
+    self.assertEqual(release["if"], "always() && env.AI_ON_OLLAMA == 'true' && steps.integration_ci_tools.outcome == 'success'")
+    self.assertEqual(steps[names.index("Checkout CI tools")]["id"], "integration_ci_tools")
     self.assertTrue(join["uses"].startswith("tailscale/github-action@"))
     self.assertEqual(join["with"], {
       "oauth-client-id": "${{ secrets.TS_OAUTH_CLIENT_ID }}",
@@ -873,9 +1065,11 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     # nginx sends /ai to the web frontend, so the Admin AI API is called on Cloud's own port.
     self.assertIn("--cloud-url http://localhost:8000", point["run"])
     order = [names.index(name) for name in (
-      "Checkout Private Repo", "Decide where AI calls go", "Join the tailnet that serves Ollama",
-      "Check that Ollama answers over the tailnet", "Replace values in .env", "Run Docker-Compose",
+      "Checkout Private Repo", "Join the tailnet that serves Ollama",
+      "Check that Ollama answers over the tailnet", "Checkout CI tools", "Check the Ollama chat slot",
+      "Replace values in .env", "Run Docker-Compose",
       "Wait for the fake AI provider", "Point the AI at Ollama", "Run Tests",
+      "Check the Ollama chat slot before releasing the runner",
     )]
     self.assertEqual(order, sorted(order))
     # Paid provider keys are blanked, and the fake provider generates images.
@@ -885,75 +1079,119 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     compose = steps[names.index("Run Docker-Compose")]
     self.assertIn('[ "$AI_ON_OLLAMA" = "true" ]', compose["run"])
 
-    def decide_with(ollama, base_url, client_id, secret, has_script):
+    def decide_with(base_url, client_id, secret, has_script):
       with tempfile.TemporaryDirectory() as directory:
         if has_script:
           Path(directory, "script/ci").mkdir(parents=True)
           Path(directory, "script/ci/configure_ollama_ai.py").write_text("")
-        github_env = Path(directory, "github-env")
-        run = decide["run"].replace("${{ matrix.ollama == true }}", str(ollama).lower())
+        output = Path(directory, "github-output")
+        configured = render_expression(decide["env"]["CONFIGURED"], {
+          "vars": {"CI_OLLAMA_BASE_URL": base_url},
+          "secrets": {"TS_OAUTH_CLIENT_ID": client_id, "TS_OAUTH_SECRET": secret},
+        }).lower()
         result = subprocess.run(
-          ["bash", "-e", "-o", "pipefail", "-c", run], cwd=directory,
-          env={**os.environ, "GITHUB_ENV": str(github_env), "CI_OLLAMA_BASE_URL": base_url,
-               "TAILSCALE_CLIENT_ID": client_id, "TAILSCALE_SECRET": secret},
+          ["bash", "-e", "-o", "pipefail", "-c", decide["run"]], cwd=directory,
+          env={**os.environ, "GITHUB_OUTPUT": str(output), "CONFIGURED": configured},
           capture_output=True, text=True, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        return github_env.read_text().strip(), result.stdout
+        return output.read_text().strip(), result.stdout
 
     url = "http://100.64.0.7:11434/v1"
-    self.assertEqual(decide_with(True, url, "id", "secret", True)[0], "AI_ON_OLLAMA=true")
-    self.assertEqual(decide_with(False, url, "id", "secret", True)[0], "AI_ON_OLLAMA=false")
-    unconfigured, output = decide_with(True, "", "id", "secret", True)
-    self.assertEqual(unconfigured, "AI_ON_OLLAMA=false")
+    self.assertEqual(decide_with(url, "id", "secret", True)[0], "enabled=true")
+    unconfigured, output = decide_with("", "id", "secret", True)
+    self.assertEqual(unconfigured, "enabled=false")
     self.assertIn("::warning::", output)
-    self.assertEqual(decide_with(True, url, "", "", True)[0], "AI_ON_OLLAMA=false")
-    old_source, output = decide_with(True, url, "id", "secret", False)
-    self.assertEqual(old_source, "AI_ON_OLLAMA=false")
+    self.assertEqual(decide_with(url, "id", "", True)[0], "enabled=false")
+    self.assertEqual(decide_with(url, "", "secret", True)[0], "enabled=false")
+    old_source, output = decide_with(url, "id", "secret", False)
+    self.assertEqual(old_source, "enabled=false")
     self.assertIn("predates", output)
 
     # The Ollama rerun wrapper comes from the same tools checkout as the other lanes.
     tools = steps[names.index("Checkout CI tools")]
     self.assertNotIn("if", tools)
-    self.assertLess(names.index("Decide where AI calls go"), names.index("Checkout CI tools"))
 
     # On Ollama, every test that calls a provider and the package's grader use Ollama, and the
     # whole package runs: every model a test names falls back to Ollama's model. In the lanes that
     # grade answers, every command runs through retry_failed_tests.py, so a test that fails once
     # is rerun.
     rerun_lanes = [lane["test_service"] for lane in self.lanes if lane.get("rerun_on_ollama")]
-    self.assertEqual(rerun_lanes, ["appflowy_cloud_api", "appflowy_cloud_search"])
+    self.assertEqual(rerun_lanes, [
+      "appflowy_cloud_api", "appflowy_cloud_ai_service", "appflowy_cloud_search",
+    ])
     self.assertEqual(steps[names.index("Run Tests")]["env"]["RERUN_ON_OLLAMA"],
                      "${{ matrix.rerun_on_ollama == true }}")
-    result, calls = self.run_tests_with_a_flaky_cargo("appflowy_cloud_api", {
-      "CLOUD_RUN_ROOT": "false", "RUN_SEARCH_PACKAGE": "false", "RUN_AI_PACKAGE": "true",
-      "TEST_SKIPS": "", "AI_IMAGE_FROM_SOURCE": "true", "AI_TEST_HAS_FULL_PROVIDERS": "false",
-      "AI_EVALUATOR_OPENAI_API_KEY": "paid-key", "AI_ON_OLLAMA": "true", "RERUN_ON_OLLAMA": "true",
-      "CI_OLLAMA_BASE_URL": url, "CI_OLLAMA_CHAT_MODEL": "qwen3.5:4b",
-    })
-    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-    self.assertNotIn("::warning::", result.stdout)
-    self.assertIn("against Ollama (qwen3.5:4b)", result.stdout)
-    commands = calls.splitlines()
-    first_attempts = [command for command in commands if "\t--exact\t" not in command]
-    reruns = [command for command in commands if "\t--exact\t" in command]
-    root_env = f"{url}||ollama|qwen3.5:4b|qwen3.5:4b|none"
-    package_env = f"{url}|ollama|ollama|qwen3.5:4b|qwen3.5:4b|none"
-    modules = self.lane("appflowy_cloud_api")["test_modules"].split()
-    self.assertEqual(len(first_attempts), len(modules) + 1)
-    self.assertTrue(all(command.startswith(root_env + "\t") for command in first_attempts[:-1]))
-    self.assertTrue(first_attempts[-1].startswith(package_env + "\t"), first_attempts[-1])
-    # Every package test binary runs, so one rerun covers all of their failures.
-    self.assertIn("-p\tappflowy-ai\t--no-fail-fast\t--\t", first_attempts[-1])
-    self.assertNotIn("no_context_test", first_attempts[-1])
-    self.assertNotIn("paid-key", calls)
     skips = "--skip\tai_test::grading_root\t--skip\tcompletion_test::grading_package\t"
-    self.assertTrue(all(skips in command for command in first_attempts), first_attempts)
-    self.assertNotIn("graded by a model", calls)
-    # Each command's failed test was rerun on its own, passed, and is reported.
-    self.assertEqual(len(reruns), len(modules) + 1)
-    self.assertTrue(all(command.endswith("\t--exact\tai_test::flaky\t") for command in reruns))
-    self.assertEqual(result.stdout.count("::warning title=Passed on a rerun::"), len(modules) + 1)
+
+    def first_attempts_on_ollama(service):
+      lane = self.lane(service)
+      result, calls = self.run_tests_with_a_flaky_cargo(service, {
+        "CLOUD_RUN_ROOT": "false", "RUN_SEARCH_PACKAGE": "false",
+        "RUN_AI_PACKAGE": str(lane.get("test_package_ai", False)).lower(),
+        "TEST_SKIPS": "", "AI_IMAGE_FROM_SOURCE": "true", "AI_TEST_HAS_FULL_PROVIDERS": "false",
+        "AI_EVALUATOR_OPENAI_API_KEY": "paid-key", "AI_ON_OLLAMA": "true",
+        "RERUN_ON_OLLAMA": str(lane.get("rerun_on_ollama", False)).lower(),
+        "CI_OLLAMA_BASE_URL": url, "CI_OLLAMA_CHAT_MODEL": "qwen3.5:4b",
+      })
+      self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+      self.assertNotIn("::warning::", result.stdout)
+      self.assertNotIn("paid-key", calls)
+      self.assertNotIn("graded by a model", calls)
+      commands = calls.splitlines()
+      first_attempts = [command for command in commands if "\t--exact\t" not in command]
+      reruns = [command for command in commands if "\t--exact\t" in command]
+      self.assertTrue(all(skips in command for command in first_attempts), first_attempts)
+      # Each command's failed test was rerun on its own, passed, and is reported.
+      self.assertEqual(len(reruns), len(first_attempts))
+      self.assertTrue(all(command.endswith("\t--exact\tai_test::flaky\t") for command in reruns))
+      self.assertEqual(result.stdout.count("::warning title=Passed on a rerun::"),
+                       len(first_attempts))
+      return result, first_attempts
+
+    # The root modules call the provider themselves; their process gets no OpenAI key.
+    modules = self.lane("appflowy_cloud_api")["test_modules"].split()
+    result, first_attempts = first_attempts_on_ollama("appflowy_cloud_api")
+    self.assertEqual(len(first_attempts), len(modules))
+    root_env = f"{url}||ollama|qwen3.5:4b|qwen3.5:4b|none"
+    self.assertTrue(all(command.startswith(root_env + "\t") for command in first_attempts))
+    self.assertNotIn("appflowy-ai", result.stdout)
+    # The package lane runs the package alone, and its answer grader uses Ollama too.
+    result, first_attempts = first_attempts_on_ollama("appflowy_cloud_ai_service")
+    self.assertIn("against Ollama (qwen3.5:4b)", result.stdout)
+    self.assertEqual(len(first_attempts), 1)
+    package_env = f"{url}|ollama|ollama|qwen3.5:4b|qwen3.5:4b|none"
+    self.assertTrue(first_attempts[0].startswith(package_env + "\t"), first_attempts[0])
+    # Every package test binary runs, so one rerun covers all of their failures.
+    self.assertIn("-p\tappflowy-ai\t--no-fail-fast\t--\t", first_attempts[0])
+    self.assertNotIn("no_context_test", first_attempts[0])
+
+  def test_only_lanes_using_ollama_queue_across_runs_and_monitor_their_tests(self):
+    policy = self.job["concurrency"]
+    self.assertEqual(policy["queue"], "max")
+    self.assertFalse(policy["cancel-in-progress"])
+    shell = next(step["shell"] for step in self.job["steps"] if step.get("name") == "Run Tests")
+    self.assertEqual(shell, "python3 -IB ci-tools/.github/scripts/ollama_chat_slot.py {0}")
+    independent_groups = {}
+    ollama_groups = set()
+    for run, attempt in [(1, 1), (1, 2), (2, 1)]:
+      for source_available in ("false", "true"):
+        for lane in self.lanes:
+          context = {
+            "matrix": lane, "github": {"run_id": run, "run_attempt": attempt},
+            "needs": {"image_source": {"outputs": {"ollama_available": source_available}}},
+          }
+          enabled = render_expression(self.job["env"]["AI_ON_OLLAMA"], context)
+          uses_ollama = bool(lane.get("ollama")) and source_available == "true"
+          self.assertEqual(enabled, str(uses_ollama).lower())
+          group = render_expression(policy["group"], context).lower()
+          if uses_ollama:
+            ollama_groups.add(group)
+          else:
+            owner = (run, attempt, lane["topic"])
+            self.assertEqual(independent_groups.setdefault(group, owner), owner)
+    self.assertEqual(len(ollama_groups), 1)
+    self.assertTrue(ollama_groups.isdisjoint(independent_groups))
 
   def test_ollama_lanes_that_grade_no_answers_do_not_rerun_failed_tests(self):
     # The collab lane only embeds with Ollama, so a flaky test fails it as on hosted providers.
@@ -1019,6 +1257,59 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
 
 
 class PublishedGatewayWorkflowTests(unittest.TestCase):
+  def test_manifest_is_a_prerequisite_for_fanout_and_failure_is_reported(self):
+    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    for job in ("request_member_tests", "verify_test_module_coverage", "build_self_hosted"):
+      self.assertIn("published_images", jobs[job]["needs"], job)
+    for job in ("cache-contracts", "cache-observability", "presentation-contracts",
+                "presentation-acceptance"):
+      self.assertIn("verify_test_module_coverage", jobs[job]["needs"], job)
+    self.assertIn("needs.published_images.result == 'success'", jobs["test"]["if"])
+    self.assertIn("published_images", jobs["notify-webhook"]["needs"])
+
+  def test_cleanup_requires_a_failed_manifest_from_the_exact_cloud_pr_revision(self):
+    from test_pr_cleanup_workflows import evaluate_expression, event_context
+    workflow = yaml.safe_load(WORKFLOW.read_text())
+    job = workflow["jobs"]["stop_after_manifest_failure"]
+    sha = "c" * 40
+    def enabled(*, result="failure", event="pr_sync", revision=sha, number=1746,
+                branch="refs/heads/main", cancelled=False):
+      context = event_context(workflow, ref=branch, payload={
+        "event_type": event, "validation_sha": revision, "pr_number": number,
+      })
+      context["needs"] = {"published_images": {"result": result}, "image_source": {"outputs": {"sha": sha}}}
+      context["cancelled"] = cancelled
+      return bool(evaluate_expression(job["if"], context))
+    self.assertTrue(enabled())
+    self.assertTrue(enabled(event="pr_opened"))
+    self.assertTrue(enabled(result="timed_out"))
+    for change in ({"result": "success"}, {"result": "skipped"}, {"result": "cancelled"},
+                   {"revision": ""}, {"revision": "d" * 40}, {"event": "push"}, {"number": None},
+                   {"branch": "refs/heads/feature"}, {"cancelled": True}):
+      with self.subTest(change=change):
+        self.assertFalse(enabled(**change))
+
+  def test_public_image_jobs_have_no_image_export_or_public_artifact_upload(self):
+    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    for job in ("published_images", "test", "presentation-acceptance"):
+      for step in jobs[job]["steps"]:
+        self.assertNotIn("upload-artifact", step.get("uses", ""))
+        self.assertNotRegex(step.get("run", ""), r"\bdocker\s+(?:image\s+)?(?:save|export|push)\b")
+        if step.get("uses", "").startswith("actions/download-artifact"):
+          self.assertEqual(step["with"]["repository"], "AppFlowy-IO/AppFlowy-Cloud-Premium")
+          self.assertIn("runner.temp", step["with"]["path"])
+        if "cache@" in step.get("uses", ""):
+          paths = str(step.get("with", {}).get("path", ""))
+          self.assertNotRegex(paths, r"\.docker|/var/lib/(docker|containerd)|RUNNER_TEMP|runner\.temp|\.tar")
+    self.assertEqual(set(jobs["published_images"]["outputs"]),
+                     {"artifact", "run_id", "request_id", "builder_sha", "manifest_digest"})
+    self.assertIn("published_images", jobs["build_self_hosted"]["needs"])
+    waiter = next(step for step in jobs["build_self_hosted"]["steps"] if step.get("id") == "images")
+    for variable, output in (("PRIVATE_BUILD_RUN_ID", "run_id"), ("PRIVATE_MANIFEST_NAME", "artifact"),
+                             ("PRIVATE_BUILD_REQUEST", "request_id"), ("PRIVATE_BUILDER_SHA", "builder_sha"),
+                             ("PRIVATE_MANIFEST_DIGEST", "manifest_digest")):
+      self.assertEqual(waiter["env"][variable], "${{ needs.published_images.outputs." + output + " }}")
+
   @classmethod
   def setUpClass(cls):
     workflow = yaml.safe_load(WORKFLOW.read_text())
@@ -1030,10 +1321,9 @@ class PublishedGatewayWorkflowTests(unittest.TestCase):
   def test_published_gateway_preserves_source_image_artifacts_and_provenance(self):
     self.assertNotIn("companion-gateway-image", WORKFLOW.read_text())
     self.assertNotIn("script/ci/gateway_fixture.py", WORKFLOW.read_text())
-    download = self.step("Download Docker Images")["with"]
-    self.assertEqual(download["pattern"], "docker-image-*")
-    self.assertEqual(download["repository"], "AppFlowy-IO/AppFlowy-Cloud-Premium")
-    self.assertEqual(download["run-id"], "${{ needs.build_self_hosted.outputs.run_id }}")
+    download = self.step("Download Docker Images")
+    self.assertIn("download_cloud_build_artifacts.py images", download["run"])
+    self.assertEqual(download["env"]["PRIVATE_BUILD_RUN_ID"], "${{ needs.build_self_hosted.outputs.run_id }}")
     load = self.step("Load Docker Images")["run"]
     for service in ("cloud", "worker", "search", "mcp"):
       self.assertIn(f"gunzip -c appflowy_{service}.tar.gz | docker load", load)
@@ -1068,88 +1358,39 @@ class PublishedGatewayWorkflowTests(unittest.TestCase):
     self.assertEqual(render(manual=True, branch="ci-import"),
                      render(manual=True, branch="ci-import", source="b" * 40))
 
-  def run_gateway_steps(self, *, manifest, gateway_present=True, pull_exit=0,
-                        gateway_version=None):
-    with tempfile.TemporaryDirectory(prefix="cloud-published-gateway-") as directory:
-      root = Path(directory)
-      calls = root / "calls"
-      if manifest:
-        (root / "ci").mkdir()
-        (root / "ci/gateway-fixture.json").write_text(
-          '{"schema_version":1,"service_sha":"' + "a" * 40 + '"}\n'
-        )
-      # An older checkout may still carry both files. Any attempt to verify a removed companion
-      # artifact must fail rather than silently letting a stale-manifest test pass.
-      (root / "script/ci").mkdir(parents=True)
-      (root / "script/ci/gateway_fixture.py").write_text(
-        "raise SystemExit('legacy companion artifacts must not be required')\n"
-      )
-      command = self.step("Run Docker-Compose")["run"]
-      command = command.replace("${{ matrix.test_service }}", "appflowy_cloud_workspace_core")
-      command = command.replace("${{ matrix.fake_vision == true }}", "false")
-      mocks = r'''
-        sudo() { printf 'sudo:%s\n' "$*" >> "$CALL_LOG"; }
-        docker() {
-          printf 'docker:%s\n' "$*" >> "$CALL_LOG"
-          if [[ "$*" == "compose -f docker-compose-ci.yml config --services" ]]; then
-            printf 'appflowy_cloud\nappflowy_mcp\nai\n'
-            if [[ "$GATEWAY_PRESENT" == true ]]; then
-              printf 'appflowy_gateway\n'
+  def test_compose_starts_with_the_run_lock_and_propagates_registry_failures(self):
+    step = self.step("Run Docker-Compose")
+    prepare = self.step("Download the dependency manifest from the private build")
+    self.assertIn("download_cloud_build_artifacts.py manifest", prepare["run"])
+    self.assertEqual(prepare["env"]["PRIVATE_BUILD_RUN_ID"], "${{ needs.published_images.outputs.run_id }}")
+    self.assertEqual(prepare["env"]["PRIVATE_MANIFEST_NAME"], "${{ needs.published_images.outputs.artifact }}")
+    script = step["run"].replace("${{ matrix.test_service }}", "core")
+    script = script.replace("${{ matrix.fake_vision == true }}", "false")
+    for status in (0, 24):
+      with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+        lock = '{"services":{"appflowy_billing":{"image":"billing@sha256:' + "a" * 64 + '"}}}'
+        private = Path(directory, "private-dependencies")
+        private.mkdir()
+        (private / "published-images.json").write_text(lock)
+        mocks = """
+          sudo() { :; }
+          docker() {
+            if [[ "$*" == *" up "* ]]; then
+              [[ "$*" == "compose -f docker-compose-ci.yml -f $RUNNER_TEMP/private-dependencies/published-images.json up -d --no-build --quiet-pull" ]] || return 80
+              [[ "$(cat "$RUNNER_TEMP/private-dependencies/published-images.json")" == "$PUBLISHED_IMAGES" ]] || return 81
+              touch "$RUNNER_TEMP/started"
+              echo "$PUBLISHED_IMAGES" >&2
+              return "$PULL_EXIT"
             fi
-          elif [[ "$*" == "compose -f docker-compose-ci.yml pull appflowy_gateway" ]]; then
-            printf 'gateway-version:%s\n' "${APPFLOWY_CLOUD_GATEWAY_VERSION:-compose-default}" >> "$CALL_LOG"
-            printf 'gateway-pull-policy:%s\n' "${APPFLOWY_CLOUD_GATEWAY_PULL_POLICY:-unset}" >> "$CALL_LOG"
-            return "$PULL_EXIT"
-          elif [[ "$*" == "compose -f docker-compose-ci.yml up -d --pull=missing" ]]; then
-            printf 'gateway-start-policy:%s\n' "${APPFLOWY_CLOUD_GATEWAY_PULL_POLICY:-unset}" >> "$CALL_LOG"
-          fi
-        }
-      '''
-      environment = {**os.environ, "CALL_LOG": str(calls), "PULL_EXIT": str(pull_exit),
-                     "GATEWAY_PRESENT": str(gateway_present).lower(),
-                     "AI_ON_OLLAMA": "false", "COMPOSE_PROFILES": "",
-                     "APPFLOWY_CLOUD_GATEWAY_PULL_POLICY": "never"}
-      environment.pop("APPFLOWY_CLOUD_GATEWAY_VERSION", None)
-      if gateway_version is not None:
-        environment["APPFLOWY_CLOUD_GATEWAY_VERSION"] = gateway_version
-      result = subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", mocks + command], cwd=root,
-        env=environment,
-        capture_output=True, text=True, timeout=5,
-      )
-      return result, calls.read_text().splitlines() if calls.exists() else []
-
-  def test_published_gateway_is_pulled_before_startup_with_or_without_a_legacy_pin(self):
-    for manifest in (False, True):
-      with self.subTest(manifest=manifest):
-        result, calls = self.run_gateway_steps(manifest=manifest)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("gateway-version:compose-default", calls)
-        self.assertIn("gateway-pull-policy:always", calls)
-        self.assertIn("gateway-start-policy:never", calls)
-        pull = calls.index("docker:compose -f docker-compose-ci.yml pull appflowy_gateway")
-        startup = calls.index("docker:compose -f docker-compose-ci.yml up -d --pull=missing")
-        self.assertLess(pull, startup)
-        self.assertEqual(sum("pull appflowy_gateway" in call for call in calls), 1)
-
-  def test_gateway_tag_selection_is_left_to_the_source_compose_environment(self):
-    result, calls = self.run_gateway_steps(manifest=True, gateway_version="reviewed-amd64")
-    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-    self.assertIn("gateway-version:reviewed-amd64", calls)
-    self.assertIn("gateway-pull-policy:always", calls)
-    self.assertIn("gateway-start-policy:never", calls)
-
-  def test_failed_gateway_pull_stops_before_startup_even_with_a_legacy_pin(self):
-    result, calls = self.run_gateway_steps(manifest=True, pull_exit=24)
-    self.assertEqual(result.returncode, 24, result.stdout + result.stderr)
-    self.assertIn("gateway-pull-policy:always", calls)
-    self.assertFalse(any(" up -d" in call for call in calls), calls)
-
-  def test_sources_without_a_gateway_service_do_not_pull_it(self):
-    result, calls = self.run_gateway_steps(manifest=True, gateway_present=False)
-    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-    self.assertFalse(any("pull appflowy_gateway" in call for call in calls), calls)
-    self.assertIn("docker:compose -f docker-compose-ci.yml up -d --pull=missing", calls)
+          }
+        """
+        result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", mocks + script],
+                                cwd=directory, capture_output=True, text=True,
+                                env={**os.environ, "PUBLISHED_IMAGES": lock, "RUNNER_TEMP": directory,
+                                     "PULL_EXIT": str(status), "AI_ON_OLLAMA": "false"})
+        self.assertTrue(Path(directory, "started").is_file())
+        self.assertNotIn(lock, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, status, result.stderr)
 
 
 if __name__ == "__main__":

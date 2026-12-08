@@ -115,6 +115,42 @@ class CoverageGuardsTest(unittest.TestCase):
                 runner.require_tests("template reuse", set(current["database"]) - {name},
                                      len(current["database"]), required=current["database"])
 
+    def test_retired_map_pointer_source_replaces_the_narrative_contracts(self):
+        package = "appflowy-cloud-ai"
+        original = json.loads(json.dumps(runner.POLICIES[package]))
+        update = original["source_updates"][2]
+        with tempfile.TemporaryDirectory() as directory:
+            owner = Path(directory)
+            binaries = [runner.Binary(owner / "libtest", owner)]
+            for earlier in original["source_updates"][:2]:
+                source = owner / earlier["when_file"]
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text(earlier.get("when_contains", "// production read authority") + "\n")
+
+            # This production file predates the retirement, so existence is insufficient: a
+            # source that still follows a saved mind map keeps its two narrative contracts.
+            service = owner / update["when_file"]
+            service.write_text("let narrative = request.narrative.as_ref();\n")
+            legacy = runner.policy_for_source(package, binaries)
+            self.assertEqual(len(legacy["database"]), 78)
+            self.assertTrue(set(update["remove_database"]).issubset(legacy["database"]))
+            self.assertFalse(set(update["database"]) & set(legacy["database"]))
+
+            service.write_text("let legacy_narrative = request.narrative.take();\n")
+            current = runner.policy_for_source(package, binaries)
+            self.assertEqual(len(update["remove_database"]), 2)
+            self.assertEqual(len(set(update["database"])), 16)
+            self.assertEqual(len(current["database"]), 92)
+            self.assertEqual(len(set(current["database"])), 92)
+            self.assertFalse(set(update["remove_database"]) & set(current["database"]))
+            self.assertTrue(set(update["database"]).issubset(current["database"]))
+            self.assertEqual(runner.POLICIES[package], original)
+            # Each replacement stays required while the production statement is present.
+            for name in update["database"]:
+                with self.subTest(missing=name), self.assertRaisesRegex(RuntimeError, name):
+                    runner.require_tests("retired map pointer", set(current["database"]) - {name},
+                                         len(current["database"]), required=current["database"])
+
     def test_content_markers_reject_package_binaries_from_inconsistent_sources(self):
         with tempfile.TemporaryDirectory() as directory:
             binaries = []
@@ -289,6 +325,38 @@ fn relative_fixture() { assert_eq!(std::fs::read_to_string("relative-fixture").u
 
 
 class AcceptanceTest(unittest.TestCase):
+
+    def test_published_services_keep_the_exact_cloud_inventory_and_skip_the_service_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            (source / "script").mkdir()
+            (source / "script/presentation_service_images.py").touch()
+            lock = source / "images.json"
+            lock.write_text('{"services": {}}')
+            def build(_source, package, *_args, **_kwargs):
+                self.assertIn(package, ("appflowy-cloud", "appflowy-cloud-ai"))
+                return [runner.Binary(Path("/" + package), source)]
+            for marker, count in ((True, 4), (False, 4), (True, 3)):
+                def run(args, **_kwargs):
+                    if "--list" in args:
+                        cases = acceptance.ROOT_TESTS if args[0] == "/appflowy-cloud" else (
+                            *acceptance.NATIVE_TESTS, acceptance.CLOUD_BRIDGE)
+                        return completed(args, "\n".join(case + ": test" for case in cases))
+                    if "--published-services" in args:
+                        self.assertNotIn("--service-root", args)
+                        self.assertIn("--cloud-ai-test-binary", args)
+                        return completed(args, f"test result: ok. {count} passed; 0 failed; 0 ignored;\n"
+                                         + (acceptance.PUBLISHED_MARKER if marker else ""))
+                    self.assertEqual(args[0], "/appflowy-cloud-ai")
+                    return completed(args, "test result: ok. 1 passed; 0 failed; 0 ignored;")
+                with self.subTest(marker=marker, count=count), patch.object(acceptance, "build_artifacts", side_effect=build), \
+                        patch.object(acceptance, "check_database"), \
+                        patch.dict(os.environ, PUBLISHED_IMAGE_LOCK=str(lock)):
+                    if marker and count == 4:
+                        acceptance.run_acceptance(source, None, "ci", run)
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            acceptance.run_acceptance(source, None, "ci", run)
     @unittest.skipUnless(shutil.which("cargo") and shutil.which("cc"), "requires Rust and a C compiler")
     def test_gateway_build_uses_its_own_binary_target_and_both_bridge_protocols(self):
         with tempfile.TemporaryDirectory(prefix="presentation-service-profile-") as directory:
@@ -433,7 +501,11 @@ class PresentationWorkflowTest(unittest.TestCase):
                 self.assertLess(install["run"].index(script), install["run"].index("apt-get update"))
                 self.assertLess(install["run"].index("apt-get update"), install["run"].index("apt-get install"))
                 self.assertGreater(install["timeout-minutes"], 0)
-                self.assertLess(install["timeout-minutes"], WORKFLOW["jobs"][name]["timeout-minutes"])
+                limit = WORKFLOW["jobs"][name]["timeout-minutes"]
+                if name == "presentation-acceptance":
+                    self.assertIn("private_contracts == 'true' && 360 || 180", limit)
+                    limit = 180
+                self.assertLess(install["timeout-minutes"], limit)
 
     def test_ai_instruction_contracts_have_owned_bounded_redis_and_explicit_loopback_dsn(self):
         job = WORKFLOW["jobs"]["presentation-contracts"]
@@ -464,6 +536,8 @@ class PresentationWorkflowTest(unittest.TestCase):
 
     def test_four_packages_have_independent_default_feature_builds_and_owned_database(self):
         job = WORKFLOW["jobs"]["presentation-contracts"]
+        self.assertEqual(set(job["needs"]), {"image_source", "verify_test_module_coverage"})
+        self.assertEqual(job["if"], "needs.verify_test_module_coverage.outputs.presentation_available == 'true'")
         self.assertEqual(set(job["strategy"]["matrix"]["package"]), set(runner.POLICIES))
         self.assertFalse(job["strategy"]["fail-fast"])
         self.assertIn("presentation-contracts", WORKFLOW["jobs"]["notify-webhook"]["needs"])

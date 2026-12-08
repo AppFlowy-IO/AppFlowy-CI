@@ -60,6 +60,18 @@ class PdfStatusHTTPTest(unittest.TestCase):
                 wait.assert_not_called()
                 send.assert_called_once()
 
+    def test_wrong_tls_peer_fails_once_and_names_the_resolved_address(self):
+        mismatch = status.urllib.error.URLError(status.ssl.SSLCertVerificationError(
+            1, "certificate verify failed: Hostname mismatch"))
+        address = [(2, 1, 6, "", ("10.1.0.9", 443))]
+        with patch.dict(os.environ, GH_TOKEN="fixture"), patch.object(status.time, "sleep") as wait, \
+             patch.object(status.socket, "getaddrinfo", return_value=address), \
+             patch.object(status.urllib.request, "urlopen", side_effect=mismatch) as send:
+            with self.assertRaisesRegex(OSError, "Hostname mismatch.*resolved to 10.1.0.9"):
+                status.github_json("POST", "statuses/test", {"state": "success"})
+        wait.assert_not_called()
+        send.assert_called_once()
+
     def test_second_quota_rejection_stops_after_one_wait(self):
         errors = [self.rejected(429, {"Retry-After": "4"}, "rate limit") for _ in range(2)]
         with patch.dict(os.environ, GH_TOKEN="fixture"), patch.object(status.time, "sleep") as wait, \
@@ -677,6 +689,56 @@ class PdfWorkflowTest(unittest.TestCase):
                         "prepare_linux": {"result": "cancelled" if cancelled else "failure", "outputs": {}},
                     }}
                     self.assertEqual(evaluate_expression(condition, context), should_run)
+
+    def test_cloud_under_test_cannot_capture_the_status_publish(self):
+        # Both jobs publish to api.github.com while their Cloud runs on the same
+        # runner; Docker forwards a wildcard :443 binding for every local address.
+        # Flutter needs https://localhost; Rust never uses TLS.
+        for name, job_name, tls_port in (("flutter_ci.yaml", "cloud_integration_test", "127.0.0.1:443"),
+                                         ("rust_ci.yaml", "test", "127.0.0.1:")):
+            job = yaml.safe_load((WORKFLOWS / name).read_text())["jobs"][job_name]
+            self.assertEqual(job["env"]["NGINX_TLS_PORT"], tls_port)
+            steps = job["steps"]
+            guard = next(step for step in steps
+                         if step.get("name") == "Keep the Cloud TLS port off non-loopback addresses")
+            ready = next(step for step in steps if step.get("name") == "Wait for appflowy cloud to be ready")
+            final = next(step for step in steps if "--state completed" in step.get("run", ""))
+            # Inspect the running stack, before the publish that it could capture.
+            self.assertLess(steps.index(ready), steps.index(guard))
+            self.assertLess(steps.index(guard), steps.index(final))
+            for containers, bindings, allowed in (("nginx", "0.0.0.0:80 :::80 127.0.0.1:443 ", True),
+                                                  ("nginx", "0.0.0.0:443 :::443 ", False),
+                                                  ("nginx", ":::443 ", False),
+                                                  ("nginx", "0.0.0.0:80 127.0.0.1:32768 ", True),
+                                                  ("minio", "0.0.0.0:8443 ", True),
+                                                  ("", "", True)):
+                with self.subTest(workflow=name, bindings=bindings):
+                    script = ('docker() { if [ "$1" = ps ]; then printf "%s" "$CONTAINERS"; '
+                              'else printf "%s" "$BINDINGS"; fi; }\n' + guard["run"])
+                    result = subprocess.run(
+                        ["bash", "-e", "-o", "pipefail", "-c", script], capture_output=True, text=True,
+                        env={**os.environ, "CONTAINERS": containers, "BINDINGS": bindings}, timeout=5)
+                    self.assertEqual(result.returncode == 0, allowed, result.stdout + result.stderr)
+                    self.assertEqual("::error::" in result.stdout, not allowed, result.stdout)
+
+    def test_cloud_pdf_publish_runs_after_host_port_443_is_released(self):
+        # The final publish is the job's last use of the network; with no
+        # listener left on host :443 it cannot reach this job's nginx at all.
+        steps = yaml.safe_load((WORKFLOWS / "flutter_ci.yaml").read_text())["jobs"]["cloud_integration_test"]["steps"]
+        release = next(step for step in steps
+                       if step.get("name") == "Release host port 443 before the final PDF publish")
+        final = next(step for step in steps if "--state completed" in step.get("run", ""))
+        self.assertEqual(steps.index(release) + 1, steps.index(final))
+        self.assertEqual(release["if"], final["if"])
+        mock = ('docker() { case "$1" in ps) printf "tls\\nother\\n";; '
+                'port) if [ "$2" = tls ]; then printf "80/tcp -> 0.0.0.0:80\\n443/tcp -> 127.0.0.1:443\\n"; '
+                'else printf "443/tcp -> 127.0.0.1:32768\\n"; fi;; stop) echo "stopped $2";; esac; }\n')
+        for options in (["-e"], ["-e", "-o", "pipefail"]):
+            with self.subTest(options=options):
+                result = subprocess.run(["bash", *options, "-c", mock + release["run"]],
+                                        capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ["stopped tls"])
 
     def test_both_gates_publish_pending_and_always_final_results(self):
         for name, job_name in (("rust_ci.yaml", "test"), ("flutter_ci.yaml", "pdf_export_ui")):

@@ -16,6 +16,11 @@ API_ROOT = f"repos/{REPOSITORY}/actions"
 ARTIFACTS = {f"docker-image-{service}" for service in ("cloud", "worker", "search", "mcp")}
 
 
+def private_run_poll_interval(elapsed, initial_interval):
+    """Keep quick results responsive while long builds share the private repository's API quota."""
+    return initial_interval if elapsed < 180 else 90
+
+
 def safe_diagnostic(value):
     """Keep only a bounded, single-line diagnostic; never print response headers wholesale."""
     text = str(value)
@@ -39,6 +44,7 @@ class GitHubAPIError(RuntimeError):
         self.rate_limited = status == 429 or (status == 403 and (
             self.headers.get("x-ratelimit-remaining") == "0"
             or "retry-after" in self.headers
+            or "api rate limit exceeded" in message.lower()
             or "secondary rate limit" in message.lower()
         ))
         self.retryable = self.rate_limited or transport or (
@@ -71,6 +77,10 @@ class ObservationUnavailable(RuntimeError):
 
 class BuildWaitTimeout(TimeoutError):
     """The build's explicit overall wait, rather than an individual API read, expired."""
+
+
+class ManifestFailed(RuntimeError):
+    """The producer's own manifest job reached a definitive failure."""
 
 
 class BuildProvenanceError(RuntimeError):
@@ -168,10 +178,55 @@ def find_run(request, title):
     return matches[0] if matches else None
 
 
+def check_selection(run, run_id, title, builder_sha, workflow_ref):
+    expected = {"id": run_id, "display_title": title, "event": "workflow_dispatch",
+                "head_branch": workflow_ref, "path": f".github/workflows/{WORKFLOW}"}
+    mismatches = [key for key, value in expected.items() if run.get(key) != value]
+    if (not isinstance(builder_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", builder_sha)
+            or builder_sha == "0" * 40 or run.get("head_sha") != builder_sha):
+        mismatches.append("head_sha")
+    if type(run.get("run_attempt")) is not int or run["run_attempt"] < 1:
+        mismatches.append("run_attempt")
+    if not run.get("status"):
+        mismatches.append("status")
+    for key in ("repository", "head_repository"):
+        if not isinstance(run.get(key), dict) or run[key].get("full_name") != REPOSITORY:
+            mismatches.append(key)
+    if mismatches:
+        raise BuildProvenanceError(f"Private build {run_id} no longer matches the selected request "
+                                   f"in fields: {', '.join(mismatches)}")
+
+
+def wait_for_terminal(run, read, now, wait, started, deadline, *, minimum_attempt=0):
+    run_id, title, builder_sha = run["id"], run["display_title"], run["head_sha"]
+    url = f"https://github.com/{REPOSITORY}/actions/runs/{run_id}"
+    last_status = None
+    last_report = started
+    while True:
+        current = now()
+        if run["status"] != last_status or current - last_report >= 60:
+            print(f"Private image build {run_id}: {run['status']} "
+                  f"({int((current - started) / 60)}m elapsed)", flush=True)
+            last_status = run["status"]
+            last_report = current
+        if run["status"] == "completed" and run.get("run_attempt", 0) >= minimum_attempt:
+            return run
+        if current >= deadline:
+            raise BuildWaitTimeout(f"Timed out waiting for {url}")
+        wait(min(private_run_poll_interval(current - started, 15), deadline - current))
+        if now() >= deadline:
+            raise BuildWaitTimeout(f"Timed out waiting for {url}")
+        observed = read(f"{API_ROOT}/runs/{run_id}")
+        if (observed.get("id") != run_id or observed.get("display_title") != title
+                or observed.get("head_sha") != builder_sha):
+            raise BuildProvenanceError("Observed image build changed its request/source provenance")
+        run = observed
+
+
 def request_build(source_sha, request_id, request=None, wait=time.sleep,
                   now=time.monotonic, timeout=330 * 60, *, wall_time=time.time, ci_tools_sha=None,
                   test_features=None, test_rust_toolchain=None, pr_number=None,
-                  image_workflow_ref="main"):
+                  image_workflow_ref="main", lock_published_images=False, commercial=False, select_manifest=None):
     if not re.fullmatch(r"[a-f0-9]{40}", source_sha):
         raise ValueError("Expected an immutable 40-character Cloud commit")
     if not re.fullmatch(r"[0-9]+-[0-9]+", request_id):
@@ -192,6 +247,12 @@ def request_build(source_sha, request_id, request=None, wait=time.sleep,
             raise ValueError("Expected a positive Cloud pull request number")
         inputs["pr_number"] = pr_number
     required_artifacts = set(ARTIFACTS)
+    if commercial:
+        inputs["commercial"] = "true"
+        required_artifacts = {"commercial-cloud-images", "commercial-service-images"}
+    if lock_published_images:
+        inputs["lock_published_images"] = "true"
+        required_artifacts.add(f"private-image-lock-{request_id}")
     if ci_tools_sha:
         if not re.fullmatch(r"[a-f0-9]{40}", ci_tools_sha):
             raise ValueError("Expected an immutable AppFlowy-CI tools commit")
@@ -202,6 +263,8 @@ def request_build(source_sha, request_id, request=None, wait=time.sleep,
         inputs.update(ci_tools_sha=ci_tools_sha, test_features=test_features,
                       test_rust_toolchain=test_rust_toolchain)
         required_artifacts.add(f"cloud-test-binaries-{source_sha}")
+    if select_manifest and (not lock_published_images or commercial or not ci_tools_sha):
+        raise ValueError("Manifest handoff requires a hosted Cloud compiler request")
     started = now()
     deadline = started + timeout
 
@@ -225,24 +288,58 @@ def request_build(source_sha, request_id, request=None, wait=time.sleep,
         workflow_sha = revision.get("sha")
         if workflow_sha != source_sha:
             raise ValueError("The image-builder override must identify the tested Cloud commit")
-    title = f"CI images {request_id} ({source_sha})"
+    if (commercial or select_manifest) and call("GET", f"repos/{REPOSITORY}").get("private") is not True:
+        raise ValueError("Commercial images and source manifests require a private producer repository")
+    revision_label = f"[{source_sha}]" if commercial else f"({source_sha})"
+    title = f"CI images {request_id} {revision_label}"
     if pr_number:
         title += f" [PR #{pr_number}]"
     run = find_run(call, title)
+    if select_manifest and run is not None:
+        # The REST listing omits the dispatch inputs. A matching title cannot establish
+        # that an existing build used this CI tools SHA, feature set and toolchain.
+        raise RuntimeError("Private request ID already exists. Re-run all jobs to create a fresh request.")
     submitted = run is not None
+    dispatched_id = None
     cancel_owned = False
     try:
         if run is None:
+            payload = {"ref": image_workflow_ref, "inputs": inputs}
+            if select_manifest:
+                payload["return_run_details"] = True
             submitted = True
-            call("POST", f"{API_ROOT}/workflows/{WORKFLOW}/dispatches", {
-                "ref": image_workflow_ref, "inputs": inputs,
-            })
+            result = call("POST", f"{API_ROOT}/workflows/{WORKFLOW}/dispatches", payload)
+            if select_manifest:
+                dispatched_id = (result or {}).get("workflow_run_id")
+                if type(dispatched_id) is not int or dispatched_id < 1:
+                    raise RuntimeError("GitHub did not return the dispatched private build's run ID")
         discovery_deadline = min(deadline, now() + 180)
+        last_mismatch = None
         while run is None and now() < discovery_deadline:
-            run = find_run(lambda method, path: read(path, until=discovery_deadline), title)
+            if dispatched_id is None:
+                run = find_run(lambda method, path: read(path, until=discovery_deadline), title)
+            else:
+                try:
+                    # GitHub can expose the ID before it fills in the title, workflow
+                    # path, repositories and attempt. Only a verified read owns cleanup.
+                    candidate = read(f"{API_ROOT}/runs/{dispatched_id}", until=discovery_deadline) or {}
+                    check_selection(candidate, dispatched_id, title, workflow_sha or candidate.get("head_sha"),
+                                    image_workflow_ref)
+                    run = candidate
+                except BuildProvenanceError as error:
+                    if last_mismatch is None:
+                        print(f"Waiting for GitHub to populate the dispatched image run. {error}", flush=True)
+                    last_mismatch = error
+                except GitHubAPIError as error:
+                    if error.status != 404:
+                        raise
             if run is None:
                 wait(min(5, max(0, discovery_deadline - now())))
         if run is None:
+            if dispatched_id is not None:
+                detail = last_mismatch or "run metadata was unavailable"
+                raise ObservationUnavailable(f"Could not verify private image run {dispatched_id} "
+                                             f"within 3 minutes: {detail}")
             raise BuildWaitTimeout("GitHub did not expose the dispatched image build within 3 minutes")
         if workflow_sha is not None and run.get("head_sha") != workflow_sha:
             raise BuildProvenanceError("Dispatched image-builder revision differs from the tested Cloud commit")
@@ -253,30 +350,25 @@ def request_build(source_sha, request_id, request=None, wait=time.sleep,
         print(f"Waiting for {url}", flush=True)
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
             description = "Images and compiled Cloud tests" if ci_tools_sha else "Images"
+            if commercial:
+                description = "Commercial images"
             pr_label = f" for PR #{pr_number}" if pr_number else ""
             print(f"{description}{pr_label} for {source_sha}: [self-hosted build]({url}).", file=summary)
             print(f"Image-builder workflow: `{image_workflow_ref}` at `{run['head_sha']}`.", file=summary)
-        last_status = None
-        last_report = started
-        while True:
-            current = now()
-            if run["status"] != last_status or current - last_report >= 60:
-                print(f"Private image build {run_id}: {run['status']} "
-                      f"({int((current - started) / 60)}m elapsed)", flush=True)
-                last_status = run["status"]
-                last_report = current
-            if run["status"] == "completed":
-                break
-            if current >= deadline:
-                raise BuildWaitTimeout(f"Timed out waiting for {url}")
-            wait(min(15, deadline - current))
-            if now() >= deadline:
-                raise BuildWaitTimeout(f"Timed out waiting for {url}")
-            observed = read(f"{API_ROOT}/runs/{run_id}")
-            if (observed.get("id") != run_id or observed.get("display_title") != title
-                    or observed.get("head_sha") != builder_sha):
-                raise BuildProvenanceError("Observed image build changed its request/source provenance")
-            run = observed
+        if select_manifest:
+            parent, attempt = request_id.split("-")
+            artifact = select_manifest(
+                source_sha, parent, int(attempt), pr_number or "", request=request, now=now, sleep=wait,
+                selection=(run_id, builder_sha, image_workflow_ref), deadline=deadline,
+            )
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                print(f"run_id={run_id}", file=output)
+                print(f"request_id={request_id}", file=output)
+                print(f"builder_sha={builder_sha}", file=output)
+                print(f"artifact={artifact['name']}", file=output)
+                print(f"manifest_digest={artifact['digest']}", file=output)
+            return run_id
+        run = wait_for_terminal(run, read, now, wait, started, deadline)
         if run["conclusion"] != "success":
             raise RuntimeError(f"Image build {run['conclusion']}: {url}")
         artifacts = read(f"{API_ROOT}/runs/{run_id}/artifacts?per_page=100")
@@ -285,11 +377,16 @@ def request_build(source_sha, request_id, request=None, wait=time.sleep,
             raise RuntimeError(f"Private build is missing artifacts: {sorted(required_artifacts - available)}")
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             print(f"run_id={run_id}", file=output)
+            if lock_published_images:
+                print(f"lock_artifact=private-image-lock-{request_id}", file=output)
             print(f"image_workflow_ref={image_workflow_ref}", file=output)
             print(f"image_workflow_sha={run['head_sha']}", file=output)
         return run_id
-    except (InterruptedError, BuildWaitTimeout, BuildProvenanceError):
-        cancel_owned = True
+    except BuildProvenanceError:
+        cancel_owned = not select_manifest
+        raise
+    except (InterruptedError, BuildWaitTimeout, ManifestFailed):
+        cancel_owned = not select_manifest or run is not None
         raise
     except (GitHubAPIError, ObservationUnavailable):
         if submitted:
@@ -302,7 +399,13 @@ def request_build(source_sha, request_id, request=None, wait=time.sleep,
         if cancel_owned and submitted and (run is None or run["status"] != "completed"):
             try:
                 cleanup_request = request or api_once
-                run = run or find_run(cleanup_request, title)
+                if select_manifest:
+                    latest = cleanup_request("GET", f"{API_ROOT}/runs/{dispatched_id}")
+                    check_selection(latest, dispatched_id, title, run["head_sha"], image_workflow_ref)
+                    # An independent private retry retains this ID and has its own lifecycle.
+                    run = latest if latest["run_attempt"] == 1 else None
+                else:
+                    run = run or find_run(cleanup_request, title)
                 if run is not None and run["status"] != "completed":
                     cleanup_request("POST", f"{API_ROOT}/runs/{int(run['id'])}/cancel")
             except Exception as error:
@@ -313,7 +416,7 @@ def interrupted(_signum, _frame):
     raise InterruptedError("The requesting CI job was cancelled")
 
 
-def main():
+def main(*, select_manifest=None):
     signal.signal(signal.SIGINT, interrupted)
     signal.signal(signal.SIGTERM, interrupted)
     request_build(
@@ -324,6 +427,9 @@ def main():
         test_rust_toolchain=os.environ.get("RUST_TOOLCHAIN"),
         pr_number=os.environ.get("PR_NUMBER") or None,
         image_workflow_ref=os.environ.get("IMAGE_WORKFLOW_REF") or "main",
+        lock_published_images=os.environ.get("LOCK_PUBLISHED_IMAGES") == "true",
+        commercial=os.environ.get("COMMERCIAL_IMAGES") == "true",
+        select_manifest=select_manifest,
     )
 
 

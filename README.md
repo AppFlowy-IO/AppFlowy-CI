@@ -133,6 +133,10 @@ the wait states available. The step retains its 45-minute timeout.
 
 Cloud integration images and shared Cloud test binaries build on the ARM64 laptop through
 AppFlowy-Cloud-Premium's `build_ci_images_self_hosted.yml`. Ordinary integration tests and coverage
+
+Cloud Premium's `build_ci_images_self_hosted.yml` builds AMD64 integration images and shared
+Cloud test binaries. The shared compiler runs natively on AMD64 or cross-compiles on ARM64. The
+private workflow chooses an available builder and checks the pinned compiler's supported hosts. Ordinary integration tests and coverage
 run on GitHub runners; Backup restore qualification runs nightly in Cloud Premium (see **Backup**).
 The requested Cloud ref resolves to one SHA for both images and tests. Four AMD64 image artifacts
 are downloaded from the private Cloud Premium run with their existing `latest-amd64` tags.
@@ -145,8 +149,10 @@ Merge the Cloud Premium builder's `ci_tools_sha` support before enabling this ca
 (dispatch/cancel builds and download artifacts). The five runners are registered in
 `AppFlowy-IO/AppFlowy-Cloud-Premium`; AppFlowy-CI needs no registered runner.
 
-Every integration run uses the private ARM64 self-hosted build. The workflow dispatches one private
-build and waits up to 330 minutes, reporting progress about once per minute. It links that build in
+Every integration run uses the private self-hosted image build. The workflow dispatches one private
+build and waits up to 330 minutes. For the first three minutes, the image and contract observers
+check GitHub every 15 and 30 seconds respectively. After that, each polls every 90 seconds so
+concurrent revisions leave API capacity for downloading private artifacts. Each image job links its build in
 its job summary. Status/discovery/artifact reads receive at most four attempts within that original
 wait budget. Rate limits honor `Retry-After` and primary-limit reset headers; secondary limits without
 a hint wait at least a minute, while transient network/5xx failures use bounded exponential backoff.
@@ -154,15 +160,29 @@ Authentication/permission failures and malformed responses fail promptly. Diagno
 the HTTP status, a bounded redacted message, request ID and rate-limit headers.
 The delays follow [GitHub rate-limit guidance](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#handle-rate-limit-errors-appropriately).
 
-A failed observation never cancels a queued/running private build or dispatches another one. An
-ambiguous dispatch is also never repeated. Reinvoking the same exact request ID/source can reuse
-its correlated build; this is not permission to reuse another run attempt's artifacts. Explicit
-caller cancellation, the overall healthy-wait timeout, or a provenance mismatch still attempts to
-cancel only the correlated build. Exhausted API retries fail the waiter without publishing test
-outputs; an active builder can require later explicit recovery. If no self-hosted runner is
-available, the build remains queued or fails; it never silently moves compilation to a GitHub-hosted
-runner. The integration test matrix and its package-only Rust lanes still run on GitHub-hosted
-runners after the private images and shared Cloud test binaries are ready.
+The public dependency manifest job dispatches the private build and records its run ID, builder
+commit and manifest digest. Presentation tests can use the manifest as soon as it appears.
+**Re-run failed jobs** keeps that successful selection. The image waiter reuses the recorded run
+after verifying the source-specific test archive, images (including AI when built from source)
+and original manifest. If the selected private producer also failed, a public retry of a failed
+attempt requests only the failed private jobs once. A private retry already in progress is observed
+in place. Prior successful private jobs and their artifacts remain available under the same run ID.
+
+For Cloud PR validations, the receiver pins the PR head before starting its workflows.
+The shared library compiler and native test suites wait for the dependency manifest.
+Once it is published, those jobs can start while the application images are still building.
+If the manifest job fails, its integration workflow reports the original failure. CI cancels
+the remaining validation work for that PR revision, including its commercial and Rust lint
+jobs and their private build requests. The cleanup checks ownership and attempt numbers
+before cancelling jobs. The webhook and execution audit can finish reporting the result.
+
+Use **Re-run all jobs** on the public workflow if the selected artifacts expired, or if a cancelled
+public attempt owned a private build that still needs restarting. This resolves the source again
+and requests a fresh build and dependency manifest together. A failed API observation preserves
+the build for recovery. Interrupting the original waiter can cancel its owned build.
+Reruns observing a producer selected by an earlier public attempt leave that producer running.
+The integration test matrix and its package-only Rust lanes run on GitHub after the private images
+and shared Cloud test binaries are ready.
 
 The Worker lane selects `-p 'appflowy-worker*'` through Cargo so extracted Worker libraries keep
 their unit tests in the service-backed lane. The quoted package pattern also supports older Cloud
@@ -199,18 +219,34 @@ same Cloud SHA; the request rejects a moved branch and records the actual builde
 Automatic requests keep the builder on main. Manual runs on a CI branch have separate concurrency
 from automatic runs for the same Cloud PR; image request IDs and cleanup correlation stay intact.
 
-Automatic cleanup covers only `cloud_integration_ci.yaml` and its private laptop builds.
-The integration run title records the Cloud PR and parent run attempt. Closing or merging that PR,
-or cancelling its parent webhook, cancels the integration run and its image/test build. Cancelling the
-integration run also cancels its private build. Other workflows, including AppFlowy-Premium client
-CI, are outside this cleanup.
+A confirmed merge cancels the source PR's public receiver and suites, plus native pull-request
+checks and dispatchers in Cloud Premium and AppFlowy-CI. Native runs use GitHub's PR association
+or an unambiguous exact PR head. For private Cloud images, member-test compilers and native
+contracts, cleanup follows the public integration or commercial run ID and attempt. This can
+reclaim a queued child even if the public requester finished before its PR merged. Main pushes
+and PR-less manual runs can test the same commit and retain their independent work.
+When a newer push cancels an integration run, each of its contract jobs cancels the private
+contract run it started. The cleanup leaves contract runs alone until their PR merges.
+
+When a queued PR-open or PR-sync webhook obtains a runner, it checks the private source PR before
+dispatching any suites. If the PR has already merged, it skips the suites and PR notifications.
+Post-merge pushes continue to dispatch their own suites. Cloud integration and commercial runs
+for merges to one branch run one at a time: a newer merge replaces a run that is still waiting, and
+each run tests the branch head when it starts. A replaced merge's PR comment links a cancelled run.
+The webhook links requested workflows created after dispatch began and checks their source PR.
+Cloud integration also records the specific parent dispatch attempt. Missing or ambiguous links
+prevent approval. On a Cloud push attributed to a merged PR, the suites still run and the webhook
+skips the PR approval monitor. For PR requests the monitor uses the CI repository's read-only
+workflow token, polls unfinished children once a minute, and rechecks every latest attempt before
+reviewing the PR. API rate limits pause the whole monitor.
 
 Integration result notifications use `!cancelled()`: successful and failed runs report results,
 while cancelled runs release their PR concurrency slot without waiting for a notification runner.
 
-`cancel_obsolete_ci.yaml` checks every five minutes and after parent cancellations. For prompt PR-close
-cleanup, Cloud Premium sends `ci-pr-closed` with `source_repository=AppFlowy-IO/AppFlowy-Cloud-Premium`
-using `PUBLIC_REPO_TOKEN`. Cleanup uses `ADMIN_GITHUB_TOKEN` with Cloud Pull requests read and Actions
+`cancel_obsolete_ci.yaml` checks when this repository's main branch advances, every five minutes,
+and after parent cancellations. Main updates trigger a scan, and GitHub's verified PR state determines
+which runs qualify. Cloud Premium and Desktop Premium send `ci-pr-closed` with their source
+repository names using `PUBLIC_REPO_TOKEN`. Cleanup uses `ADMIN_GITHUB_TOKEN` with source PR read and Actions
 write on AppFlowy-CI and Cloud Premium, and executes only default-branch code. Post-merge branch
 builds and release publishing continue. Older integration dispatches without identity need manual
 cleanup; cleanup jobs can queue behind GitHub runner load.
@@ -232,7 +268,9 @@ ARM64 Rust/C/C++ compilers produce `x86_64-unknown-linux-gnu` binaries; only the
 check uses QEMU to list tests without executing their bodies. The 12 root test lanes download the
 private run's binary archive and execute their existing Rust test harnesses and filters without
 invoking a compiler. The archive includes helper executables, generated runtime files and shared
-libraries, and expires after one day.
+libraries, and expires after one day. Its executables carry no debug information, like those of
+the lanes that compile on their own runner: the test jobs print no backtraces, and line tables
+made the archive 3.4 GiB instead of 0.8 GiB for every lane to download and unpack.
 Compilation uses `/home/runner/work/AppFlowy-CI/AppFlowy-CI` inside Docker to match GitHub's checkout
 path. Consumers verify the source SHA, checkout path and Ubuntu 24.04 AMD64 runtime before use.
 Consumers select the exact source-named artifact from the recorded private build, then verify its
@@ -250,7 +288,7 @@ its test execution retains the default 50-minute deadline.
 Worker, Search and workspace-member lanes compile their different package selections as before.
 The configuration job also runs the source-owned AI web-search fixture tests when that test file
 exists; older Cloud revisions remain supported, while present fixture failures fail the job. The
-AI lane reads the fixture's opaque source URL and passes it to the strict citation assertions, so
+AI service lane reads the fixture's opaque source URL and passes it to the strict citation assertions, so
 an answer containing a guessed public URL cannot stand in for a successful tool response.
 
 Presentation contracts have separate package builds and an explicit ignored-test inventory, with
@@ -260,7 +298,7 @@ uses a published Service commit by default and rejects invalid overrides or miss
 ordinary package tests do not establish hosted Gateway or Billing coverage.
 See [Presentation CI coverage](docs/presentation-ci.md).
 
-The Search, Worker, Shared libraries and Directory self-host contracts lanes start a separate Redis
+The Search, Worker, service-backed Shared libraries and Directory self-host contracts lanes start a separate Redis
 on a random loopback port and export `APPFLOWY_TEST_REDIS_URL` only to tests. Application consumers use the Compose Redis,
 so they cannot drain admission-test streams and hide unexpected enqueueing. An always-run step
 removes this fixture, including failed jobs. Shared libraries also runs the MCP and generic Redis
@@ -305,26 +343,40 @@ The separate **Directory self-host contracts** runner compiles and runs the dire
 suite with `self-host-af`, requiring all 12 status tests including the exact admin-audit rollback
 case in its nonignored inventory. Moving that feature graph to its own runner keeps its compilation
 out of the Shared libraries budget without changing the hosted member-package selection, features
-or unfiltered test/doc-test coverage. Each feature graph runs once and owns a separate Cargo cache;
-these member binaries compile on their runner and do not use the root Cloud binary archive.
-The hosted Shared libraries lane has a separate 45-minute preparation step for its ordinary and
-ignored library inventories, required coverage checks, and a full-target `cargo test --no-run`.
-Its unfiltered Cargo execution (including doctests) has a separate 90-minute deadline and uses
-`--no-fail-fast`: a failing test binary does not hide the binaries and PostgreSQL/provider suites
-after it, and the lane still fails with the member run's exit status. One helper owns both
-phases' complete package selection, preserving Cargo feature unification. Only this lane
-overrides the default 50-minute execution limit and has a 145-minute overall job budget for
-preparation, execution, setup and cleanup. In job `124147400988`, cold preparation took about
-28 minutes and passing serial tests were still running when the combined step reached 50 minutes;
-this separation keeps that build cost out of the test deadline without reducing coverage.
-In [job 133885618169](https://github.com/AppFlowy-IO/AppFlowy-CI/actions/runs/44035005738/job/133885618169),
-Cloud `a448d2491` still reached the separate 50-minute execution limit while database-blob tests
-were progressing. Completed suites included 491 storage, 1,343 database and 744 page tests with
-no failures. The larger execution budget lets the remaining serial suites and doctests finish;
-it does not change individual test limits, selectors, ignored tests or other matrix lanes.
+or unfiltered test and doctest coverage.
+
+Four **Shared libraries** lanes execute the complete hosted member-package selection. The private
+Ubuntu compiler runs the source-dependent inventory checks, then records each native Cargo
+test executable with its package directory, runtime paths and test arguments. It uploads the
+executables and required runtime files as a private artifact for the exact Cloud and CI commits.
+The consumers verify the compiler, OS, architecture and absolute workspace path before execution.
+
+The original package routing assigns `database` and `collab-storage` to shard 1,
+`appflowy-cloud-pages` and `server-infra` to shard 2, `pdf-exporter` to shard 3, and all other
+packages to shard 4. The prebuilt PDF shard runs against its local fixtures and skips the Docker
+image downloads, admission Redis and Compose startup. Every executable runs serially in its package directory. A failing binary
+is reported after the remaining binaries have run. Shard 1 runs all Cargo doctests with the full
+package selection and live fixtures. It also runs the exact ignored PostgreSQL cases and the
+separately compiled provider tests. Checks that use local compilation retain their source-gated
+inventories and the original Cargo shard runner.
 Older Cloud revisions still run their full package suites without guards for missing features.
 The SQL fixtures use the job's PostgreSQL; MCP token fixtures use the isolated test Redis above.
 These native package tests use the same resolved Cloud SHA as that run's images and root tests.
+
+With shared member compilation enabled on CI `main`, the integration workflow dispatches one private member compiler alongside the
+image build. The request waits up to three minutes for GitHub to identify the compiler run by
+its request title, workflow, branch and commit. If verification fails, the four member shards
+stop before fixture setup. Each member shard downloads the SHA-specific artifact from the verified
+run and checks its digest. Other integration lanes can start as soon as their images are ready.
+Failed-job reruns reuse the original compiler run ID. If the compiler itself failed, rerun that
+private run before retrying the public shards, or rerun the full public workflow for a fresh
+compiler. Manual CI branches and custom image-builder refs use local member compilation.
+
+To validate the rollout, merge both workflows, then dispatch the public integration workflow on
+`main` with `image_workflow_ref=main` and `shared_member_tests=true` for a pinned Cloud commit.
+After that run passes all four member shards, set the AppFlowy-CI repository Actions variable
+`CLOUD_SHARED_MEMBER_TESTS` to `true`. Set it to `false` to restore local compilation for later
+automatic runs. Manual canaries can still opt in independently.
 
 Automatic repository dispatch uses this repository's default-branch workflow. A CI pull request
 must merge before its coverage changes apply to ordinary Cloud PR runs; it may merge before the
@@ -332,7 +384,11 @@ managed-user server changes because the new count guards are source-gated. Cloud
 branch name, which this workflow resolves once: verify the resolved source SHA matches the Cloud
 PR head when reviewing results. The CI workflow/tools SHA is the public run's `github.sha`.
 
-The integration matrix has 17 jobs, with `max-parallel: 15`. Actions displays each job's topic:
+The integration matrix allows up to 21 parallel jobs. When the pinned Cloud source and repository
+configuration support Ollama, its five consumers share one GitHub Actions concurrency group across
+PRs and runs. Each waits before runner allocation until the previous consumer finishes. GitHub
+holds up to 100 waiting jobs in the group. Other topics and runs using provider keys get
+independent groups. [GitHub Actions concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
 
 | Topic | Suites |
 | --- | --- |
@@ -343,9 +399,10 @@ The integration matrix has 17 jobs, with `max-parallel: 15`. Actions displays ea
 | Import and publishing | Document/Notion imports, page views and publishing |
 | Databases | Database tests and automation user cases, excluding the index test |
 | Realtime collaboration | Collab integration tests |
-| AI and authentication | AI, GoTrue, OIDC and user APIs |
+| AI and authentication | Cloud's AI API tests, GoTrue, OIDC and user APIs |
+| AI service | The `appflowy-ai` service package, when the stack's AI image was built from this Cloud source |
 | SQL persistence | SQL core, permissions, collab and workspace persistence |
-| Shared libraries | Workspace-member and extracted Cloud package tests |
+| Shared libraries 1 to 4 | Workspace-member and extracted Cloud package tests, split by package over four jobs with one package selection |
 | Directory self-host contracts | The `self-host-af` Directory status SQL suite, including admin-audit rollback |
 | Search | Database index and restore-search tests, root search integration tests, and the `appflowy-search` package |
 | Signup whitelist | Isolated GoTrue whitelist and system-configuration tests |
@@ -360,8 +417,21 @@ stack before the other search modules, while the Databases topic skips those fil
 indexing backlog. Auth enables both Authentik and OpenLDAP profiles and runs SCIM and LDAP serially.
 The standalone topic discovers generic non-`main` Cargo test targets, and the coverage gate requires a
 new target to be selected explicitly or by `test_targets: "*"`. Presentation acceptance requires
-`OWNED_TEST_TARGETS` in its dedicated job. The 15-runner ceiling still leaves
-room for workflow setup, coverage and cache-contract jobs.
+`OWNED_TEST_TARGETS` in its dedicated job.
+
+**AI and authentication** and **AI service** were one topic until #155 (December 2026). The
+`appflowy-ai` package started only after the root modules, about ten minutes into the 50-minute
+test deadline, and its failed tests are rerun up to twice. On 2026-12-04 the model server stalled
+during the package tests and the step ended at its deadline without a test report. On 2026-12-02
+five slow failing tests and their reruns had used 46 of the 50 minutes when the run was cancelled.
+Each topic has its own stack, runner and execution deadline. Time in the Ollama queue comes
+before that deadline.
+
+Each Ollama lane probes the configured chat model before setup, periodically during tests and
+before releasing the runner.
+Two consecutive chat timeouts on a resident model trigger a native Ollama request to unload
+that model when its active requests finish. The check reports recovery after a new chat
+completion succeeds. Cloud's normal model warm-up and the test command determine the lane result.
 
 The **Released clients** topic compiles its crate in the lane: it is a Cargo workspace of its own
 and is not in the shared test archive. It runs the test once per released desktop in its list
@@ -394,18 +464,35 @@ The laptop keeps registry downloads, Git dependencies and the complete Cargo `ta
 the dedicated `appflowy-premium-ci-integration-tests` BuildKit cache. It uses the machine's available
 CPU and memory without Docker resource quotas. Its cache survives runner jobs and laptop restarts.
 
+On main, `APPFLOWY_PRIVATE_CONTRACTS=enabled` forwards cache recovery, the selected permission
+shards and presentation acceptance to the private Cloud Premium runner pool. Each public job
+links to its exact private execution and propagates its result. Each execution gets an isolated
+Ubuntu guest and Docker daemon. The source resolver, image waits and coverage check run on GitHub.
+After a Cloud PR merges, its push runs up to two private cache or permission jobs at once.
+All selected shards still run. This leaves more runner capacity available for image builds
+when several merges land close together. Presentation is scheduled separately.
+Clearing the variable sends new contract executions to their GitHub-hosted paths.
+
 The separate **Cache and snapshot recovery** and **Permission contracts** jobs compile on
-GitHub-hosted runners. Older Cloud refs use one **Cache, snapshot and permission contracts (all)**
+GitHub-hosted runners with every core of the runner; neither they nor the presentation jobs set
+`CARGO_BUILD_JOBS`. Older Cloud refs use one **Cache, snapshot and permission contracts (all)**
 job. Each phase retains its own Cargo dependency snapshot, preserving the source runner's separate
 package feature graphs and existing test selections. The cache action can save completed dependency
 builds after an ordinary test failure, so a failed contract does not automatically discard that
 compilation work. It does not guarantee a save after cancellation, an abrupt timeout or runner loss,
 and no wall-clock speedup has been measured for this change.
 
+A Cloud ref can split the permission phase into owner shards (manifest schema 2, below). CI then
+runs **Permission contracts (1/N)** to **(N/N)** in place of one **Permission contracts** job. Each
+shard builds and runs only the owner packages the source assigns to it, with their own feature
+graphs, and receives its shard as `APPFLOWY_PERMISSION_OWNER_SHARD`. All shards restore the
+permission phase's one Cargo snapshot, and only the first shard saves it, so sharding does not
+multiply cache storage; the other shards still compile the dependencies that snapshot lacks.
+
 These phase caches keep the action's dependency-only cleanup: workspace crates and incremental
 build outputs are excluded, and no extra directories or binary archives are added. Distinct phase
 keys avoid parallel jobs competing to save one immutable cache entry. This permits reuse on later
-runs of each phase; it does not transfer compiled artifacts between the two jobs in the same run.
+runs of each phase; it does not transfer compiled artifacts between jobs in the same run.
 Dependency snapshots still consume GitHub cache storage and runner disk during restore. Cleaning
 the private build host does not clean these hosted-runner caches; review Actions cache usage
 separately and retain useful dependency snapshots when reclaiming disk space.
@@ -455,21 +542,26 @@ commercial reset suite do not use this final fixture check. Older Cloud refs wit
 remain supported.
 
 The Cloud integration workflow also runs the encoded-collab cache contracts and cache dashboard
-checks from the requested private Cloud ref. These jobs use disposable PostgreSQL, private Redis
-and S3 fixtures, and four Rust test threads. They start only after the selected image builder and
-shared test-binary gate succeeds, and are skipped when image construction is cancelled or fails, so
-they cannot keep a failed image request running. The Rust runner first builds the ordinary indexing
-library, then runs the selected cache and Worker tests.
-The dashboard job validates Prometheus queries and both CI Compose cache configurations.
+checks from the requested private Cloud ref. Once source and coverage verification succeed, the
+dashboard job validates Prometheus queries and both CI Compose cache configurations while the
+private images build. The selected cache contracts use disposable PostgreSQL, private Redis
+and S3 fixtures, and four Rust test threads. The Rust runner first builds the ordinary indexing
+library, then runs the selected cache and Worker tests. The final integration result includes both
+the source checks and the private image build.
 
-Cloud refs with `script/cache_test_phases.json` must advertise schema version 1 and exactly the
-`cache` and `permission` phases. CI runs them on separate runners with separate Cargo caches and
-a 180-minute cache budget. Two cold permission builds were still compiling before their first
-assertions at 180 minutes, so the permission phase has a 300-minute budget. The source runner
-owns each phase's selections and package feature graphs. Both matrix results feed the required
-`cache-contracts` result, and one failure does not cancel its sibling. Full-run completion within the bound still needs CI evidence.
+Cloud refs with `script/cache_test_phases.json` must advertise exactly the `cache` and
+`permission` phases, either as schema version 1 or as schema version 2 with an integer
+`permission_shards` from 2 to 8 and no other keys. CI runs the phases on separate runners with
+separate Cargo caches and a 180-minute cache budget. Two cold permission builds were still compiling
+before their first assertions at 180 minutes, so an unsharded permission phase has a 300-minute
+budget; each schema 2 permission shard builds only its owners and has 120 minutes. The source runner
+owns each phase's selections, its shard assignment and package feature graphs. The native contract
+plan keeps its diff-based phase selection and expands a selected sharded permission phase into one
+matrix entry per shard. All matrix results feed the required `cache-contracts` result, and one
+failure does not cancel its siblings. Full-run completion within the bound still needs CI evidence.
 Older refs without the manifest run their combined `all` gate once. An unsupported or incomplete
-manifest fails setup instead of skipping contracts or duplicating the full gate.
+manifest fails setup instead of skipping contracts or duplicating the full gate. CI revisions that
+predate schema 2 reject it, so this repository must accept schema 2 before a Cloud ref adopts it.
 
 Older Cloud refs with none of `script/test_encoded_cache.sh`,
 `script/test_encoded_cache_dashboard.py`, and `script/test_encoded_cache_compose.py` skip these

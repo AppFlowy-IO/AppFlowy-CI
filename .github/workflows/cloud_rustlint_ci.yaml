@@ -2,7 +2,7 @@ name: Cloud Rustlint CI
 run-name: >-
   [ci-v2 source=${{ github.event_name == 'pull_request' && github.repository || 'AppFlowy-IO/AppFlowy-Cloud-Premium' }}
   pr=${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'workflow_dispatch' && inputs.pr_number || (github.event.client_payload.event_type == 'pr_opened' || github.event.client_payload.event_type == 'pr_sync') && github.event.client_payload.pr_number || 'none' }}
-  parent=none]
+  parent=${{ github.event.client_payload.validation_sha && github.event.client_payload.parent_run_id && format('{0}-{1}', github.event.client_payload.parent_run_id, github.event.client_payload.parent_run_attempt) || 'none' }}]${{ github.event.client_payload.validation_sha && format(' [validation={0}]', github.event.client_payload.validation_sha) || '' }}
   ${{ github.workflow }}
 
 on:

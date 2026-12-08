@@ -161,6 +161,12 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
         # Every CI PR gets the same check, including documentation and Docker-only changes.
         self.assertNotIn("paths", trigger)
         self.assertNotIn("paths-ignore", trigger)
+        self.assertIn("ready_for_review", trigger["types"])
+        self.assertIn("converted_to_draft", trigger["types"])
+        job = self.workflows["workflow_checks.yaml"]["jobs"]["workflow-tests"]
+        for draft in (False, True):
+            self.assertEqual(evaluate_expression(job["if"], {"github": {"event": {
+                "pull_request": {"draft": draft}}}}), not draft)
 
     def test_desktop_suites_still_accept_source_events_and_manual_validation(self):
         for suite in ("rust", "flutter", "ios"):
@@ -176,6 +182,28 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
             "parent_run_id": "801", "parent_run_attempt": "2",
         })
         self.assertIn("parent=801-2]", title)
+
+    def test_cloud_dispatch_preserves_the_verified_revision_in_every_peer(self):
+        sha = "a" * 40
+        receiver = self.workflows["webhook_receiver.yaml"]["jobs"]["dispatch-workflows"]
+        parser = next(step for step in receiver["steps"] if step.get("id") == "parse")
+        self.assertIn("steps.source_pr.outputs.validation_sha ||", parser["env"]["PR_REF"])
+        names = ("backend", "frontend", "e2e", "cloud_docker", "rustlint", "integration", "commercial")
+        paths = ("cloud_backend_ci.yaml", "cloud_frontend_ci.yaml", "cloud_e2e_ci.yaml",
+                 "cloud_docker_ci.yaml", "cloud_rustlint_ci.yaml", "cloud_integration_ci.yaml",
+                 "cloud_commercial_integration_ci.yaml")
+        for name, workflow in zip(names, paths):
+            trigger = next(step for step in receiver["steps"] if f'"workflow_type": "{name}"'
+                           in step.get("with", {}).get("client-payload", ""))
+            args = json.loads(trigger["with"]["client-payload"])
+            self.assertEqual(args["validation_sha"], "${{ steps.source_pr.outputs.validation_sha }}")
+            self.assertEqual(args["pr_ref"], "${{ steps.parse.outputs.pr_ref }}")
+            self.assertIn("github.run_id", args["parent_run_id"])
+            self.assertIn("github.run_attempt", args["parent_run_attempt"])
+            title = self.assert_identity(workflow, CLOUD_REPO, 41, payload={
+                "event_type": "pr_sync", "pr_number": "41", "parent_run_id": "801",
+                "parent_run_attempt": "2", "validation_sha": sha, "pr_ref": sha})
+            self.assertIn(f"parent=801-2] [validation={sha}]", title)
 
     def test_receiver_titles_cover_both_sources_and_preserve_main_pushes(self):
         for source, action in ((DESKTOP_REPO, "private-repo-webhook"),
@@ -207,17 +235,88 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
             self.assertNotEqual(group(action, "pr_sync"), group(action, "push"))
             self.assertNotEqual(group(action, "pr_sync"), group(action, "pr_sync", "42"))
 
-    def test_cleanup_trigger_requires_a_merge_and_only_trusted_source_notifications(self):
+    def test_approval_skips_only_an_identified_cloud_post_merge_push(self):
+        workflow = self.workflows["webhook_receiver.yaml"]
+        job = workflow["jobs"]["auto-approve-pr"]
+
+        def enabled(**event):
+            return bool(evaluate_expression(job["if"], event_context(workflow, **event)))
+
+        for kind in ("pr_opened", "pr_sync", ""):
+            self.assertTrue(enabled(action="cloud-premium-webhook",
+                                    payload={"event_type": kind, "pr_number": 42}))
+        self.assertFalse(enabled(action="cloud-premium-webhook",
+                                 payload={"event_type": "push", "pr_number": 42}))
+        self.assertTrue(enabled(action="private-repo-webhook",
+                                payload={"event_type": "push", "pr_number": 42}))
+        self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["event_type"]["required"], "false")
+        self.assertTrue(enabled(event="workflow_dispatch", inputs={"pr_number": "42"}))
+        self.assertFalse(enabled(event="workflow_dispatch", inputs={}))
+        for job_name in ("dispatch-workflows", "create-pr-comment"):
+            self.assertNotIn("event_type", workflow["jobs"][job_name].get("if", ""))
+
+    def test_merged_queue_entry_skips_fanout_discovery_pr_comment_and_review(self):
+        workflow = self.workflows["webhook_receiver.yaml"]
+        jobs = workflow["jobs"]
+        dispatch = jobs["dispatch-workflows"]
+        steps = dispatch["steps"]
+        by_id = {step["id"]: step for step in steps if "id" in step}
+        gate = by_id["source_pr"]
+        self.assertEqual(steps[0]["with"]["ref"], "${{ github.event.repository.default_branch }}")
+        self.assertEqual(steps[1], gate)
+        self.assertEqual(gate["env"]["GH_TOKEN"], "${{ secrets.ADMIN_GITHUB_TOKEN }}")
+        for kind in ("pr_opened", "pr_sync", "push", ""):
+            for ctx in (event_context(workflow, payload={"event_type": kind, "pr_number": 42}),
+                        event_context(workflow, event="workflow_dispatch", inputs={"event_type": kind})):
+                self.assertEqual(evaluate_expression(gate["if"], ctx), kind in ("pr_opened", "pr_sync"))
+        for outputs, expected in (({"merged": "true"}, False), ({"skip": "true"}, False),
+                                  ({"merged": "false", "skip": "false"}, True), ({}, True)):
+            ctx = {"steps": {"source_pr": {"outputs": outputs}}}
+            parse = evaluate_expression(by_id["parse"]["if"], ctx)
+            self.assertEqual(parse, expected)
+            ctx["steps"]["parse"] = {"outcome": "success" if parse else "skipped", "outputs": {}}
+            self.assertEqual(evaluate_expression(by_id["get_run_urls"]["if"], ctx), parse)
+            if not parse:
+                triggers = [s for s in steps if "repository-dispatch@" in s.get("uses", "")]
+                self.assertTrue(triggers)
+                for trigger in triggers:
+                    self.assertFalse(evaluate_expression(trigger["if"], ctx), trigger["name"])
+        self.assertEqual(dispatch["outputs"]["pr_number"], "${{ steps.parse.outputs.pr_number }}")
+        self.assertEqual(jobs["create-pr-comment"]["if"], "needs.dispatch-workflows.outputs.pr_number")
+        self.assertIn("create-pr-comment", jobs["auto-approve-pr"]["needs"])
+        self.assertNotIn("always()", jobs["auto-approve-pr"]["if"])
+
+    def test_approval_reads_public_actions_with_the_repo_token(self):
+        jobs = self.workflows["webhook_receiver.yaml"]["jobs"]
+        self.assertEqual(jobs["auto-approve-pr"]["permissions"],
+                         {"actions": "read", "contents": "read"})
+        steps = jobs["auto-approve-pr"]["steps"]
+        self.assertEqual(steps[0]["with"]["ref"], "${{ github.event.repository.default_branch }}")
+        self.assertEqual(steps[0]["with"]["persist-credentials"], "false")
+        monitor = next(step for step in steps if "webhook_monitor.py" in step.get("run", ""))
+        self.assertEqual(monitor["env"]["GH_TOKEN"], "${{ github.token }}")
+        self.assertNotIn("ADMIN_GITHUB_TOKEN", str(monitor))
+        discover = next(step for step in jobs["dispatch-workflows"]["steps"]
+                        if step.get("id") == "get_run_urls")
+        self.assertEqual(discover["env"]["GH_TOKEN"], "${{ github.token }}")
+        actions = [step for step in jobs["dispatch-workflows"]["steps"]
+                   if "repository-dispatch@" in step.get("uses", "")]
+        self.assertTrue(actions)
+        self.assertTrue(all(step["with"]["token"] == "${{ secrets.ADMIN_GITHUB_TOKEN }}"
+                            for step in actions))
+
+    def test_cleanup_triggers_on_main_updates_and_only_trusted_source_notifications(self):
         workflow = self.workflows["cancel_obsolete_ci.yaml"]
-        self.assertEqual(workflow["on"]["pull_request_target"]["types"], ["closed"])
-        self.assertEqual(workflow["on"]["repository_dispatch"]["types"], ["ci-pr-closed"])
+        self.assertEqual(workflow["on"]["push"], {"branches": ["main"]})
+        self.assertNotIn("pull_request_target", workflow["on"])
+        self.assertNotIn("pull_request", workflow["on"])
+        self.assertEqual(workflow["on"]["repository_dispatch"]["types"], ["ci-pr-closed", "ci-pr-drafted"])
 
         def enabled(**event):
             return evaluate_expression(workflow["jobs"]["cancel"]["if"],
                                        event_context(workflow, **event))
 
-        self.assertTrue(enabled(event="pull_request_target", pull_request={"merged": True}))
-        self.assertFalse(enabled(event="pull_request_target", pull_request={"merged": False}))
+        self.assertTrue(enabled(event="push", ref="refs/heads/main"))
         for source in (DESKTOP_REPO, CLOUD_REPO):
             self.assertTrue(enabled(payload={"source_repository": source}))
         self.assertFalse(enabled(payload={"source_repository": "unrelated/repository"}))

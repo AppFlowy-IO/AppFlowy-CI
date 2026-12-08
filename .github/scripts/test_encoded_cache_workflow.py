@@ -4,11 +4,14 @@ import itertools
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
 
 import yaml
+
+import native_contract_plan as plan
 
 
 WORKFLOW = Path(__file__).resolve().parents[1] / "workflows/cloud_integration_ci.yaml"
@@ -19,6 +22,7 @@ SUITE_FILES = (
 )
 PHASE_MANIFEST = "script/cache_test_phases.json"
 SUPPORTED_PHASES = {"schema_version": 1, "phases": ["cache", "permission"]}
+SHARDED_PHASES = {"schema_version": 2, "phases": ["cache", "permission"], "permission_shards": 4}
 CACHE_JOBS = ("cache-contracts", "cache-observability")
 REPORTED_JOBS = (
     "image_source",
@@ -26,12 +30,29 @@ REPORTED_JOBS = (
     "verify_test_module_coverage",
     "image_build_gate",
     "test",
+    "published_images",
+    "presentation-contracts",
+    "presentation-acceptance",
     *CACHE_JOBS,
 )
 
 
 def step_by_id(job, step_id):
     return next(step for step in job["steps"] if step.get("id") == step_id)
+
+
+def evaluate(expression, matrix, private=False):
+    """Evaluate a job's `${{ }}` matrix expression with GitHub's operators and functions."""
+    source = re.fullmatch(r"\$\{\{(.*)\}\}", expression.strip(), re.DOTALL)[1]
+    source = source.replace("needs.verify_test_module_coverage.outputs.private_contracts", repr(str(private).lower()))
+    source = re.sub(r"\bmatrix\.(\w+)", r"matrix.get('\1')", source)
+    source = re.sub(r"!(?!=)", " not ", source.replace("&&", " and ").replace("||", " or "))
+    functions = {
+        "format": lambda template, *values: re.sub(
+            r"\{(\d+)\}", lambda match: str(values[int(match[1])]), template),
+        "startsWith": lambda text, prefix: str(text or "").lower().startswith(prefix.lower()),
+    }
+    return eval(source, {"__builtins__": {}}, {"matrix": matrix, **functions})
 
 
 def run_step(step, directory, **extra_env):
@@ -98,20 +119,35 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(outputs.get("enabled"), "false")
         self.assertEqual(json.loads(outputs["phases"]), ["all"])
+        self.assertEqual(outputs["permission_shards"], "0")
 
     def test_complete_suite_is_enabled(self):
         result, outputs = self.detect_suite(SUITE_FILES)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(outputs.get("enabled"), "true")
         self.assertEqual(json.loads(outputs["phases"]), ["all"])
+        self.assertEqual(outputs["permission_shards"], "0")
 
     def test_supported_source_phases_run_once_each(self):
         result, outputs = self.detect_suite(SUITE_FILES, json.dumps(SUPPORTED_PHASES))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(outputs.get("enabled"), "true")
         self.assertEqual(json.loads(outputs["phases"]), ["cache", "permission"])
+        self.assertEqual(outputs["permission_shards"], "0")
+
+    def test_schema_two_sources_declare_their_permission_shards(self):
+        for shards in range(2, 9):
+            with self.subTest(shards=shards):
+                result, outputs = self.detect_suite(
+                    SUITE_FILES, json.dumps({**SHARDED_PHASES, "permission_shards": shards}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(outputs.get("enabled"), "true")
+                self.assertEqual(json.loads(outputs["phases"]), ["cache", "permission"])
+                self.assertEqual(outputs["permission_shards"], str(shards))
 
     def test_incomplete_or_unsupported_phase_manifests_fail_closed(self):
+        without_shards = {key: value for key, value in SHARDED_PHASES.items()
+                          if key != "permission_shards"}
         manifests = (
             "{invalid json", "null", "[]", '"cache"', "{}",
             json.dumps({**SUPPORTED_PHASES, "schema_version": 2}),
@@ -124,6 +160,17 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
             json.dumps({**SUPPORTED_PHASES, "phases": ["permission", "cache"]}),
             json.dumps({**SUPPORTED_PHASES, "phases": ["cache", "permission", "unknown"]}),
             json.dumps({**SUPPORTED_PHASES, "unknown": True}),
+            # Schema 1 cannot declare shards, and schema 2 must declare from 2 to 8.
+            json.dumps({**SUPPORTED_PHASES, "permission_shards": 4}),
+            json.dumps(without_shards),
+            *(json.dumps({**SHARDED_PHASES, "permission_shards": shards})
+              for shards in (0, 1, 9, -4, True, 4.0, "4", None, [4])),
+            json.dumps({**SHARDED_PHASES, "schema_version": 2.0}),
+            json.dumps({**SHARDED_PHASES, "schema_version": 3}),
+            json.dumps({**SHARDED_PHASES, "phases": ["cache"]}),
+            json.dumps({**SHARDED_PHASES, "phases": ["permission", "cache"]}),
+            json.dumps({**SHARDED_PHASES, "phases": ["all", "cache", "permission"]}),
+            json.dumps({**SHARDED_PHASES, "unknown": True}),
         )
         for manifest in manifests:
             with self.subTest(manifest=manifest):
@@ -131,14 +178,16 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotEqual(outputs.get("enabled"), "true")
                 self.assertNotIn("phases", outputs)
+                self.assertNotIn("permission_shards", outputs)
 
     def test_phase_manifest_without_its_suite_fails_instead_of_skipping(self):
         for count in range(len(SUITE_FILES)):
             for files in itertools.combinations(SUITE_FILES, count):
-                with self.subTest(files=files):
-                    result, outputs = self.detect_suite(files, json.dumps(SUPPORTED_PHASES))
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertNotEqual(outputs.get("enabled"), "true")
+                for manifest in (SUPPORTED_PHASES, SHARDED_PHASES):
+                    with self.subTest(files=files, manifest=manifest):
+                        result, outputs = self.detect_suite(files, json.dumps(manifest))
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertNotEqual(outputs.get("enabled"), "true")
 
     def test_every_partial_suite_fails_instead_of_silently_skipping(self):
         for count in range(1, len(SUITE_FILES)):
@@ -157,9 +206,14 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
             "${{ steps.encoded_cache.outputs.enabled }}",
         )
         self.assertEqual(
-            verification["outputs"]["encoded_cache_phases"],
-            "${{ steps.encoded_cache.outputs.phases }}",
+            verification["outputs"]["encoded_cache_matrix"],
+            "${{ steps.plan.outputs.matrix }}",
         )
+        selection = step_by_id(verification, "plan")
+        self.assertEqual(selection["env"]["AVAILABLE_PHASES"],
+                         "${{ steps.encoded_cache.outputs.phases }}")
+        self.assertEqual(selection["env"]["PERMISSION_SHARDS"],
+                         "${{ steps.encoded_cache.outputs.permission_shards }}")
         private_checkout = next(
             step for step in verification["steps"]
             if step.get("with", {}).get("repository") == "AppFlowy-IO/AppFlowy-Cloud-Premium"
@@ -171,12 +225,13 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
                 if isinstance(dependencies, str):
                     dependencies = [dependencies]
                 self.assertIn("verify_test_module_coverage", dependencies)
-                self.assertIn("image_build_gate", dependencies)
                 self.assertIn(
                     "needs.verify_test_module_coverage.outputs.encoded_cache_available == 'true'",
                     job["if"],
                 )
-                self.assertIn("needs.image_build_gate.result == 'success'", job["if"])
+                self.assertEqual(set(dependencies), {"image_source", "verify_test_module_coverage"})
+                if name == "cache-contracts":
+                    self.assertIn("needs.verify_test_module_coverage.outputs.run_cache", job["if"])
                 checkout = next(
                     step for step in job["steps"]
                     if step.get("with", {}).get("repository")
@@ -188,7 +243,8 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
 
     def test_parallel_cache_contracts_keep_database_locale_and_test_runner(self):
         job = self.jobs["cache-contracts"]
-        self.assertEqual(job["services"]["postgres"]["image"], "pgvector/pgvector:pg15")
+        self.assertEqual(evaluate(job["services"]["postgres"]["image"], {}), "pgvector/pgvector:pg15")
+        self.assertEqual(evaluate(job["services"]["postgres"]["image"], {}, private=True), "")
         self.assertIn("5432:5432", job["services"]["postgres"]["ports"])
         self.assertEqual(str(job["env"]["APPFLOWY_CACHE_TEST_THREADS"]), "4")
         self.assertEqual(str(job["env"]["SQLX_OFFLINE"]).lower(), "true")
@@ -205,12 +261,12 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
 
     def test_matrix_requires_both_phases_without_cancelling_or_combining_their_work(self):
         job = self.jobs["cache-contracts"]
-        self.assertEqual(job["strategy"], {
-            "fail-fast": False,
-            "matrix": {"phase": "${{ fromJSON(needs.verify_test_module_coverage.outputs.encoded_cache_phases) }}"},
+        self.assertIs(job["strategy"]["fail-fast"], False)
+        self.assertEqual(job["strategy"]["matrix"], {
+            "include": "${{ fromJSON(needs.verify_test_module_coverage.outputs.encoded_cache_matrix) }}",
         })
-        self.assertEqual(job["timeout-minutes"], "${{ matrix.phase == 'permission' && 300 || 180 }}")
         self.assertEqual(job["env"]["APPFLOWY_CACHE_TEST_PHASE"], "${{ matrix.phase }}")
+        self.assertEqual(job["env"]["APPFLOWY_PERMISSION_OWNER_SHARD"], "${{ matrix.shard }}")
         self.assertNotIn("continue-on-error", job)
         self.assertTrue(all("continue-on-error" not in step for step in job["steps"]))
         cache = next(step for step in job["steps"]
@@ -224,6 +280,39 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
         self.assertEqual(self.aggregate({"cache-contracts": "failure"}), "failure")
         self.assertEqual(self.aggregate({"cache-contracts": "cancelled"}), "cancelled")
 
+    def test_each_planned_job_keeps_its_name_budget_shard_and_cache_writer(self):
+        job = self.jobs["cache-contracts"]
+        cache = next(step for step in job["steps"]
+                     if step.get("uses", "").startswith("Swatinem/rust-cache@"))
+        def planned(phases, shards):
+            return [dict(entry) for entry in plan.matrix_entries(phases, shards)]
+        expected = {
+            # (name, timeout minutes, saves the phase's Cargo snapshot)
+            (("phase", "cache"),): ("Cache and snapshot recovery", 180, True),
+            (("phase", "permission"),): ("Permission contracts", 300, True),
+            (("phase", "all"),): ("Cache, snapshot and permission contracts (all)", 180, True),
+        }
+        for index in range(1, 5):
+            expected[(("phase", "permission"), ("shard", f"{index}/4"))] = (
+                f"Permission contracts ({index}/4)", 120, index == 1)
+        entries = (planned(["cache", "permission"], 4) + planned(["cache", "permission"], 0)
+                   + planned(["all"], 0))
+        self.assertEqual({tuple(entry.items()) for entry in entries}, set(expected))
+        for entry in entries:
+            with self.subTest(entry=entry):
+                name, timeout, saves = expected[tuple(entry.items())]
+                self.assertEqual(evaluate(job["name"], entry), name)
+                self.assertEqual(evaluate(job["timeout-minutes"], entry), timeout)
+                self.assertEqual(evaluate(job["timeout-minutes"], entry, private=True), 360)
+                self.assertIs(evaluate(cache["with"]["save-if"], entry), saves)
+                self.assertEqual(evaluate(job["env"]["APPFLOWY_PERMISSION_OWNER_SHARD"], entry),
+                                 entry.get("shard"))
+        # Eight shards stay within the 120-minute budget and keep one cache writer.
+        eight = planned(["cache", "permission"], 8)[1:]
+        self.assertEqual([evaluate(cache["with"]["save-if"], entry) for entry in eight],
+                         [True] + [False] * 7)
+        self.assertEqual({evaluate(job["timeout-minutes"], entry) for entry in eight}, {120})
+
     def test_failed_contracts_can_preserve_dependencies_without_expanding_the_cache(self):
         job = self.jobs["cache-contracts"]
         cache = next(step for step in job["steps"]
@@ -234,12 +323,21 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
         keys = {inputs["key"].replace("${{ matrix.phase }}", phase)
                 for phase in ("cache", "permission", "all")}
         self.assertEqual(len(keys), 3, "each phase must retain its own immutable snapshot")
+        # Permission shards share their phase's one key; only the first shard saves it.
+        self.assertEqual(inputs["key"], "encoded-cache-parallel-ci-${{ matrix.phase }}")
+        self.assertEqual(inputs["save-if"], "${{ !matrix.shard || startsWith(matrix.shard, '1/') }}")
+        for name in job["env"]:
+            # rust-cache hashes CARGO*/RUST* variables into the key; a shard must not change it.
+            if name.startswith(("CARGO", "CC", "CFLAGS", "CXX", "CMAKE", "RUST")):
+                self.assertNotIn("matrix.shard", str(job["env"][name]))
         for option in ("cache-workspace-crates", "cache-all-crates"):
             self.assertEqual(str(inputs.get(option, False)).lower(), "false")
         self.assertNotIn("cache-directories", inputs)
         runner = next(step for step in job["steps"]
                       if "bash script/test_encoded_cache.sh" in step.get("run", ""))
-        self.assertNotIn("if", runner, "a dependency hit must not skip the contract runner")
+        self.assertEqual(runner["if"], "needs.verify_test_module_coverage.outputs.private_contracts != 'true'")
+        forwarded = next(step for step in job["steps"] if "request_native_contract.py" in step.get("run", ""))
+        self.assertEqual(forwarded["if"], "needs.verify_test_module_coverage.outputs.private_contracts == 'true'")
 
     def test_image_gate_requires_the_private_self_hosted_build(self):
         gate = self.jobs["image_build_gate"]
@@ -282,8 +380,9 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
         self.assertIn('"status": "${{ steps.result.outputs.status }}"', payload)
         self.assertNotIn("needs.test.result", payload)
 
-    def aggregate(self, overrides):
+    def aggregate(self, overrides, plan=None):
         needs = {job: {"result": "success"} for job in REPORTED_JOBS}
+        needs["verify_test_module_coverage"]["outputs"] = plan or {}
         for job, result in overrides.items():
             needs[job]["result"] = result
         step = step_by_id(self.jobs["notify-webhook"], "result")
@@ -292,14 +391,27 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return outputs.get("status")
 
-    def test_each_cache_failure_overrides_successful_integration_tests(self):
-        for job in CACHE_JOBS:
+    def test_selection_distinguishes_intended_and_unexpected_skips(self):
+        for job, capability, selection in (("cache-contracts", "encoded_cache_available", "run_cache"),
+                                           ("presentation-acceptance", "presentation_available", "run_presentation")):
+            for run, status in (("true", "failure"), ("false", "success")):
+                with self.subTest(job=job, run=run):
+                    self.assertEqual(self.aggregate({job: "skipped"}, {capability: "true", selection: run}), status)
+
+    def test_contract_failures_override_successful_integration_tests(self):
+        for job in (*CACHE_JOBS, "presentation-contracts"):
             with self.subTest(job=job):
                 self.assertEqual(self.aggregate({job: "failure"}), "failure")
 
     def test_private_build_failure_cannot_report_success_for_skipped_tests(self):
         self.assertEqual(self.aggregate({"build_self_hosted": "failure", "test": "skipped"}),
                          "failure")
+
+    def test_manifest_failure_survives_sibling_cancellations_and_skips(self):
+        for result in ("failure", "timed_out"):
+            with self.subTest(result=result):
+                self.assertEqual(self.aggregate({"published_images": result, "test": "skipped",
+                                                 "cache-contracts": "cancelled"}), "failure")
 
     def test_absent_legacy_suite_does_not_fail_successful_integration_tests(self):
         self.assertEqual(self.aggregate({job: "skipped" for job in CACHE_JOBS}), "success")

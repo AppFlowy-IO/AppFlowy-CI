@@ -1,19 +1,29 @@
 # syntax=docker/dockerfile:1
+# Supported build hosts: linux/amd64, linux/arm64
 ARG RUST_TOOLCHAIN=1.98.1
-# Rust, proc macros and build scripts execute natively on the ARM64 laptop.
+# Rust, proc macros and build scripts execute on the build host; the archive always targets AMD64.
 FROM --platform=$BUILDPLATFORM rust:${RUST_TOOLCHAIN}-bookworm AS compiler
-RUN test "$(dpkg --print-architecture)" = arm64 \
-    && dpkg --add-architecture amd64 \
-    && apt-get update \
+RUN set -eu; \
+    case "$(dpkg --print-architecture)" in \
+      amd64) compiler=g++ ;; \
+      arm64) dpkg --add-architecture amd64; compiler=g++-x86-64-linux-gnu ;; \
+      *) echo "Unsupported build host" >&2; exit 1 ;; \
+    esac; \
+    apt-get update \
     && apt-get install -y --no-install-recommends \
-        python3 clang libclang-dev lld protobuf-compiler pkg-config \
-        g++-x86-64-linux-gnu libssl-dev:arm64 libssl-dev:amd64 \
+        python3 clang libclang-dev lld protobuf-compiler pkg-config "$compiler" libssl-dev libssl-dev:amd64 \
     && rm -rf /var/lib/apt/lists/* \
     && rustup target add x86_64-unknown-linux-gnu \
     && ln -s /usr/bin/ld.lld /usr/local/bin/x86_64-linux-gnu-ld.lld
+# The test jobs run without backtraces, and the lanes that compile on their own runner already
+# build without debug information (CARGO_PROFILE_*_DEBUG in cloud_integration_ci.yaml). In the
+# shared archive, line tables were 60% of every test executable: the 22 executables made a
+# 3.4 GiB archive that the builder uploads and every lane downloads and unpacks.
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true \
     CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse \
     CARGO_INCREMENTAL=0 \
+    CARGO_PROFILE_DEV_DEBUG=0 \
+    CARGO_PROFILE_TEST_DEBUG=0 \
     SQLX_OFFLINE=true \
     PROTOC=/usr/bin/protoc \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \

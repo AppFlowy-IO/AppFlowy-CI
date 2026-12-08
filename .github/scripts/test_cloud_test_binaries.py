@@ -359,7 +359,10 @@ class SharedBuildWorkflowTest(unittest.TestCase):
         for result in ("failure", "skipped", "cancelled"):
             with self.subTest(result=result):
                 self.assertFalse(self.matrix_will_run(build_self_hosted=result))
-        self.assertEqual(jobs["test"]["needs"], ["image_source", "build_self_hosted"])
+                self.assertTrue(self.matrix_will_run(request_member_tests=result))
+        self.assertEqual(jobs["test"]["needs"], [
+            "image_source", "build_self_hosted", "published_images", "request_member_tests",
+        ])
         self.assertIn("needs.build_self_hosted.result == 'success'", jobs["test"]["if"])
         for removed in ("build_test_binaries", "build_cloud", "build_worker", "build_search", "build_mcp"):
             self.assertNotIn(removed, jobs)
@@ -371,9 +374,9 @@ class SharedBuildWorkflowTest(unittest.TestCase):
 
     def test_consumers_download_the_producers_source_specific_artifact(self):
         download = step("test", "Download shared Cloud test binaries")
-        images = step("test", "Download Docker Images")["with"]
-        self.assertEqual(download["env"]["PRIVATE_BUILD_RUN_ID"], images["run-id"])
-        self.assertEqual(download["env"]["GH_TOKEN"], images["github-token"])
+        images = step("test", "Download Docker Images")["env"]
+        self.assertEqual(download["env"]["PRIVATE_BUILD_RUN_ID"], images["PRIVATE_BUILD_RUN_ID"])
+        self.assertEqual(download["env"]["GH_TOKEN"], images["GH_TOKEN"])
         self.assertEqual(download["env"]["SOURCE_SHA"], "${{ needs.image_source.outputs.sha }}")
         self.assertEqual(download["timeout-minutes"], 35)
         self.assertIn("download_cloud_test_binaries.py", download["run"])

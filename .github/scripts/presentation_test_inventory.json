@@ -107,6 +107,32 @@
         "database": [
           "biz::presentation::tests::acceptance::template_reuse_skips_historical_results_without_layout_bindings"
         ]
+      },
+      {
+        "when_file": "src/biz/presentation/service.rs",
+        "when_contains": "request.narrative.take()",
+        "remove_database": [
+          "biz::presentation::tests::critical::narratives_used_by_jobs_or_saved_decks_cannot_be_deleted",
+          "biz::presentation::tests::critical::structural_narrative_accepts_supplemental_evidence_but_requires_native_revisions_and_citations"
+        ],
+        "database": [
+          "biz::presentation::tests::retired_narrative::a_narrative_pointer_changes_nothing_and_no_map_is_read",
+          "biz::presentation::tests::retired_narrative::a_map_named_by_a_new_job_is_not_its_dependency",
+          "biz::presentation::tests::retired_narrative::decks_generated_from_a_map_stay_as_saved_and_are_not_offered_again",
+          "biz::presentation::tests::retired_narrative::retries_name_one_operation_whatever_pointer_they_carry",
+          "biz::presentation::tests::retired_narrative::operations_accepted_with_a_pointer_replay_under_their_stored_identity",
+          "biz::presentation::tests::retired_narrative::results_of_an_earlier_prompt_contract_are_generated_again",
+          "biz::presentation::tests::retired_narrative::a_result_that_cannot_be_compared_with_the_current_prompt_is_not_offered",
+          "biz::presentation::tests::retired_narrative::many_map_planned_decks_do_not_hide_the_document_based_result",
+          "biz::presentation::tests::retired_narrative::a_pointer_that_cannot_be_read_does_not_stop_a_new_deck_from_the_documents",
+          "biz::presentation::tests::retired_narrative::a_map_of_a_page_closed_to_the_caller_is_neither_read_nor_checked",
+          "biz::presentation::tests::retired_narrative::a_deck_planned_from_a_map_is_regenerated_from_the_documents",
+          "biz::presentation::tests::retired_narrative::a_job_queued_with_a_pointer_before_the_upgrade_runs_from_the_documents",
+          "biz::presentation::tests::retired_narrative::the_session_keeps_its_map_and_a_map_planned_deck_still_lists_and_exports",
+          "biz::presentation::tests::retired_narrative::generate_and_reusable_accept_every_form_of_the_pointer_a_client_sends",
+          "biz::presentation::tests::passage_citations::passage_citations_survive_generation_storage_and_regeneration",
+          "biz::presentation::tests::passage_citations::a_deck_made_before_passages_cites_them_once_a_slide_or_its_story_is_regenerated"
+        ]
       }
     ]
   },
