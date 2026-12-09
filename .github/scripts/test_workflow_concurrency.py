@@ -21,6 +21,11 @@ def concurrency_group(workflow, *, payload=None, inputs=None, ref="refs/heads/ma
     return rendered.lower()
 
 
+def cancels_in_progress(workflow, **event):
+    policy = workflow["concurrency"]["cancel-in-progress"]
+    return render_expression(policy, event_context(workflow, **event)).lower() == "true"
+
+
 class ClientWorkflowConcurrencyTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -84,7 +89,10 @@ class ClientWorkflowConcurrencyTest(unittest.TestCase):
     def test_same_pr_still_cancels_superseded_commits(self):
         for name, workflow in self.workflows.items():
             with self.subTest(workflow=name):
-                self.assertTrue(workflow["concurrency"]["cancel-in-progress"])
+                self.assertTrue(cancels_in_progress(
+                    workflow, payload={"pr_number": "1329", "pr_ref": "old-sha"}))
+                self.assertTrue(cancels_in_progress(
+                    workflow, inputs={"pr_number": "1329", "pr_ref": "new-sha"}))
                 self.assertEqual(
                     concurrency_group(
                         workflow, payload={"pr_number": "1329", "pr_ref": "old-sha"},
@@ -167,11 +175,6 @@ class PostMergeConcurrencyTest(unittest.TestCase):
         cls.workflows = {name: yaml.safe_load((WORKFLOWS / name).read_text())
                          for name in ("cloud_integration_ci.yaml", "cloud_commercial_integration_ci.yaml")}
 
-    @staticmethod
-    def cancels_in_progress(workflow, **event):
-        policy = workflow["concurrency"]["cancel-in-progress"]
-        return render_expression(policy, event_context(workflow, **event)).lower() == "true"
-
     def test_merges_to_one_branch_share_a_group_that_lets_the_running_run_finish(self):
         for name, workflow in self.workflows.items():
             with self.subTest(workflow=name):
@@ -182,19 +185,65 @@ class PostMergeConcurrencyTest(unittest.TestCase):
                                  concurrency_group(workflow, payload=newer))
                 self.assertNotEqual(concurrency_group(workflow, payload=newer),
                                     concurrency_group(workflow, payload=release))
-                self.assertFalse(self.cancels_in_progress(workflow, payload=newer))
+                self.assertFalse(cancels_in_progress(workflow, payload=newer))
 
     def test_pull_request_and_manual_runs_still_cancel_superseded_runs(self):
         for name, workflow in self.workflows.items():
             with self.subTest(workflow=name):
                 for kind in ("pr_opened", "pr_sync"):
-                    self.assertTrue(self.cancels_in_progress(workflow, payload={
+                    self.assertTrue(cancels_in_progress(workflow, payload={
                         "event_type": kind, "pr_number": "1754", "pr_ref": "a" * 40}))
-                self.assertTrue(self.cancels_in_progress(workflow, event="workflow_dispatch", inputs={
+                self.assertTrue(cancels_in_progress(workflow, event="workflow_dispatch", inputs={
                     "pr_number": "1754", "pr_ref": "a" * 40}))
                 self.assertNotEqual(
                     concurrency_group(workflow, payload={"event_type": "pr_sync", "pr_number": "1752"}),
                     concurrency_group(workflow, payload={"event_type": "pr_sync", "pr_number": "1754"}))
+
+
+class DesktopPostMergeConcurrencyTest(unittest.TestCase):
+    """A Desktop push pins its commit, so the pushed branch selects the shared group."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.workflows = {name: yaml.safe_load((WORKFLOWS / name).read_text())
+                         for name in CLIENT_WORKFLOWS}
+
+    def test_merges_to_one_branch_share_a_group_that_lets_the_running_run_finish(self):
+        for name, workflow in self.workflows.items():
+            with self.subTest(workflow=name):
+                merge = {"event_type": "push", "pr_number": "", "pr_ref": "a" * 40, "push_branch": "main"}
+                newer = {**merge, "pr_ref": "b" * 40}
+                release = {**newer, "push_branch": "release/0.18"}
+                self.assertEqual(concurrency_group(workflow, payload=merge),
+                                 concurrency_group(workflow, payload=newer))
+                self.assertNotEqual(concurrency_group(workflow, payload=newer),
+                                    concurrency_group(workflow, payload=release))
+                self.assertFalse(cancels_in_progress(workflow, payload=newer))
+
+    def test_push_without_a_branch_keeps_the_group_of_its_commit(self):
+        # A branch whose trigger predates push_branch still sends only the pushed commit.
+        for name, workflow in self.workflows.items():
+            with self.subTest(workflow=name):
+                older = {"event_type": "push", "pr_number": "", "pr_ref": "a" * 40, "push_branch": ""}
+                newer = {**older, "pr_ref": "b" * 40}
+                self.assertNotEqual(concurrency_group(workflow, payload=older),
+                                    concurrency_group(workflow, payload=newer))
+                self.assertNotEqual(concurrency_group(workflow, payload=older),
+                                    concurrency_group(workflow, payload={**older, "push_branch": "main"}))
+
+    def test_pull_request_and_manual_runs_ignore_the_branch_and_cancel_superseded_runs(self):
+        for name, workflow in self.workflows.items():
+            with self.subTest(workflow=name):
+                for kind in ("pr_opened", "pr_sync"):
+                    request = {"event_type": kind, "pr_number": "1329", "pr_ref": "a" * 40}
+                    self.assertEqual(concurrency_group(workflow, payload=request),
+                                     concurrency_group(workflow, payload={**request, "push_branch": "main"}))
+                    self.assertTrue(cancels_in_progress(workflow, payload=request))
+                self.assertTrue(cancels_in_progress(workflow, event="workflow_dispatch", inputs={
+                    "pr_number": "1329", "pr_ref": "a" * 40}))
+                self.assertNotEqual(
+                    concurrency_group(workflow, payload={"event_type": "pr_sync", "pr_number": "1329"}),
+                    concurrency_group(workflow, payload={"event_type": "push", "push_branch": "main"}))
 
 
 class WorkflowChecksConcurrencyTest(unittest.TestCase):

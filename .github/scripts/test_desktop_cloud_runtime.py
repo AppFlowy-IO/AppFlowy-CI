@@ -806,6 +806,36 @@ class WorkflowWiringTest(unittest.TestCase):
             outputs = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
         return result, outputs
 
+    def test_receiver_forwards_only_a_plain_pushed_branch_to_the_desktop_suites(self):
+        steps = self.workflow("webhook_receiver")["jobs"]["dispatch-workflows"]["steps"]
+        parser = next(step for step in steps if step.get("id") == "parse")
+        self.assertEqual(parser["env"]["PUSH_BRANCH"], "${{ github.event.client_payload.push_branch }}")
+        cases = (
+            ("push", "main", "main"),
+            ("push", "release/0.18", "release/0.18"),
+            ("push", "", ""),
+            # The value is written into JSON payloads; it must not be able to add fields.
+            ("push", 'main", "pr_number": "1', ""),
+            ("push", "main\nworkflows=mobile", ""),
+            ("pr_sync", "main", ""),
+        )
+        for kind, branch, expected in cases:
+            with self.subTest(kind=kind, branch=branch):
+                result, outputs = self.parse_receiver(EVENT_TYPE=kind, PUSH_BRANCH=branch)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(outputs["push_branch"], expected)
+                self.assertEqual(outputs["workflows"], "flutter,rust")
+                for name in ("Trigger Flutter CI", "Trigger Rust CI", "Trigger iOS CI"):
+                    step = next(step for step in steps if step.get("name") == name)
+                    payload_text = step["with"]["client-payload"]
+                    for key, value in outputs.items():
+                        payload_text = payload_text.replace("${{ steps.parse.outputs." + key + " }}", value)
+                    payload = json.loads(payload_text)
+                    self.assertEqual(payload["push_branch"], expected)
+                    self.assertEqual(payload["pr_ref"], DESKTOP)
+                    # repository_dispatch accepts at most ten top-level payload properties.
+                    self.assertLessEqual(len(payload), 10)
+
     def test_receiver_defaults_to_registry_images(self):
         for action in ("private-repo-webhook", ""):
             with self.subTest(action=action):
