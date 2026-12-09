@@ -114,6 +114,7 @@ jobs:
           RECEIVER_RUN_ID: ${{ github.run_id }}
           CLOUD_SOURCE_SHA: ${{ github.event.client_payload.cloud_source_sha || inputs.cloud_source_sha }}
           CLOUD_IMAGE_RUN_ID: ${{ github.event.client_payload.cloud_image_run_id || inputs.cloud_image_run_id }}
+          PUSH_BRANCH: ${{ github.event.client_payload.push_branch }}
         run: |
           case "$EVENT_ACTION" in
             cloud-premium-webhook) SOURCE_REPO=AppFlowy-Cloud-Premium ;;
@@ -157,11 +158,18 @@ jobs:
             CLOUD_SOURCE_SHA=""
           fi
 
+          # A Desktop push names its branch so that merges to it share one concurrency group.
+          # The name is written into the child payloads, so accept only a plain branch name.
+          if [[ "$EVENT_TYPE" != push || ! "$PUSH_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            PUSH_BRANCH=""
+          fi
+
           {
             echo "source_repo=$SOURCE_REPO"
             echo "event_type=$EVENT_TYPE"
             echo "pr_number=$PR_NUMBER"
             echo "pr_ref=$PR_REF"
+            echo "push_branch=$PUSH_BRANCH"
             echo "workflows=$WORKFLOWS"
             echo "cloud_source_sha=$CLOUD_SOURCE_SHA"
             echo "cloud_image_run_id=$CLOUD_IMAGE_RUN_ID"
@@ -191,6 +199,7 @@ jobs:
               "pr_number": "${{ steps.parse.outputs.pr_number }}",
               "pr_ref": "${{ steps.parse.outputs.pr_ref }}",
               "event_type": "${{ steps.parse.outputs.event_type }}",
+              "push_branch": "${{ steps.parse.outputs.push_branch }}",
               "execution_id": "${{ steps.parse.outputs.execution_id }}",
               "cloud_source_sha": "${{ steps.parse.outputs.cloud_source_sha }}",
               "cloud_image_run_id": "${{ steps.parse.outputs.cloud_image_run_id }}",
@@ -208,6 +217,7 @@ jobs:
               "pr_number": "${{ steps.parse.outputs.pr_number }}",
               "pr_ref": "${{ steps.parse.outputs.pr_ref }}",
               "event_type": "${{ steps.parse.outputs.event_type }}",
+              "push_branch": "${{ steps.parse.outputs.push_branch }}",
               "execution_id": "${{ steps.parse.outputs.execution_id }}",
               "cloud_source_sha": "${{ steps.parse.outputs.cloud_source_sha }}",
               "cloud_image_run_id": "${{ steps.parse.outputs.cloud_image_run_id }}",
@@ -240,6 +250,7 @@ jobs:
               "pr_number": "${{ steps.parse.outputs.pr_number }}",
               "pr_ref": "${{ steps.parse.outputs.pr_ref }}",
               "event_type": "${{ steps.parse.outputs.event_type }}",
+              "push_branch": "${{ steps.parse.outputs.push_branch }}",
               "execution_id": "${{ steps.parse.outputs.execution_id }}",
               "workflow_type": "ios"
             }
