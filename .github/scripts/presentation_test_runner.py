@@ -142,8 +142,9 @@ def policy_for_source(package, binaries):
             raise RuntimeError("Inconsistent source inventory across package binaries")
         if enabled and all(enabled):
             policy["database"] = [name for name in policy["database"]
-                                  if name not in update["remove_database"]]
-            policy["database"].extend(update["database"])
+                                  if name not in update.get("remove_database", [])]
+            policy["database"].extend(update.get("database", []))
+            policy["external"].extend(update.get("external", []))
     return policy
 
 
@@ -201,7 +202,7 @@ def run_contracts(package, binaries, run, environment):
     for name in policy["acceptance"]:
         print(f"OWNED BY REQUIRED Presentation acceptance lane: {name}")
     for name in policy["external"]:
-        print(f"NOT RUN (requires paid image provider and explicit opt-in): {name}")
+        print(f"NOT RUN (requires an external model endpoint): {name}")
 
 
 def main():

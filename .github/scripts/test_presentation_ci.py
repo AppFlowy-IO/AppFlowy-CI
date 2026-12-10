@@ -63,6 +63,20 @@ class CoverageGuardsTest(unittest.TestCase):
                                          len(current["database"]), required=current["database"])
             self.assertEqual(runner.POLICIES[package], original)
 
+    def test_admin_model_probe_belongs_to_the_ollama_runner_on_sources_that_ship_it(self):
+        name = "api::models::probe::tests::ollama_chat_with_admin_defaults"
+        with tempfile.TemporaryDirectory() as directory:
+            owner = Path(directory)
+            binaries = [runner.Binary(owner / "appflowy_ai", owner)]
+            baseline = runner.policy_for_source("appflowy-ai", binaries)
+            self.assertNotIn(name, baseline["external"])
+            probe = owner / "src/api/models/probe.rs"
+            probe.parent.mkdir(parents=True)
+            probe.touch()
+            current = runner.policy_for_source("appflowy-ai", binaries)
+            self.assertEqual(current["external"], baseline["external"] + [name])
+            self.assertEqual(current["database"], baseline["database"])
+
     def test_production_source_selects_required_followup_contracts_without_mutating_baseline(self):
         with tempfile.TemporaryDirectory() as directory:
             owner = Path(directory)
