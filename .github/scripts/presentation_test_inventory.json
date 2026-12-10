@@ -211,6 +211,12 @@
           "tool::update_user_instructions::component_tests::queued_merge_retries_on_top_of_a_newer_pending_value",
           "tool::update_user_instructions::component_tests::stale_flusher_after_new_ack_cannot_restore_old_instructions"
         ]
+      },
+      {
+        "when_file": "src/api/models/probe.rs",
+        "external": [
+          "api::models::probe::tests::ollama_chat_with_admin_defaults"
+        ]
       }
     ]
   },

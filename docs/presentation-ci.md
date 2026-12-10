@@ -50,6 +50,11 @@ enqueue, stale flushers, direct profile edits and clears, legacy payload migrati
 ordering, row-lock revision ordering, explicit versus omitted profile fields, and preserving
 the member's account name on the first AI edit.
 
+Sources with `src/api/models/probe.rs` also require the ignored
+`api::models::probe::tests::ollama_chat_with_admin_defaults` case to be present.
+Cloud's Ollama model tests workflow runs it against the configured live model through
+`script/ollama_tests.sh`. The presentation job reports it as an external model case.
+
 The presentation admin/paywall/metrics follow-up raises Cloud-AI's database inventory to 77
 (118 total before the instruction and layout follow-ups). Its production `read_policy.rs` module selects
 the updated inventory: seven added contracts and the renamed admin workspace-identity contract.
