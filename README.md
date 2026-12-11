@@ -341,11 +341,11 @@ host-side tests load `.env` with, keeps its first. No later step may touch `.env
 starts. `docker-compose-ci.yml` gives Worker 21 connections (16 plus the engine's 4-connection
 pool and its control connection) and 10 runs per automation per minute, which this workflow does
 not override.
-The separate **Directory self-host contracts** runner compiles and runs the directory status
-suite with `self-host-af`, requiring all 12 status tests including the exact admin-audit rollback
-case in its nonignored inventory. Moving that feature graph to its own runner keeps its compilation
-out of the Shared libraries budget without changing the hosted member-package selection, features
-or unfiltered test and doctest coverage.
+The **Directory self-host contracts** runner builds the directory library with `self-host-af`.
+It runs the directory status suite, including all 12 status tests and the admin-audit rollback
+case. Cloud revisions that implement SAML identity linking also run every `saml_link::tests::`
+case. When the membership-scope suite exists, its two contention tests must appear in the
+nonignored inventory. The hosted member-package lanes continue to run the full library.
 
 Four **Shared libraries** lanes execute the complete hosted member-package selection. The private
 Ubuntu compiler runs the source-dependent inventory checks, then records each native Cargo
@@ -405,7 +405,7 @@ independent groups. [GitHub Actions concurrency](https://docs.github.com/en/acti
 | AI service | The `appflowy-ai` service package, when the stack's AI image was built from this Cloud source |
 | SQL persistence | SQL core, permissions, collab and workspace persistence |
 | Shared libraries 1 to 4 | Workspace-member and extracted Cloud package tests, split by package over four jobs with one package selection |
-| Directory self-host contracts | The `self-host-af` Directory status SQL suite, including admin-audit rollback |
+| Directory self-host contracts | Directory status and SCIM–SAML identity linking with `self-host-af`, including admin-audit rollback and membership contention |
 | Search | Database index and restore-search tests, root search integration tests, and the `appflowy-search` package |
 | Signup whitelist | Isolated GoTrue whitelist and system-configuration tests |
 | Auth | SCIM tests with Authentik and LDAP tests with OpenLDAP |

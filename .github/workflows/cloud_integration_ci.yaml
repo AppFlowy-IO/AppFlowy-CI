@@ -1491,14 +1491,25 @@ jobs:
                 --features self-host-af --lib)
               self_host_inventory=$(mktemp -d)
               trap 'rm -rf "$self_host_inventory"' EXIT
-              "${self_host_directory[@]}" 'biz::directory::status::tests::' \
-                -- --list > "$self_host_inventory/all"
-              "${self_host_directory[@]}" 'biz::directory::status::tests::' \
-                -- --ignored --list > "$self_host_inventory/ignored"
+              # libtest accepts multiple filters after --. Use the same filters
+              # for inventory, ignored checks and execution.
+              directory_filters=('biz::directory::status::tests::')
+              saml_module=libs/appflowy-cloud-directory/src/biz/directory/saml_link
+              if [[ -f "$saml_module.rs" ]]; then
+                directory_filters+=('saml_link::tests::')
+              fi
+              "${self_host_directory[@]}" -- "${directory_filters[@]}" --list > "$self_host_inventory/all"
+              "${self_host_directory[@]}" -- "${directory_filters[@]}" --ignored --list > "$self_host_inventory/ignored"
               require_tests 'biz::directory::status::tests::' 12 "$self_host_inventory"
               require_tests 'biz::directory::status::tests::retry_audits_the_admin_and_rolls_back_when_required_audit_fails' 1 "$self_host_inventory"
+              if [[ -f "$saml_module.rs" ]]; then
+                require_tests 'biz::directory::saml_link::tests::' 1 "$self_host_inventory"
+                if [[ -f "$saml_module/tests/membership_scope.rs" ]]; then
+                  require_tests 'biz::directory::saml_link::tests::membership_scope::' 2 "$self_host_inventory"
+                fi
+              fi
               RUST_LOG="info" DISABLE_CI_TEST_LOG="true" "${self_host_directory[@]}" \
-                'biz::directory::status::tests::' -- --test-threads=1
+                -- "${directory_filters[@]}" --test-threads=1
             else
               echo "==> Older Cloud source: no self-host directory status contract"
             fi
