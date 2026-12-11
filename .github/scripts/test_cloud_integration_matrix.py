@@ -289,7 +289,7 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
   def run_member_packages(self, *, contracts=("scim", "mcp"), counts=None,
                           ignored=(), execution_exit=0, self_host_count=12,
                           self_host_audit=True, self_host_ignored=False,
-                          self_host_execution_exit=0,
+                          self_host_execution_exit=0, self_host_saml=(), self_host_saml_ignored=(),
                           service="appflowy_cloud_member_packages"):
     prefixes = {
       "scim": "api::scim::tests::",
@@ -309,6 +309,8 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
       for contract, relative in {
         "scim": "libs/appflowy-cloud-directory/src/api/scim/user_attributes.rs",
         "mcp": "libs/appflowy-mcp-core/src/workspace_token.rs",
+        "saml": "libs/appflowy-cloud-directory/src/biz/directory/saml_link.rs",
+        "saml_scope": "libs/appflowy-cloud-directory/src/biz/directory/saml_link/tests/membership_scope.rs",
         "automation_feed": "libs/automation-feed/Cargo.toml",
         "automation_engine": "libs/automation-engine/Cargo.toml",
         "openapi": "libs/appflowy-openapi/Cargo.toml",
@@ -330,11 +332,13 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
       ]
       if self_host_audit:
         self_host_names.append(SELF_HOST_STATUS_AUDIT)
+      self_host_names.extend(self_host_saml)
       (project / "self-host-tests").write_text("".join(
         f"{name}: test\n" for name in self_host_names
       ))
       (project / "self-host-ignored-tests").write_text(
-        f"{SELF_HOST_STATUS_AUDIT}: test\n" if self_host_ignored else ""
+        (f"{SELF_HOST_STATUS_AUDIT}: test\n" if self_host_ignored else "") +
+        "".join(f"{name}: test\n" for name in self_host_saml_ignored)
       )
       run = render_run_tests(self.lane(service))
       if service == "appflowy_cloud_member_packages":
@@ -421,10 +425,34 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     self.assertIn("12 selected, 0 ignored", result.stdout)
     self.assertIn(f"{SELF_HOST_STATUS_AUDIT}: 1 selected, 0 ignored", result.stdout)
     self_host = ["test", "--locked", "-p", "appflowy-cloud-directory",
-                 "--features", "self-host-af", "--lib", "biz::directory::status::tests::"]
-    self.assertEqual(commands[0], self_host + ["--", "--list"])
-    self.assertEqual(commands[1], self_host + ["--", "--ignored", "--list"])
-    self.assertEqual(commands[2], self_host + ["--", "--test-threads=1"])
+                 "--features", "self-host-af", "--lib", "--", "biz::directory::status::tests::"]
+    self.assertEqual(commands[0], self_host + ["--list"])
+    self.assertEqual(commands[1], self_host + ["--ignored", "--list"])
+    self.assertEqual(commands[2], self_host + ["--test-threads=1"])
+
+  def test_self_host_saml_filters_and_guards_follow_the_checked_out_cloud_source(self):
+    saml = "biz::directory::saml_link::tests::"
+    base_case = saml + "trust_configuration"
+    new_cases = tuple(saml + "membership_scope::" + name for name in ("seat_wait", "mixed_memberships"))
+    for contracts, cases, ignored, success in [
+      (("scim", "saml"), (base_case,), (), True),
+      (("scim", "saml"), (), (), False),
+      (("scim", "saml", "saml_scope"), (base_case, *new_cases), (), True),
+      (("scim", "saml", "saml_scope"), (base_case, new_cases[0]), (), False),
+      (("scim", "saml", "saml_scope"), (base_case, *new_cases), (new_cases[0],), False),
+    ]:
+      with self.subTest(contracts=contracts, cases=cases, ignored=ignored):
+        result, commands = self.run_member_packages(
+          contracts=contracts, self_host_saml=cases, self_host_saml_ignored=ignored,
+          service="appflowy_cloud_directory_self_host")
+        self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+        self.assertEqual(len(commands), 3 if success else 2)
+        for command in commands:
+          filters = command.index("--") + 1
+          self.assertEqual(command[filters:filters + 2],
+                           ["biz::directory::status::tests::", "saml_link::tests::"])
+        if not success:
+          self.assertIn("::error::Required SCIM/MCP regression coverage", result.stdout)
 
   def test_managed_user_guards_allow_old_sources_and_independent_features(self):
     for contracts, counts in [
