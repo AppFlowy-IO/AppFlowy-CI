@@ -217,6 +217,15 @@
         "external": [
           "api::models::probe::tests::ollama_chat_with_admin_defaults"
         ]
+      },
+      {
+        "when_file": "src/api/providers/remove_tests.rs",
+        "remove_database": [
+          "db::provider_config::tests::deletion_persists_connection_and_credential_tombstones"
+        ],
+        "database": [
+          "db::provider_config::tests::deletion_removes_the_connection_and_its_credentials"
+        ]
       }
     ]
   },
