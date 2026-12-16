@@ -261,7 +261,7 @@ jobs:
               apt_install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
               # Shards also install these; download them so the shared artifact covers every shard.
               # The seed only saves time: a failure here must not fail the job every shard needs.
-              apt_fetch install -y --download-only network-manager postgresql-client xvfb xauth \
+              apt_fetch install -y --download-only network-manager postgresql-client xvfb xauth meson \
                 || echo "::warning::Could not add the shard-only packages to the shared Ubuntu packages"
               ;;
             Windows)
@@ -1422,6 +1422,9 @@ jobs:
           apt_install build-essential libsqlite3-dev libssl-dev clang cmake ninja-build pkg-config libgtk-3-dev libcurl4-openssl-dev libepoxy-dev
           apt_install keybinder-3.0 libnotify-dev libwayland-cursor0 libwayland-client0 libwayland-egl1 unzip liblzma-dev network-manager
           apt_install libmpv-dev mpv libasound2-dev
+          if grep -Fq 'desktop/document/document_media_test_runner.dart' "appflowy_flutter/integration_test/desktop_runner_${{ matrix.test_number }}.dart"; then
+            apt_install meson
+          fi
           # Install GStreamer for audioplayers_linux
           # Install libunwind-dev first to resolve dependency issues
           apt_install libunwind-dev
@@ -1468,6 +1471,23 @@ jobs:
           echo "APPFLOWY_PDFIUM_MODULE_PATH=$PDFIUM_DIR/lib/libpdfium.so" >> "$GITHUB_ENV"
           ls -lh "$PDFIUM_DIR/lib/libpdfium.so"
         shell: bash
+
+      - name: Build fixed libmpv for media integration tests
+        timeout-minutes: 10
+        working-directory: frontend/appflowy_flutter
+        shell: bash
+        run: |
+          set -euo pipefail
+          TEST_FILE="integration_test/desktop_runner_${{ matrix.test_number }}.dart"
+          if ! grep -Fq 'desktop/document/document_media_test_runner.dart' "$TEST_FILE"; then
+            exit 0
+          fi
+          MEDIA_RUNTIME="$RUNNER_TEMP/linux-media-runtime"
+          python3 "$GITHUB_WORKSPACE/.desktop-ci-tools/.github/scripts/prepare_linux_mpv.py" \
+            --directory "$MEDIA_RUNTIME"
+          # Regenerate cached pkg-config results so the app bundles this build.
+          rm -f build/linux/x64/debug/CMakeCache.txt
+          echo "PKG_CONFIG_PATH=$MEDIA_RUNTIME/install/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
 
       - name: Run Flutter integration tests
         # Leave time inside the 60-minute job limit to upload partial results.
@@ -1522,6 +1542,27 @@ jobs:
 
           exit $TEST_EXIT
 
+      - name: Verify bundled media runtime
+        if: always()
+        timeout-minutes: 1
+        working-directory: frontend/appflowy_flutter
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          manifest = Path(os.environ["RUNNER_TEMP"]) / "linux-media-runtime/manifest.json"
+          if manifest.exists():
+              result = json.loads(manifest.read_text())
+              library = Path("build/linux/x64/debug/bundle/lib/libmpv.so.2")
+              digest = hashlib.sha256(library.read_bytes()).hexdigest()
+              assert digest == result["library_sha256"], "The app bundled a different libmpv"
+              assert library.samefile(library.with_name("libmpv.so")), "The libmpv aliases differ"
+              result.update(bundled_library=str(library), bundled_library_sha256=digest)
+              manifest.write_text(json.dumps(result, indent=2) + "\n")
+              print(json.dumps(result))
+          PY
+
       - name: Upload desktop test output
         if: always()
         timeout-minutes: 3
@@ -1531,6 +1572,8 @@ jobs:
           path: |
             /tmp/test_output.txt
             /tmp/desktop-test-events.jsonl
+            ${{ runner.temp }}/linux-media-runtime/build.log
+            ${{ runner.temp }}/linux-media-runtime/manifest.json
           if-no-files-found: warn
           retention-days: 7
 
