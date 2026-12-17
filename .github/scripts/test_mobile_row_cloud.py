@@ -156,10 +156,10 @@ class MobileCloudWorkflowTest(unittest.TestCase):
         self.assertIn("steps.local-mobile-tests.outcome == 'success'", discovery["if"])
         tools = self.step("Checkout workflow tools")
         self.assertLess(self.steps.index(tools), self.steps.index(self.step("Fetch private Cargo dependencies")))
-        self.assertIn("steps.cloud-discovery.outputs.enabled == 'true'", self.step("Checkout Cloud fixture")["if"])
+        self.assertIn("steps.cloud-discovery.outputs.enabled == 'true'", self.step("Prepare Cloud fixture")["if"])
         previous = tools
         for name in (
-            "Checkout Cloud fixture", "Prepare private Cloud and simulator configuration",
+            "Prepare Cloud fixture", "Prepare private Cloud and simulator configuration",
             "Setup Docker on macOS", "Log in to Docker Hub", "Start the verified exact Cloud runtime",
             "Start job-owned Cloud services",
             "Wait for Cloud readiness", "Run Cloud row-page tests on iOS",
@@ -289,8 +289,8 @@ class MobileCloudWorkflowTest(unittest.TestCase):
         self.assertEqual(exact["with"]["desktop-ref"],
                          "${{ inputs.pr_ref }}")
         self.assertEqual(exact["with"]["cloud-path"], ".mobile-cloud")
-        self.assertEqual(self.step("Checkout Cloud fixture")["with"]["ref"],
-                         "${{ inputs.cloud_source_sha || 'main' }}")
+        self.assertEqual(self.step("Prepare Cloud fixture")["with"]["cloud-source-sha"],
+                         "${{ inputs.cloud_source_sha }}")
         self.assertEqual(self.step("Checkout workflow tools")["with"]["ref"], "${{ job.workflow_sha }}")
         self.assertIn("steps.exact-cloud.outcome == 'success'",
                       self.step("Start job-owned Cloud services")["if"])
@@ -306,6 +306,7 @@ class MobileCloudWorkflowTest(unittest.TestCase):
                 prefix = ('docker() { echo "docker $*" >> "$CALLS"; }\n'
                           'python3() { echo "python3 $*" >> "$CALLS"; }\n'
                           'git() { echo "fixture-sha"; }\n')
+                (root / "fixture-revision").write_text("bundled-sha\n")
                 result = subprocess.run(
                     ["bash", "-e", "-o", "pipefail", "-c", prefix + script], cwd=root,
                     env={**os.environ, "EXACT_CLOUD_ENABLED": enabled,
@@ -318,6 +319,8 @@ class MobileCloudWorkflowTest(unittest.TestCase):
                     self.assertFalse(calls.exists())
                     continue
                 self.assertEqual(result.returncode, 0, result.stderr)
+                revision = (root / "mobile-row-cloud-compose-revision.txt").read_text().strip()
+                self.assertEqual(revision, "fixture-sha" if enabled == "true" else "bundled-sha")
                 commands = calls.read_text().splitlines()
                 expected = ["docker compose -f docker-compose-ci.yml images --format json"]
                 if enabled == "false":
@@ -453,7 +456,7 @@ class MobileCloudWorkflowTest(unittest.TestCase):
 
     def test_checkouts_cannot_clean_away_each_other(self):
         desktop = self.step("Checkout private repository")
-        for name in ("Checkout workflow tools", "Checkout Cloud fixture"):
+        for name in ("Checkout workflow tools", "Prepare Cloud fixture"):
             checkout = self.step(name)
             self.assertLess(self.steps.index(desktop), self.steps.index(checkout))
             self.assertTrue(checkout["with"]["path"].startswith(".mobile-"))

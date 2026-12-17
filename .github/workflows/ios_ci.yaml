@@ -27,8 +27,12 @@ on:
         required: false
         type: string
     secrets:
-      CLOUD_READ_TOKEN:
+      CLIENT_READ_TOKEN:
+        description: Read-only access to AppFlowy-Client for Cargo
         required: true
+      CLOUD_READ_TOKEN:
+        description: Separate credential for manual source and image verification
+        required: false
       CI_OPENAI_API_KEY:
         required: true
       DOCKER_HUB_USERNAME:
@@ -45,6 +49,9 @@ env:
 
 jobs:
   integration-tests:
+    permissions:
+      contents: read
+      packages: read
     if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private
     name: Mobile integration tests (runner ${{ matrix.test_number }})
     # Cold Intel native/Xcode compilation needs provisioning time outside the
@@ -143,9 +150,9 @@ jobs:
       - name: Fetch private Cargo dependencies
         working-directory: frontend/rust-lib
         env:
-          CARGO_GIT_TOKEN: ${{ secrets.CLOUD_READ_TOKEN }}
+          CARGO_GIT_TOKEN: ${{ secrets.CLIENT_READ_TOKEN }}
         run: |
-          python3 -I -B "$GITHUB_WORKSPACE/.mobile-ci-tools/.github/scripts/with_private_cargo_auth.py" cargo fetch
+          python3 -I -B "$GITHUB_WORKSPACE/.mobile-ci-tools/.github/scripts/with_private_cargo_auth.py" cargo fetch --locked
 
       - name: Build AppFlowy
         working-directory: frontend
@@ -255,16 +262,14 @@ jobs:
             echo "Cloud row-page coverage is not applicable to this older Desktop revision: its focused mobile runner is absent. The existing local runner still ran." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Checkout Cloud fixture
+      - name: Prepare Cloud fixture
         if: "!cancelled() && matrix.test_number == 4 && steps.cloud-discovery.outputs.enabled == 'true' && steps.cloud-tools.outcome == 'success'"
         id: cloud-fixture
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: ./.mobile-ci-tools/.github/actions/desktop-cloud-fixture
         with:
-          repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          ref: ${{ inputs.cloud_source_sha || 'main' }}
-          token: ${{ secrets.CLOUD_READ_TOKEN }}
-          persist-credentials: false
           path: .mobile-cloud
+          cloud-source-sha: ${{ inputs.cloud_source_sha }}
+          cloud-token: ${{ secrets.CLOUD_READ_TOKEN }}
 
       - name: Prepare private Cloud and simulator configuration
         if: "!cancelled() && matrix.test_number == 4 && steps.cloud-fixture.outcome == 'success'"
@@ -302,6 +307,7 @@ jobs:
           image-run-id: ${{ env.CLOUD_IMAGE_RUN_ID }}
           desktop-ref: ${{ inputs.pr_ref }}
           cloud-path: .mobile-cloud
+          client-token: ${{ inputs.cloud_source_sha && secrets.CLIENT_READ_TOKEN || '' }}
           github-token: ${{ secrets.CLOUD_READ_TOKEN }}
           ci-tools-ref: ${{ job.workflow_sha }}
 
@@ -323,7 +329,11 @@ jobs:
             exit 1
           fi
           docker compose -f docker-compose-ci.yml images --format json > "$RUNNER_TEMP/mobile-row-cloud-images.json"
-          git rev-parse HEAD > "$RUNNER_TEMP/mobile-row-cloud-compose-revision.txt"
+          if [[ "$EXACT_CLOUD_ENABLED" == true ]]; then
+            git rev-parse HEAD > "$RUNNER_TEMP/mobile-row-cloud-compose-revision.txt"
+          else
+            cp fixture-revision "$RUNNER_TEMP/mobile-row-cloud-compose-revision.txt"
+          fi
 
       - name: Wait for Cloud readiness
         if: "!cancelled() && matrix.test_number == 4 && steps.cloud-start.outcome == 'success'"

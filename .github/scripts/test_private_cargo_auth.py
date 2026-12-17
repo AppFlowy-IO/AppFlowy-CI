@@ -17,6 +17,23 @@ WRAPPER = ROOT / ".github/scripts/with_private_cargo_auth.py"
 
 
 class PrivateCargoAuthTest(unittest.TestCase):
+    def test_desktop_credentials_are_limited_to_client(self):
+        environment, credential = command_environment({
+            "PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            "CARGO_GIT_TOKEN": "client-token", "PRESENTATION_CARGO_TOKEN": "unrelated",
+        })
+        self.assertNotIn("CARGO_GIT_TOKEN", environment)
+        self.assertNotIn("PRESENTATION_CARGO_TOKEN", environment)
+        for repo in ("AppFlowy-Client", "AppFlowy-Client.git", "AppFlowy-Cloud-Premium",
+                     "AppFlowy-Client-fork", "AppFlowy-Premium", "AppFlowy-CI"):
+            with self.subTest(repo=repo):
+                url = f"https://github.com/AppFlowy-IO/{repo}/info/refs"
+                run = subprocess.run(["git", "config", "--get-urlmatch", "http.extraheader", url],
+                                     env=environment, text=True, capture_output=True)
+                allowed = repo in ("AppFlowy-Client", "AppFlowy-Client.git")
+                self.assertEqual(run.returncode, 0 if allowed else 1)
+                self.assertEqual(run.stdout.strip(), f"AUTHORIZATION: basic {credential}" if allowed else "")
+
     def test_git_scopes_the_header_and_keeps_inherited_configuration(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "gitconfig"

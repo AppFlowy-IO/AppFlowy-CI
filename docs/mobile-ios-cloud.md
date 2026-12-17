@@ -46,10 +46,11 @@ coverage can still execute after a local suite failure, but requires a successfu
 build/simulator setup and successful Cloud provisioning/readiness. Cancellation
 stops starting new phases. The original local failure still fails the job.
 
-By default, the fixture pulls `latest-amd64` Cloud/Worker images using the main
-server repository's Compose configuration. Publish the server API in the normal
-latest image before relying on that mode for new API coverage. Mutable `latest`
-is not an exact-source guarantee.
+By default, the fixture pulls `latest-amd64` Cloud/Worker images and uses the
+[private Desktop fixture](desktop-exact-cloud.md#private-test-data) for Compose
+configuration and seed data. Runner 4 records the source revision from that
+bundle alongside the images. Publish the server API in the normal latest image
+before relying on that mode for new API coverage.
 
 Registry startup uses `start_mobile_cloud.py` with plain output and at most two
 concurrent Compose operations. It retains pull/start output and attempt results

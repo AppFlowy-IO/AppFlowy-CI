@@ -12,6 +12,10 @@ at a reviewed commit SHA. Only the private Desktop repository can run their jobs
 GitHub attaches job logs, caches and artifacts to that caller. Each job checks out
 the selected Desktop SHA and uses `job.workflow_sha` to check out its matching CI tools.
 
+Cargo fetches the locked generated Client with a read-only credential scoped to that
+repository. The private caller's package permission supplies the [seeded test
+services](docs/desktop-exact-cloud.md). Keep the package and its access grant private.
+
 Run a focused validation from the Desktop repository after updating its workflow pin.
 
 ```sh
@@ -72,7 +76,7 @@ Desktop PRs use native checks. A new revision replaces the previous run for the
 same PR. A draft conversion or close stops its checks. Manual runs and post-merge
 pushes have separate concurrency groups.
 
-Desktop can optionally test direct shared-crate server pins against an exact
+Desktop can optionally verify a generated Client revision against an exact
 private Cloud image build. See [Desktop exact Cloud runtime](docs/desktop-exact-cloud.md)
 for input provenance and CI revision validation.
 

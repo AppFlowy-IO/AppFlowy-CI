@@ -30,8 +30,12 @@ on:
         required: false
         type: string
     secrets:
-      CLOUD_READ_TOKEN:
+      CLIENT_READ_TOKEN:
+        description: Read-only access to AppFlowy-Client for Cargo
         required: true
+      CLOUD_READ_TOKEN:
+        description: Separate credential for manual source and image verification
+        required: false
       CI_OPENAI_API_KEY:
         required: true
       DOCKER_HUB_USERNAME:
@@ -283,9 +287,9 @@ jobs:
       - name: Fetch private Cargo dependencies
         working-directory: frontend/rust-lib
         env:
-          CARGO_GIT_TOKEN: ${{ secrets.CLOUD_READ_TOKEN }}
+          CARGO_GIT_TOKEN: ${{ secrets.CLIENT_READ_TOKEN }}
         run: |
-          python3 -I -B "$GITHUB_WORKSPACE/.desktop-ci-tools/.github/scripts/with_private_cargo_auth.py" cargo fetch
+          python3 -I -B "$GITHUB_WORKSPACE/.desktop-ci-tools/.github/scripts/with_private_cargo_auth.py" cargo fetch --locked
 
       - name: Build AppFlowy
         working-directory: frontend
@@ -823,6 +827,7 @@ jobs:
     if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private
     permissions:
       contents: read
+      packages: read
       pull-requests: read
       statuses: write
     name: Cloud integration test (${{ matrix.cloud_test_suite }})
@@ -896,19 +901,15 @@ jobs:
         run: |
           sudo --preserve-env=GITHUB_ACTIONS,RUNNER_OS python3 "$GITHUB_WORKSPACE/.desktop-ci-tools/.github/scripts/configure_flutter_apt.py"
 
-      - name: Checkout AppFlowy-Cloud-Premium code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Prepare Cloud fixture
+        uses: ./.desktop-ci-tools/.github/actions/desktop-cloud-fixture
         with:
-          repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.CLOUD_READ_TOKEN }}
-          persist-credentials: false
           path: AppFlowy-Cloud-Premium
-          ref: ${{ inputs.cloud_source_sha || 'main' }}
+          cloud-source-sha: ${{ inputs.cloud_source_sha }}
+          cloud-token: ${{ secrets.CLOUD_READ_TOKEN }}
 
       - name: Prepare appflowy cloud env
         working-directory: AppFlowy-Cloud-Premium
-        env:
-          OPENAI_KEY: ${{ secrets.CI_OPENAI_API_KEY }}
         run: |
           # log level
           cp deploy.env .env
@@ -919,7 +920,6 @@ jobs:
           sed -i 's/GOTRUE_EXTERNAL_GOOGLE_ENABLED=.*/GOTRUE_EXTERNAL_GOOGLE_ENABLED=true/' .env
           sed -i 's|GOTRUE_MAILER_AUTOCONFIRM=.*|GOTRUE_MAILER_AUTOCONFIRM=true|' .env
           sed -i 's|API_EXTERNAL_URL=.*|API_EXTERNAL_URL=https://localhost|' .env
-          sed -i "s|AI_OPENAI_API_KEY=.*|AI_OPENAI_API_KEY=$OPENAI_KEY|" .env
           sed -i 's|APPFLOWY_SPAM_DETECT_ENABLED=.*|APPFLOWY_SPAM_DETECT_ENABLED=false|' .env
           sed -i 's|APPFLOWY_DATABASE_BLOB_APPEND_FLUSH_INTERVAL_MS=.*|APPFLOWY_DATABASE_BLOB_APPEND_FLUSH_INTERVAL_MS=500|' .env
           sed -i 's|.*APPFLOWY_S3_PRESIGNED_URL_ENDPOINT=.*|APPFLOWY_S3_PRESIGNED_URL_ENDPOINT=https://localhost/minio-api|' .env
@@ -997,11 +997,14 @@ jobs:
 
       - name: Start the verified exact Cloud runtime
         id: exact-cloud
+        env:
+          AI_OPENAI_API_KEY: ${{ secrets.CI_OPENAI_API_KEY }}
         uses: ./.desktop-ci-tools/.github/actions/desktop-cloud-runtime
         with:
           cloud-source-sha: ${{ inputs.cloud_source_sha }}
           image-run-id: ${{ inputs.cloud_image_run_id }}
           desktop-ref: ${{ inputs.pr_ref }}
+          client-token: ${{ inputs.cloud_source_sha && secrets.CLIENT_READ_TOKEN || '' }}
           github-token: ${{ secrets.CLOUD_READ_TOKEN }}
           ci-tools-ref: ${{ job.workflow_sha }}
           timeline: ${{ matrix.cloud_test_suite == 'timeline' }}
@@ -1011,6 +1014,7 @@ jobs:
         if: steps.exact-cloud.outputs.enabled == 'false'
         working-directory: AppFlowy-Cloud-Premium
         env:
+          AI_OPENAI_API_KEY: ${{ secrets.CI_OPENAI_API_KEY }}
           APPFLOWY_CLOUD_VERSION: ${{ env.CLOUD_VERSION }}
           APPFLOWY_HISTORY_VERSION: ${{ env.CLOUD_VERSION }}
           APPFLOWY_WORKER_VERSION: ${{ env.CLOUD_VERSION }}

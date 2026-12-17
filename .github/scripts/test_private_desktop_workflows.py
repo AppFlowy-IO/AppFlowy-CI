@@ -51,11 +51,11 @@ class DesktopWorkflowTest(unittest.TestCase):
                     self.assertEqual(checkouts[0], {"ref": "${{ inputs.pr_ref }}", "persist-credentials": False})
                     tools, = [c for c in checkouts if c.get("repository") == "AppFlowy-IO/AppFlowy-CI"]
                     self.assertEqual(tools["ref"], "${{ job.workflow_sha }}")
-                    for checkout in checkouts:
-                        if checkout.get("repository") == "AppFlowy-IO/AppFlowy-Cloud-Premium":
-                            self.assertEqual(checkout["token"], "${{ secrets.CLOUD_READ_TOKEN }}")
+                    self.assertEqual(checkouts, [checkouts[0], tools])
                     pdf = [s for s in steps if "desktop_pdf_status.py" in s.get("run", "")]
                     permissions = {"contents": "read"}
+                    if any(s.get("uses", "").endswith("/desktop-cloud-fixture") for s in steps):
+                        permissions["packages"] = "read"
                     if pdf:
                         permissions.update({"statuses": "write", "pull-requests": "read"})
                         for step in pdf:
@@ -65,6 +65,28 @@ class DesktopWorkflowTest(unittest.TestCase):
                         if step.get("uses", "").endswith("/desktop-cloud-runtime"):
                             self.assertEqual(step["with"]["ci-tools-ref"], tools["ref"])
                             self.assertEqual(step["with"]["desktop-ref"], checkouts[0]["ref"])
+                            self.assertEqual(step["with"]["github-token"], "${{ secrets.CLOUD_READ_TOKEN }}")
+                            self.assertEqual(step["with"]["client-token"],
+                                             "${{ inputs.cloud_source_sha && secrets.CLIENT_READ_TOKEN || '' }}")
+
+    def test_all_cloud_jobs_use_the_same_fixture_before_startup(self):
+        for name, job in (("rust_ci.yaml", "test"), ("flutter_ci.yaml", "cloud_integration_test"),
+                          ("ios_ci.yaml", "integration-tests"), ("ios_ci_test.yaml", "cloud-integration-test")):
+            with self.subTest(name=name):
+                steps = self.workflows[name]["jobs"][job]["steps"]
+                fixture, = [s for s in steps if s.get("uses", "").endswith("/desktop-cloud-fixture")]
+                self.assertNotIn("CLIENT_READ_TOKEN", str(fixture))
+                self.assertNotIn("continue-on-error", fixture)
+                if name == "ios_ci_test.yaml":
+                    self.assertNotIn("cloud-source-sha", fixture["with"])
+                else:
+                    self.assertEqual(fixture["with"]["cloud-source-sha"], "${{ inputs.cloud_source_sha }}")
+                    self.assertEqual(fixture["with"]["cloud-token"], "${{ secrets.CLOUD_READ_TOKEN }}")
+                # Reminder tests discover Postgres using the default Compose project name.
+                path = ".mobile-cloud" if name == "ios_ci.yaml" else "AppFlowy-Cloud-Premium"
+                self.assertEqual(fixture["with"]["path"], path)
+                first_use = next(s for s in steps if s.get("working-directory") == path)
+                self.assertLess(steps.index(fixture), steps.index(first_use))
 
     def test_external_actions_and_secrets_are_explicit(self):
         for name, flow in self.workflows.items():
@@ -77,8 +99,10 @@ class DesktopWorkflowTest(unittest.TestCase):
                         if uses and not uses.startswith("./"):
                             self.assertRegex(uses, r"@[a-f0-9]{40}$")
                         self.assertNotIn("${{ secrets.", step.get("run", ""))
+                        self.assertNotIn("$OPENAI_KEY", step.get("run", ""))
                         if "CARGO_GIT_TOKEN" in step.get("env", {}):
-                            self.assertTrue(step["run"].strip().endswith('with_private_cargo_auth.py" cargo fetch'))
+                            self.assertEqual(step["env"]["CARGO_GIT_TOKEN"], "${{ secrets.CLIENT_READ_TOKEN }}")
+                            self.assertTrue(step["run"].strip().endswith('with_private_cargo_auth.py" cargo fetch --locked'))
         env, _ = command_environment({"CARGO_GIT_TOKEN": "fixture"})
         self.assertNotIn("CARGO_GIT_TOKEN", env)
         self.assertEqual(env["CARGO_NET_GIT_FETCH_WITH_CLI"], "true")

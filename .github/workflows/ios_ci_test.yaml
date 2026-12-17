@@ -9,7 +9,8 @@ on:
         type: string
         required: true
     secrets:
-      CLOUD_READ_TOKEN:
+      CLIENT_READ_TOKEN:
+        description: Read-only access to AppFlowy-Client for Cargo
         required: true
       CI_OPENAI_API_KEY:
         required: true
@@ -28,6 +29,9 @@ env:
 
 jobs:
   cloud-integration-test:
+    permissions:
+      contents: read
+      packages: read
     if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private
     timeout-minutes: 120
     runs-on: macos-15-intel
@@ -49,24 +53,18 @@ jobs:
           path: .desktop-ci-tools
           persist-credentials: false
 
-      - name: Checkout AppFlowy-Cloud-Premium code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Prepare Cloud fixture
+        uses: ./.desktop-ci-tools/.github/actions/desktop-cloud-fixture
         with:
-          repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.CLOUD_READ_TOKEN }}
-          persist-credentials: false
           path: AppFlowy-Cloud-Premium
 
       - name: Prepare appflowy cloud env
         working-directory: AppFlowy-Cloud-Premium
-        env:
-          OPENAI_KEY: ${{ secrets.CI_OPENAI_API_KEY }}
         run: |
           cp deploy.env .env
           sed -i '' 's/GOTRUE_EXTERNAL_GOOGLE_ENABLED=.*/GOTRUE_EXTERNAL_GOOGLE_ENABLED=true/' .env
           sed -i '' 's|GOTRUE_MAILER_AUTOCONFIRM=.*|GOTRUE_MAILER_AUTOCONFIRM=true|' .env
           sed -i '' 's|API_EXTERNAL_URL=.*|API_EXTERNAL_URL=http://localhost|' .env
-          sed -i '' "s|AI_OPENAI_API_KEY=.*|AI_OPENAI_API_KEY=$OPENAI_KEY|" .env
           sed -i '' 's|APPFLOWY_SPAM_DETECT_ENABLED=.*|APPFLOWY_SPAM_DETECT_ENABLED=false|' .env
           sed -i '' 's|APPFLOWY_DATABASE_BLOB_APPEND_FLUSH_INTERVAL_MS=.*|APPFLOWY_DATABASE_BLOB_APPEND_FLUSH_INTERVAL_MS=500|' .env
 
@@ -90,6 +88,7 @@ jobs:
       - name: Run Docker-Compose
         working-directory: AppFlowy-Cloud-Premium
         env:
+          AI_OPENAI_API_KEY: ${{ secrets.CI_OPENAI_API_KEY }}
           APPFLOWY_CLOUD_VERSION: ${{ env.CLOUD_VERSION }}
           APPFLOWY_HISTORY_VERSION: ${{ env.CLOUD_VERSION }}
           APPFLOWY_WORKER_VERSION: ${{ env.CLOUD_VERSION }}
@@ -204,9 +203,9 @@ jobs:
       - name: Fetch private Cargo dependencies
         working-directory: frontend/rust-lib
         env:
-          CARGO_GIT_TOKEN: ${{ secrets.CLOUD_READ_TOKEN }}
+          CARGO_GIT_TOKEN: ${{ secrets.CLIENT_READ_TOKEN }}
         run: |
-          python3 -I -B "$GITHUB_WORKSPACE/.desktop-ci-tools/.github/scripts/with_private_cargo_auth.py" cargo fetch
+          python3 -I -B "$GITHUB_WORKSPACE/.desktop-ci-tools/.github/scripts/with_private_cargo_auth.py" cargo fetch --locked
 
       - name: Build AppFlowy
         working-directory: frontend
