@@ -131,6 +131,9 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
                 if name == "workflow_checks.yaml":
                     self.assertNotIn("secrets.", str(flow))
                     self.assertNotIn("AppFlowy-Cloud-Premium", str(flow))
+                    checkout = flow["jobs"]["workflow-tests"]["steps"][0]
+                    self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+                    self.assertEqual(checkout["with"]["persist-credentials"], "false")
                 else:
                     self.assertEqual(set(flow["on"]), {"workflow_call"})
 
