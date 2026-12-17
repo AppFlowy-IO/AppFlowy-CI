@@ -1,4 +1,4 @@
-"""The private caller owns both contract jobs. No hosted polling job is needed."""
+"""The private caller owns the contract jobs. No hosted polling job is needed."""
 
 from pathlib import Path
 import os
@@ -27,17 +27,20 @@ class DirectContractTests(unittest.TestCase):
           case "$2" in
             repos/Cloud/commits/main) echo "$SHA" ;;
             repos/Cloud/contents/.github/actions?ref="$SHA") echo "$AVAILABLE" ;;
+            repos/Cloud/contents/script/ci?ref="$SHA") echo "$PACKAGES" ;;
             *) return 7 ;;
           esac
         }
         """
-        for flag, available, result in [("", "true", "true"), ("", "false", "false"),
-                                        ("disabled", "true", "false"), ("", "garbage", None)]:
-            with self.subTest(flag=flag, available=available), tempfile.TemporaryDirectory() as root:
+        for flag, available, packages, result in [
+                ("", "true", "true", "true"), ("", "true", "false", "true"),
+                ("", "false", "true", "false"), ("disabled", "true", "true", "false"),
+                ("", "garbage", "", None), ("", "true", "garbage", None)]:
+            with self.subTest(flag=flag, available=available, packages=packages), tempfile.TemporaryDirectory() as root:
                 output = Path(root, "output")
                 cmd = subprocess.run(["bash", "-c", stub + step["run"]], capture_output=True,
                                      env={"GITHUB_OUTPUT": str(output), "GITHUB_REPOSITORY": "Cloud",
-                                          "DEFAULT_BRANCH": "main", "CONTRACTS": flag, "SHA": sha,
+                                          "DEFAULT_BRANCH": "main", "CONTRACTS": flag, "SHA": sha, "PACKAGES": packages,
                                           "AVAILABLE": available, "PATH": os.environ["PATH"]})
                 if result is None:
                     self.assertNotEqual(cmd.returncode, 0)
@@ -46,16 +49,20 @@ class DirectContractTests(unittest.TestCase):
                     self.assertIn("enabled=" + result, output.read_text())
                     if result == "true":
                         self.assertIn("sha=" + sha, output.read_text())
+                        self.assertIn("packages=" + packages, output.read_text())
+                    else:
+                        self.assertNotIn("packages=true", output.read_text())
 
     def test_guest_jobs_use_only_trusted_runner_tools_and_no_host_services(self):
         workflow = yaml.safe_load(WORKFLOW.read_text())
-        for name in ("cache-contracts", "presentation-acceptance"):
+        for name in ("cache-contracts", "presentation-acceptance", "presentation-contracts"):
             with self.subTest(name=name):
                 job = workflow["jobs"][name]
                 self.assertEqual(job["permissions"], {"actions": "read", "contents": "read"})
                 self.assertNotIn("dispatches", str(job))
                 self.assertNotIn("request_native_contract", str(job))
-                guard = "needs.verify_test_module_coverage.outputs.private_contracts"
+                flag = "private_packages" if name == "presentation-contracts" else "private_contracts"
+                guard = "needs.verify_test_module_coverage.outputs." + flag
                 for step in job["steps"][:-2]:
                     self.assertIn(guard + " != 'true'", step["if"])
                 self.assertIn(guard + " != 'true'", job["services"]["postgres"]["image"])
@@ -68,12 +75,39 @@ class DirectContractTests(unittest.TestCase):
                 self.assertEqual(guest["uses"], "./runner-tools/.github/actions/native-contract")
                 self.assertEqual(guest["with"]["ci_sha"], "${{ job.workflow_sha }}")
                 self.assertEqual(guest["with"]["source_sha"], "${{ needs.image_source.outputs.sha }}")
-                if name == "cache-contracts":
+                if name == "presentation-contracts":
+                    self.assertNotIn("secrets.", str(guest))
+                    self.assertEqual(guest["with"]["phase"], "package")
+                    self.assertEqual(guest["with"]["package"], "${{ matrix.package }}")
+                    self.assertIn(guard + " != 'true'", job["services"]["redis"]["image"])
+                elif name == "cache-contracts":
                     self.assertNotIn("secrets.", str(guest))
                     self.assertEqual(guest["with"]["phase"], "${{ matrix.phase }}")
                 else:
                     self.assertEqual(guest["with"]["manifest_run_id"], "${{ needs.published_images.outputs.run_id }}")
                     self.assertEqual(guest["with"]["phase"], "presentation")
+
+    def test_package_guests_are_bounded_and_hosted_fallback_keeps_its_services(self):
+        workflow = yaml.safe_load(WORKFLOW.read_text())
+        job = workflow["jobs"]["presentation-contracts"]
+        self.assertEqual(workflow["jobs"]["verify_test_module_coverage"]["outputs"]["private_packages"],
+                         "${{ steps.guest.outputs.packages }}")
+        for flag in ("true", "false", ""):
+            for package in job["strategy"]["matrix"]["package"]:
+                with self.subTest(flag=flag, package=package):
+                    context = event_context(workflow)
+                    context["matrix"] = {"package": package}
+                    context["needs"] = {"verify_test_module_coverage": {"outputs": {"private_packages": flag}}}
+                    def evaluate(field):
+                        return evaluate_expression(field.strip()[3:-2], context)
+                    private = flag == "true"
+                    expected = ["self-hosted", "Linux", "X64", "appflowy-docker-amd64"] if private else ["ubuntu-24.04"]
+                    self.assertEqual(evaluate(job["runs-on"]), expected)
+                    self.assertEqual(evaluate(job["strategy"]["max-parallel"]), 2 if private else 4)
+                    self.assertEqual(evaluate(job["services"]["postgres"]["image"]),
+                                     "" if private else "pgvector/pgvector:pg16")
+                    self.assertEqual(evaluate(job["services"]["redis"]["image"]),
+                                     "redis:7-alpine" if package == "appflowy-ai" and not private else "")
 
     def test_architecture_and_hosted_fallback(self):
         workflow = yaml.safe_load(WORKFLOW.read_text())

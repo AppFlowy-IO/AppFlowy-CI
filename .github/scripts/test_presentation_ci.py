@@ -524,8 +524,9 @@ class PresentationWorkflowTest(unittest.TestCase):
     def test_ai_instruction_contracts_have_owned_bounded_redis_and_explicit_loopback_dsn(self):
         job = WORKFLOW["jobs"]["presentation-contracts"]
         redis = job["services"]["redis"]
+        hosted = "needs.verify_test_module_coverage.outputs.private_packages != 'true'"
         self.assertEqual(redis["image"],
-                         "${{ matrix.package == 'appflowy-ai' && 'redis:7-alpine' || '' }}")
+                         "${{ " + hosted + " && matrix.package == 'appflowy-ai' && 'redis:7-alpine' || '' }}")
         self.assertEqual(redis["ports"], ["6379/tcp"])
         for option in ("--memory 256m", "--memory-swap 256m", '--health-cmd "redis-cli ping"',
                        "--health-interval 2s", "--health-timeout 2s", "--health-retries 20"):
@@ -538,7 +539,7 @@ class PresentationWorkflowTest(unittest.TestCase):
         execute = next(i for i, step in enumerate(steps)
                        if step.get("name") == "Run ordinary and explicitly owned ignored package contracts")
         self.assertLess(setup, execute)
-        self.assertEqual(steps[setup]["if"], "matrix.package == 'appflowy-ai'")
+        self.assertEqual(steps[setup]["if"], hosted + " && matrix.package == 'appflowy-ai'")
         self.assertEqual(steps[setup]["env"]["TEST_REDIS_URL"],
                          "${{ format('redis://127.0.0.1:{0}', job.services.redis.ports['6379']) }}")
         self.assertIn('redis-cli -u "$TEST_REDIS_URL" CONFIG SET maxmemory 134217728 '
