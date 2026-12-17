@@ -371,7 +371,7 @@ class SharedBuildWorkflowTest(unittest.TestCase):
 
     def test_shared_archive_is_consumed_from_private_build(self):
         jobs = WORKFLOW["jobs"]
-        self.assertEqual(jobs["test"]["runs-on"], "ubuntu-24.04")
+        self.assertIn("af-cloud-test-", jobs["test"]["runs-on"])
         self.assertNotIn("build_test_binaries", jobs)
 
     def test_consumers_download_the_producers_source_specific_artifact(self):

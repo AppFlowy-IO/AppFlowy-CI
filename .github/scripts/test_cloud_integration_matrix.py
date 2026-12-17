@@ -756,7 +756,7 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     self.assertTrue(hosted["cache_writer"])
     self.assertTrue(self_host["cache_writer"])
     self.assertEqual(self_host["test_modules"], "")
-    self.assertEqual(self.job["runs-on"], "ubuntu-24.04")
+    self.assertIn("af-cloud-test-", self.job["runs-on"])
     self.assertEqual(self.job["timeout-minutes"],
                      "${{ matrix.member_shard && needs.request_member_tests.result != 'skipped' "
                      "&& 300 || matrix.timeout_minutes || 60 }}")
@@ -772,10 +772,11 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     self.assertEqual(len([lane for lane in self.lanes
                          if lane.get("cache_group") == "directory-self-host"]), 1)
 
-  def test_every_lane_starts_without_waiting_for_another_lanes_runner(self):
-    # A cap below the lane count makes the extra lanes queue behind whole lanes: raise
-    # max-parallel with the matrix.
-    self.assertGreaterEqual(self.job["strategy"]["max-parallel"], len(self.lanes))
+  def test_standard_lanes_leave_room_for_an_optional_shared_compiler(self):
+    cap = self.job["strategy"]["max-parallel"][3:-2]
+    for result, expected in [("skipped", 3), ("success", 2), ("failure", 3)]:
+      context = {"needs": {"request_member_tests": {"result": result}}}
+      self.assertEqual(evaluate_expression(cap, context), expected)
     self.assertEqual(len({lane["topic"] for lane in self.lanes}), len(self.lanes))
 
   def test_shared_libraries_run_as_four_shards_of_one_package_selection(self):

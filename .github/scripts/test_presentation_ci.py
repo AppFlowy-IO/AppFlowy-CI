@@ -165,6 +165,23 @@ class CoverageGuardsTest(unittest.TestCase):
                     runner.require_tests("retired map pointer", set(current["database"]) - {name},
                                          len(current["database"]), required=current["database"])
 
+    def test_private_package_can_add_required_database_tests_only(self):
+        package = "appflowy-cloud-ai"
+        with tempfile.TemporaryDirectory() as directory:
+            owner = Path(directory)
+            binaries = [runner.Binary(owner / "libtest", owner)]
+            baseline = runner.policy_for_source(package, binaries)
+            inventory = owner / "ci/presentation_database_tests.txt"
+            inventory.parent.mkdir()
+            name = "suite::fixture::extra"
+            inventory.write_text(name + "\n")
+            policy = runner.policy_for_source(package, binaries)
+            self.assertEqual(policy, {**baseline, "database": [*baseline["database"], name]})
+            for invalid in ("", "--ignored", "a::b\na::b", baseline["database"][0]):
+                inventory.write_text(invalid)
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(RuntimeError, "inventory"):
+                    runner.policy_for_source(package, binaries)
+
     def test_content_markers_reject_package_binaries_from_inconsistent_sources(self):
         with tempfile.TemporaryDirectory() as directory:
             binaries = []

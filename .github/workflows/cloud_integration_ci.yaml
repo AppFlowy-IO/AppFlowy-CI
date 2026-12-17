@@ -71,7 +71,7 @@ jobs:
   image_source:
     if: github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private
     name: Resolve Cloud source
-    runs-on: ubuntu-slim
+    runs-on: ${{ format('af-cloud-control-{0}-{1}', github.run_id, github.run_attempt) }}
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.source.outputs.sha }}
@@ -155,7 +155,7 @@ jobs:
       pull-requests: read
     name: Wait for the private dependency manifest
     needs: image_source
-    runs-on: ubuntu-24.04
+    runs-on: ${{ format('af-cloud-wait-{0}-{1}', github.run_id, github.run_attempt) }}
     timeout-minutes: 360
     outputs:
       run_id: ${{ steps.images.outputs.run_id }}
@@ -194,7 +194,7 @@ jobs:
     needs: [image_source, published_images]
     # The private compiler accepts tools from CI main. Manual workflow branches and
     # image-builder validation refs keep their original local compilation path.
-    runs-on: ubuntu-slim
+    runs-on: ${{ format('af-cloud-control-{0}-{1}', github.run_id, github.run_attempt) }}
     timeout-minutes: 6
     outputs:
       run_id: ${{ steps.compiler.outputs.run_id }}
@@ -224,7 +224,7 @@ jobs:
       pull-requests: read
     name: Wait for standard services and Cloud test binaries
     needs: [image_source, published_images]
-    runs-on: ubuntu-latest
+    runs-on: ${{ format('af-cloud-wait-{0}-{1}', github.run_id, github.run_attempt) }}
     timeout-minutes: 360
     outputs:
       service_digest: ${{ steps.images.outputs.service_digest }}
@@ -259,7 +259,7 @@ jobs:
     if: github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private
     name: Verify test module coverage
     needs: [image_source, published_images]
-    runs-on: ubuntu-slim
+    runs-on: ${{ format('af-cloud-control-{0}-{1}', github.run_id, github.run_attempt) }}
     timeout-minutes: 10
     outputs:
       private_contracts: ${{ steps.guest.outputs.enabled }}
@@ -383,7 +383,7 @@ jobs:
             --jq 'any(.[]; .name == "native-contract" and .type == "dir")')
           [[ "$enabled" == true || "$enabled" == false ]]
           if [[ "$enabled" == false ]]; then
-            echo "::notice::The default branch predates the guest action. Running the hosted contracts."
+            echo "::notice::The default branch predates the guest action. Using single-use runners for contracts."
           else
             # The original guest action supports acceptance but not the four packages.
             packages=$(gh api "repos/$GITHUB_REPOSITORY/contents/script/ci?ref=$sha" \
@@ -424,12 +424,12 @@ jobs:
     # The two shared queues leave two Atom listeners available for commercial builds.
     runs-on: >-
       ${{ fromJSON(needs.verify_test_module_coverage.outputs.private_contracts == 'true' &&
-      '["self-hosted","Linux","ARM64","appflowy-docker","appflowy-docker-host"]' || '["ubuntu-latest"]') }}
+      '["self-hosted","Linux","ARM64","appflowy-docker","appflowy-docker-host"]' || format('["af-cloud-test-{0}-{1}"]', github.run_id, github.run_attempt)) }}
     concurrency:
       group: >-
         ${{ needs.verify_test_module_coverage.outputs.private_contracts == 'true' &&
         format('private-contract-atom-{0}', matrix.slot) ||
-        format('hosted-contract-{0}-{1}-{2}-{3}', github.run_id, github.run_attempt, matrix.phase, matrix.shard) }}
+        format('isolated-contract-{0}-{1}-{2}-{3}', github.run_id, github.run_attempt, matrix.phase, matrix.shard) }}
       queue: max
     strategy:
       fail-fast: false
@@ -531,7 +531,7 @@ jobs:
       (needs.verify_test_module_coverage.outputs.encoded_cache_available == 'true')
     name: Cache dashboard and CI configuration
     needs: [verify_test_module_coverage, image_source]
-    runs-on: ubuntu-latest
+    runs-on: ${{ format('af-cloud-test-{0}-{1}', github.run_id, github.run_attempt) }}
     timeout-minutes: 15
     env:
       PROMETHEUS_VERSION: '2.55.1'
@@ -578,7 +578,7 @@ jobs:
     defaults:
       run:
         working-directory: /home/runner/work/AppFlowy-CI/AppFlowy-CI
-    runs-on: ubuntu-24.04
+    runs-on: ${{ format('af-cloud-test-{0}-{1}', github.run_id, github.run_attempt) }}
     # The host has one chat slot. Sources that can skip every chat probe let the
     # two embedding-only groups share a separate queue across PRs.
     concurrency:
@@ -623,8 +623,8 @@ jobs:
       RUSTC_WRAPPER: ""
     strategy:
       fail-fast: false
-      # Independent lanes can all acquire runners while the Ollama lanes share their queue.
-      max-parallel: 21
+      # A shared compiler needs one of the three large guests while its consumers wait.
+      max-parallel: ${{ needs.request_member_tests.result == 'success' && 2 || 3 }}
       matrix:
         include:
           # Topic groups share artifact downloads and Docker setup. Run unfiltered
@@ -1814,11 +1814,11 @@ jobs:
       actions: read
     runs-on: >-
       ${{ fromJSON(needs.verify_test_module_coverage.outputs.private_packages == 'true' &&
-      '["self-hosted","Linux","X64","appflowy-docker-amd64"]' || '["ubuntu-24.04"]') }}
+      '["self-hosted","Linux","X64","appflowy-docker-amd64"]' || format('["af-cloud-test-{0}-{1}"]', github.run_id, github.run_attempt)) }}
     timeout-minutes: 180
     strategy:
       # Two package guests leave room for acceptance and the two standard compilers.
-      max-parallel: ${{ needs.verify_test_module_coverage.outputs.private_packages == 'true' && 2 || 4 }}
+      max-parallel: 2
       fail-fast: false
       matrix:
         package: [appflowy-cloud-ai, appflowy-presentation, appflowy-ai, gotrue]
@@ -1927,13 +1927,13 @@ jobs:
     # Published dependencies require AMD64. Historical source fixtures run on ARM.
     runs-on: >-
       ${{ fromJSON(needs.verify_test_module_coverage.outputs.private_contracts != 'true' &&
-      '["ubuntu-24.04"]' || needs.verify_test_module_coverage.outputs.presentation_images == 'true' &&
+      format('["af-cloud-test-{0}-{1}"]', github.run_id, github.run_attempt) || needs.verify_test_module_coverage.outputs.presentation_images == 'true' &&
       '["self-hosted","Linux","X64","appflowy-docker-amd64"]' ||
       '["self-hosted","Linux","ARM64","appflowy-docker","appflowy-docker-host"]') }}
     concurrency:
       group: >-
         ${{ needs.verify_test_module_coverage.outputs.private_contracts != 'true' &&
-        format('hosted-presentation-{0}-{1}', github.run_id, github.run_attempt) ||
+        format('isolated-presentation-{0}-{1}', github.run_id, github.run_attempt) ||
         needs.verify_test_module_coverage.outputs.presentation_images == 'true' &&
         'private-presentation-framework' || 'private-contract-atom-0' }}
       queue: max
@@ -2086,7 +2086,7 @@ jobs:
       github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private &&
       (!cancelled())
     name: Check all integration results
-    runs-on: ubuntu-slim
+    runs-on: ${{ format('af-cloud-control-{0}-{1}', github.run_id, github.run_attempt) }}
     needs: [image_source, build_self_hosted, published_images, request_member_tests, verify_test_module_coverage, test, cache-contracts, cache-observability, presentation-contracts, presentation-acceptance]
     steps:
       - name: Aggregate integration results

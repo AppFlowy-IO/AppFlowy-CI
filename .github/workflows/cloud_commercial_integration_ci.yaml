@@ -65,7 +65,7 @@ jobs:
       pull-requests: read
     name: Resolve commercial shards and wait for the private image build
     timeout-minutes: 360
-    runs-on: ubuntu-latest
+    runs-on: ${{ format('af-cloud-wait-{0}-{1}', github.run_id, github.run_attempt) }}
     outputs:
       test_services: ${{ steps.shards.outputs.services }}
       cloud_sha: ${{ steps.source.outputs.sha }}
@@ -133,12 +133,13 @@ jobs:
     if: github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private
     name: Integration Tests (${{ matrix.test_service }})
     # The outage shard runs the Cloud binary copied from its Ubuntu 24.04 image.
-    runs-on: ${{ matrix.test_service == 'appflowy_cloud_license_outage' && 'ubuntu-24.04' || 'ubuntu-latest' }}
+    runs-on: ${{ format('af-cloud-test-{0}-{1}', github.run_id, github.run_attempt) }}
     needs: setup
     # The commercial shard compiles its presentation contracts and its suite on the runner.
     # From a cold Cargo cache that took 56 minutes, so it gets the outage shard's bound.
     timeout-minutes: ${{ matrix.test_service == 'appflowy_cloud_whitelist' && 60 || 90 }}
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         test_service: ${{ fromJSON(needs.setup.outputs.test_services) }}

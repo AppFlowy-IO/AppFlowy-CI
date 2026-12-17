@@ -47,7 +47,7 @@ class LicenseOutageShard(unittest.TestCase):
     def test_only_dedicated_runner_owns_the_database_and_cloud_restart(self):
         job = self.jobs["test"]
         self.assertIn("needs.setup.outputs.test_services", job["strategy"]["matrix"]["test_service"])
-        self.assertIn("ubuntu-24.04", job["runs-on"])
+        self.assertIn("af-cloud-test-", job["runs-on"])
         steps = {step.get("name"): step for step in job["steps"]}
         case = [step for step in job["steps"] if step.get("run", "").strip() == f"python3 -B {FILES[-1]}"]
         self.assertEqual(len(case), 1)

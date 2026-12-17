@@ -15,6 +15,27 @@ WORKFLOW = Path(__file__).resolve().parents[1] / "workflows/cloud_integration_ci
 
 
 class DirectContractTests(unittest.TestCase):
+    def test_all_cloud_jobs_target_the_private_pool_including_fallbacks(self):
+        for path in WORKFLOW.parent.glob("cloud_*.yaml"):
+            workflow = yaml.safe_load(path.read_text())
+            context = event_context(workflow)
+            context["needs"] = {"verify_test_module_coverage": {"outputs": {}}}
+            for name, job in workflow["jobs"].items():
+                with self.subTest(workflow=path.name, job=name):
+                    role = "control"
+                    if name in ("setup", "published_images", "build_self_hosted"):
+                        role = "wait"
+                    if name in ("test", "cache-contracts", "cache-observability",
+                                "presentation-contracts", "presentation-acceptance"):
+                        role = "test"
+                    expr = job["runs-on"]
+                    self.assertNotIn("ubuntu-", expr)
+                    labels = evaluate_expression(expr.strip()[3:-2], context)
+                    self.assertEqual([labels] if isinstance(labels, str) else labels,
+                                     [f"af-cloud-{role}-900-2"])
+            if "commercial" in path.name:
+                self.assertEqual(workflow["jobs"]["test"]["strategy"]["max-parallel"], 1)
+
     def test_guest_code_is_pinned_to_the_default_branch_before_allocating_a_runner(self):
         workflow = yaml.safe_load(WORKFLOW.read_text())
         job = workflow["jobs"]["verify_test_module_coverage"]
@@ -87,7 +108,7 @@ class DirectContractTests(unittest.TestCase):
                     self.assertEqual(guest["with"]["manifest_run_id"], "${{ needs.published_images.outputs.run_id }}")
                     self.assertEqual(guest["with"]["phase"], "presentation")
 
-    def test_package_guests_are_bounded_and_hosted_fallback_keeps_its_services(self):
+    def test_package_guests_are_bounded_and_single_use_fallback_keeps_its_services(self):
         workflow = yaml.safe_load(WORKFLOW.read_text())
         job = workflow["jobs"]["presentation-contracts"]
         self.assertEqual(workflow["jobs"]["verify_test_module_coverage"]["outputs"]["private_packages"],
@@ -101,15 +122,15 @@ class DirectContractTests(unittest.TestCase):
                     def evaluate(field):
                         return evaluate_expression(field.strip()[3:-2], context)
                     private = flag == "true"
-                    expected = ["self-hosted", "Linux", "X64", "appflowy-docker-amd64"] if private else ["ubuntu-24.04"]
+                    expected = ["self-hosted", "Linux", "X64", "appflowy-docker-amd64"] if private else ["af-cloud-test-900-2"]
                     self.assertEqual(evaluate(job["runs-on"]), expected)
-                    self.assertEqual(evaluate(job["strategy"]["max-parallel"]), 2 if private else 4)
+                    self.assertEqual(job["strategy"]["max-parallel"], 2)
                     self.assertEqual(evaluate(job["services"]["postgres"]["image"]),
                                      "" if private else "pgvector/pgvector:pg16")
                     self.assertEqual(evaluate(job["services"]["redis"]["image"]),
                                      "redis:7-alpine" if package == "appflowy-ai" and not private else "")
 
-    def test_architecture_and_hosted_fallback(self):
+    def test_architecture_and_single_use_fallback(self):
         workflow = yaml.safe_load(WORKFLOW.read_text())
         for name in ("cache-contracts", "presentation-acceptance"):
             job = workflow["jobs"][name]
@@ -123,8 +144,8 @@ class DirectContractTests(unittest.TestCase):
                         labels = evaluate_expression(job["runs-on"].strip()[3:-2], context)
                         group = evaluate_expression(job["concurrency"]["group"].strip()[3:-2], context)
                         if private == "false":
-                            self.assertEqual(labels, ["ubuntu-24.04" if name == "presentation-acceptance" else "ubuntu-latest"])
-                            self.assertTrue(group.startswith("hosted-"))
+                            self.assertEqual(labels, ["af-cloud-test-900-2"])
+                            self.assertTrue(group.startswith("isolated-"))
                         elif name == "presentation-acceptance" and published == "true":
                             self.assertIn("appflowy-docker-amd64", labels)
                             self.assertEqual(group, "private-presentation-framework")
