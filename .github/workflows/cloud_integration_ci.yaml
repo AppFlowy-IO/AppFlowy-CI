@@ -18,6 +18,10 @@ on:
       shared_member_tests:
         type: boolean
         default: false
+      ollama_on_runner_network:
+        description: Require Ollama through the private runner's existing network
+        type: boolean
+        default: false
     secrets:
       CI_AI_ANTHROPIC_API_KEY: {required: false}
       CI_ASSEMBLYAI_API_KEY: {required: false}
@@ -132,10 +136,14 @@ jobs:
       - name: Decide where AI calls go
         id: ollama
         env:
-          CONFIGURED: ${{ vars.CI_OLLAMA_BASE_URL != '' && secrets.TS_OAUTH_CLIENT_ID != '' && secrets.TS_OAUTH_SECRET != '' }}
+          RUNNER_NETWORK: ${{ inputs.ollama_on_runner_network }}
+          CONFIGURED: ${{ vars.CI_OLLAMA_BASE_URL != '' && (inputs.ollama_on_runner_network || (secrets.TS_OAUTH_CLIENT_ID != '' && secrets.TS_OAUTH_SECRET != '')) }}
         run: |
           enabled=false
-          if [[ "$CONFIGURED" != true ]]; then
+          if [[ "$RUNNER_NETWORK" == true ]] && [[ "$CONFIGURED" != true || ! -f script/ci/configure_ollama_ai.py ]]; then
+            echo "::error::Using Ollama on the runner network requires CI_OLLAMA_BASE_URL and a compatible source."
+            exit 1
+          elif [[ "$CONFIGURED" != true ]]; then
             echo "::warning::Using the provider keys because CI Ollama or Tailscale is unconfigured"
           elif [[ ! -f script/ci/configure_ollama_ai.py ]]; then
             echo "::notice::This Cloud source predates script/ci/configure_ollama_ai.py and uses the provider keys"
@@ -579,8 +587,8 @@ jobs:
       run:
         working-directory: /home/runner/work/AppFlowy-CI/AppFlowy-CI
     runs-on: ${{ format('af-cloud-test-{0}-{1}', github.run_id, github.run_attempt) }}
-    # The host has one chat slot. Sources that can skip every chat probe let the
-    # two embedding-only groups share a separate queue across PRs.
+    # Keep the chat slot exclusive. Embedding jobs can use a separate queue
+    # when the selected source supports skipping the chat warmup.
     concurrency:
       group: >-
         ${{ matrix.ollama == true && needs.image_source.outputs.ollama_available == 'true' &&
@@ -623,8 +631,8 @@ jobs:
       RUSTC_WRAPPER: ""
     strategy:
       fail-fast: false
-      # A shared compiler needs one of the three large guests while its consumers wait.
-      max-parallel: ${{ needs.request_member_tests.result == 'success' && 2 || 3 }}
+      # Reserve one of the four private slots while consumers can be waiting for a compiler.
+      max-parallel: ${{ needs.request_member_tests.result == 'success' && 3 || 4 }}
       matrix:
         include:
           # Topic groups share artifact downloads and Docker setup. Run unfiltered
@@ -632,9 +640,8 @@ jobs:
           - test_service: "appflowy_cloud_core"
             topic: "Core APIs and utilities"
             test_root_unit: true
-            # Indexing and search embed with Ollama's embedding model.
+            # This group also streams chat responses and needs the chat warmup.
             ollama: true
-            embedding_only: true
             test_modules: >-
               file_test
               yrs_test
@@ -912,10 +919,9 @@ jobs:
           git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
             fetch --quiet --no-tags "$depth" https://github.com/AppFlowy-IO/AppFlowy-Cloud-Premium.git "${commits[@]}"
 
-      # Ollama listens on the tailnet only. The OAuth client's tag limits this ephemeral node to
-      # what the tailnet policy grants `tag:ci`: Ollama's port on its host.
+      # A runner with an existing route needs no additional network identity.
       - name: Join the tailnet that serves Ollama
-        if: env.AI_ON_OLLAMA == 'true'
+        if: env.AI_ON_OLLAMA == 'true' && !inputs.ollama_on_runner_network
         uses: tailscale/github-action@v4.2.0
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}

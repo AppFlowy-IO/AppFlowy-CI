@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import tarfile
 import tempfile
 import threading
@@ -59,7 +60,7 @@ def metadata(payload):
 
 
 @contextmanager
-def endpoint(responses):
+def endpoint(responses, *, ranges=None):
     """Each API request redirects to a blob which may close before its promised length."""
     requests = []
     blobs = []
@@ -72,7 +73,10 @@ def endpoint(responses):
                 self.send_header("Location", "/blob?signature=fixture-signed-query")
                 self.end_headers()
                 return
-            payload, length, status, *headers = responses[min(len(blobs), len(responses) - 1)]
+            if ranges and self.headers.get("Range"):
+                payload, length, status, *headers = ranges(self.headers["Range"])
+            else:
+                payload, length, status, *headers = responses[min(len(blobs), len(responses) - 1)]
             blobs.append(payload)
             self.send_response(status)
             for name, value in (headers[0] if headers else {}).items():
@@ -122,6 +126,122 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual(list(self.destination.parent.glob(".cloud-test-download-*")), [])
         self.assertNotIn(TOKEN, self.output.getvalue())
         self.assertNotIn("fixture-signed-query", self.output.getvalue())
+
+    def segment(self, header):
+        lo, hi = re.fullmatch(r"bytes=(\d+)-(\d+)", header).groups()
+        part = self.zipped[int(lo):int(hi) + 1]
+        return part, len(part), 206, {"Content-Range": f"bytes {lo}-{hi}/{len(self.zipped)}"}
+
+    @patch.object(download, "PARALLEL_THRESHOLD", 1)
+    def test_large_verified_archive_reassembles_concurrent_ranges_after_one_redirect(self):
+        barrier = threading.Barrier(download.STREAMS - 1, timeout=5)
+        seen = []
+
+        def ranges(header):
+            seen.append(header)
+            if not header.startswith("bytes=0-"):
+                barrier.wait()
+            return self.segment(header)
+
+        with endpoint([], ranges=ranges) as (url, requests, _):
+            self.fetch(url)
+        self.assertEqual(len(seen), download.STREAMS)
+        self.assertEqual([auth for path, auth in requests if path == "/api"], [f"Bearer {TOKEN}"])
+        self.assertTrue(all(auth is None for path, auth in requests if path.startswith("/blob")))
+        self.assertEqual(self.destination.read_bytes(), self.payload)
+        self.assert_scratch_removed()
+
+    @patch.object(download, "PARALLEL_THRESHOLD", 1)
+    def test_inconsistent_first_range_never_starts_more_requests(self):
+        def invalid(header):
+            data, length, status, _ = self.segment(header)
+            return data, length, status, {"Content-Range": "bytes 0-2/3"}
+
+        with endpoint([], ranges=invalid) as (url, _, blobs), self.assertRaisesRegex(ValueError, "inconsistent"):
+            self.fetch(url)
+        self.assertEqual(len(blobs), 1)
+        self.assertFalse(self.destination.exists())
+        self.assert_scratch_removed()
+
+    @patch.object(download, "PARALLEL_THRESHOLD", 1)
+    def test_incorrect_followup_range_fails_without_publication(self):
+        def ranges(header):
+            data, length, status, values = self.segment(header)
+            if not header.startswith("bytes=0-"):
+                values["Content-Range"] = "bytes 0-2/3"
+            return data, length, status, values
+
+        with endpoint([], ranges=ranges) as (url, _, _), self.assertRaisesRegex(ValueError, "inconsistent"):
+            self.fetch(url)
+        self.assertFalse(self.destination.exists())
+        self.assert_scratch_removed()
+
+    @patch.object(download, "PARALLEL_THRESHOLD", 1)
+    def test_interrupted_followup_resumes_only_the_contiguous_prefix(self):
+        resumed = []
+
+        def ranges(header):
+            if header.endswith("-"):
+                resumed.append(header)
+                return self.segment(header + str(len(self.zipped) - 1))
+            data, length, status, values = self.segment(header)
+            if not header.startswith("bytes=0-"):
+                return data[:-3], length, status, values
+            return data, length, status, values
+
+        with endpoint([], ranges=ranges) as (url, _, _):
+            self.fetch(url)
+        self.assertEqual(resumed, [f"bytes={len(self.zipped) // download.STREAMS}-"])
+        self.assertEqual(self.destination.read_bytes(), self.payload)
+        self.assert_scratch_removed()
+
+    @patch.object(download, "PARALLEL_THRESHOLD", 1)
+    def test_ignored_followup_range_retries_with_a_single_stream(self):
+        def ranges(header):
+            if header.startswith("bytes=0-"):
+                return self.segment(header)
+            return self.zipped, len(self.zipped), 200
+
+        with endpoint([], ranges=ranges) as (url, requests, _):
+            self.fetch(url)
+        self.assertEqual(sum(path == "/api" for path, _ in requests), 2)
+        self.assertTrue(all(auth is None for path, auth in requests if path.startswith("/blob")))
+        self.assertEqual(self.destination.read_bytes(), self.payload)
+        self.assert_scratch_removed()
+
+    @patch.object(download, "PARALLEL_THRESHOLD", 1)
+    def test_wrong_bytes_in_final_range_restart_with_an_independent_verified_download(self):
+        def ranges(header):
+            data, length, status, values = self.segment(header)
+            if header.endswith(f"-{len(self.zipped) - 1}"):
+                data = bytes([data[0] ^ 1]) + data[1:]
+            return data, length, status, values
+
+        with endpoint([(self.zipped, len(self.zipped), 200)], ranges=ranges) as (url, requests, _):
+            self.fetch(url)
+        self.assertEqual(sum(path == "/api" for path, _ in requests), 2)
+        self.assertIn("SHA256 differs", self.output.getvalue())
+        self.assertEqual(self.destination.read_bytes(), self.payload)
+        self.assert_scratch_removed()
+
+    @patch.object(download, "PARALLEL_THRESHOLD", 1)
+    def test_parallel_failure_does_not_publish_a_damaged_inner_archive(self):
+        self.zipped = zip_payload(self.payload[:-7])
+        self.artifact = metadata(self.zipped)
+        with endpoint([], ranges=self.segment) as (url, _, _), self.assertRaises(EOFError):
+            self.fetch(url)
+        self.assertFalse(self.destination.exists())
+        self.assert_scratch_removed()
+
+    @patch.object(download, "PARALLEL_THRESHOLD", 1)
+    def test_ignored_ranges_and_missing_digest_use_one_stream(self):
+        for digest in (self.artifact["digest"], None):
+            self.artifact["digest"] = digest
+            with endpoint([(self.zipped, len(self.zipped), 200)]) as (url, _, blobs):
+                self.fetch(url)
+            self.assertEqual(len(blobs), 1)
+            self.assertEqual(self.destination.read_bytes(), self.payload)
+            self.assert_scratch_removed()
 
     def test_interrupted_transfer_is_discarded_then_fresh_download_restores(self):
         with endpoint([(self.zipped[:500], len(self.zipped), 200),
