@@ -165,7 +165,7 @@ class IntelPrebuildTest(unittest.TestCase):
 
     def test_local_filter_only_comes_from_explicit_manual_input(self):
         trigger = self.workflow.get("on", self.workflow.get(True))
-        inputs = trigger["workflow_dispatch"]["inputs"]
+        inputs = trigger["workflow_call"]["inputs"]
         self.assertEqual(inputs["local_test_name"]["default"], "")
         self.assertEqual(inputs["local_test_name"]["type"], "string")
         self.assertEqual(self.step(LOCAL)["env"]["IOS_LOCAL_TEST_NAME"],

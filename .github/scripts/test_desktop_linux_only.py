@@ -49,14 +49,14 @@ class DesktopLinuxOnlyTest(unittest.TestCase):
                             self.assertEqual(artifact, "${{ github.run_id }}-ubuntu-latest")
         prepare = self.jobs["prepare-linux"]["steps"]
         upload = next(step for step in prepare if step.get("with", {}).get("path") == "appflowy_flutter.tar.gz")
-        self.assertEqual(upload["uses"], "actions/upload-artifact@v4")
+        self.assertRegex(upload["uses"], r"^actions/upload-artifact@[a-f0-9]{40}$")
         self.assertEqual(upload["with"]["name"], "${{ github.run_id }}-${{ matrix.os }}")
 
     def test_pdf_gate_uses_native_linux_ffi_pdfium_and_a_virtual_display(self):
         job = self.jobs["pdf_export_ui"]
         self.assertEqual(job["needs"], ["prepare-linux"])
         self.assertEqual(job["runs-on"], "ubuntu-latest")
-        self.assertEqual(job["if"], "always() && !cancelled() && !inputs.automation_editor_only")
+        self.assertTrue(job["if"].endswith("always() && !cancelled() && !inputs.automation_editor_only"))
         steps = job["steps"]
         install = next(step for step in steps if step.get("name") == "Install prerequisites")
         self.assertEqual(install["timeout-minutes"], 10)

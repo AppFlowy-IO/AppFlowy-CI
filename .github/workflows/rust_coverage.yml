@@ -1,52 +1,41 @@
 name: Rust-Coverage
-run-name: >-
-  [ci-v2 source=${{ github.event_name == 'pull_request' && github.repository || 'AppFlowy-IO/AppFlowy-Premium' }}
-  pr=${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'workflow_dispatch' && inputs.pr_number || (github.event.client_payload.event_type == 'pr_opened' || github.event.client_payload.event_type == 'pr_sync') && github.event.client_payload.pr_number || 'none' }}
-  parent=none]
-  ${{ github.workflow }}
 
+# The private caller owns the run, artifacts, caches and concurrency group.
 on:
-  repository_dispatch:
-    types: [private-repo-rust-coverage]
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      pr_number:
-        description: "PR number from private repo"
-        required: false
-        type: string
       pr_ref:
-        description: "Git ref to checkout from private repo"
-        required: false
+        description: Immutable Desktop commit selected by the private caller
         type: string
-        default: "main"
+        required: true
+    secrets:
+      CLOUD_READ_TOKEN:
+        required: true
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   FLUTTER_VERSION: "3.41.9"
   RUST_TOOLCHAIN: "1.92.0"
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.client_payload.event_type == 'push' && 'push' || 'validation' }}-${{ github.event.client_payload.pr_number || github.event.inputs.pr_number || github.ref }}
-  cancel-in-progress: true
-
 jobs:
   tests:
+    if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private
     runs-on: ubuntu-latest
     steps:
       - name: Checkout private repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: AppFlowy-IO/AppFlowy-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          ref: ${{ github.event.client_payload.pr_ref || github.event.inputs.pr_ref || 'main' }}
+          ref: ${{ inputs.pr_ref }}
+          persist-credentials: false
 
       - name: Install Rust toolchain
         id: rust_toolchain
-        uses: actions-rs/toolchain@v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          override: true
-          profile: minimal
 
       - name: Use the Flutter version pinned by the tested Desktop source
         # Desktop pins Flutter in appflowy_flutter/.fvmrc; revisions without
@@ -66,7 +55,7 @@ jobs:
 
       - name: Install flutter
         id: flutter
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           channel: "stable"
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -78,7 +67,7 @@ jobs:
           cargo install --force --locked cargo-make
           cargo install --force --locked duckscript_cli
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: ubuntu-latest
 
@@ -91,14 +80,29 @@ jobs:
           cargo install grcov
           rustup component add llvm-tools-preview
 
+      - name: Check out the exact CI runtime tools
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: AppFlowy-IO/AppFlowy-CI
+          ref: ${{ job.workflow_sha }}
+          path: .desktop-ci-tools
+          persist-credentials: false
+
+      - name: Fetch private Cargo dependencies
+        working-directory: frontend/rust-lib
+        env:
+          CARGO_GIT_TOKEN: ${{ secrets.CLOUD_READ_TOKEN }}
+        run: |
+          python3 -I -B "$GITHUB_WORKSPACE/.desktop-ci-tools/.github/scripts/with_private_cargo_auth.py" cargo fetch
+
       - name: Run tests with coverage
         working-directory: frontend
         run: cargo make rust_unit_test_with_coverage
 
-      - name: Upload coverage reports to Codecov
-        uses: codecov/codecov-action@v4
+      - name: Retain coverage in the private run
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          file: ./frontend/coverage/lcov.info
-          flags: rust
           name: rust-coverage
-          fail_ci_if_error: false
+          path: frontend/rust-lib/target/coverage.lcov
+          if-no-files-found: error
+          retention-days: 7

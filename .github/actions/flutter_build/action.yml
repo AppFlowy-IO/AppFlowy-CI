@@ -25,6 +25,11 @@ runs:
   using: "composite"
 
   steps:
+    - name: Require a private workspace
+      if: github.event.repository.private != true
+      shell: bash
+      run: exit 1
+
     - name: Install Rust toolchain
       id: rust_toolchain
       uses: actions-rs/toolchain@v1
@@ -133,8 +138,10 @@ runs:
       run: flutter analyze .
       shell: bash
 
-    - name: Compress appflowy_flutter
-      run: tar -czf appflowy_flutter.tar.gz frontend/appflowy_flutter
+    - name: Package generated Flutter files
+      run: |
+        git ls-files --others --modified -z -- frontend/appflowy_flutter |
+          tar --null --no-recursion -czf appflowy_flutter.tar.gz -T -
       shell: bash
 
     - uses: actions/upload-artifact@v4

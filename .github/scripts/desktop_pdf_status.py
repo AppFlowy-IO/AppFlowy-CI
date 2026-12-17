@@ -101,20 +101,20 @@ def legacy_source(workspace: Path, kind: str) -> bool:
     return not (workspace / CONTRACT).exists() and not feature.exists()
 
 
-def source_sha(workspace: Path, event: dict, event_name: str, kind: str = "rust") -> str | None:
-    if event_name not in {"repository_dispatch", "workflow_dispatch"}:
+def pr_revision(workspace: Path, event: dict, event_name: str) -> tuple[str, str] | None:
+    if event_name != "pull_request" or event.get("repository", {}).get("full_name") != REPOSITORY:
         return None
-    payload = event.get("client_payload", {}) if event_name == "repository_dispatch" else event.get("inputs", {})
-    # Only PR-triggered private runs publish cross-repository statuses.
-    if not re.fullmatch(r"[1-9][0-9]*", str(payload.get("pr_number", ""))):
-        return None
-    expected = payload.get("pr_ref", "")
+    pr = event["pull_request"]
+    number = str(pr["number"])
+    if not re.fullmatch(r"[1-9][0-9]*", number):
+        raise ValueError("Invalid Desktop PR number")
+    expected = pr["head"]["sha"]
     if not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{40}", expected):
         raise ValueError("PDF status requires an immutable Desktop pr_ref SHA")
     actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=workspace, text=True).strip()
     if actual != expected:
         raise ValueError(f"Desktop checkout {actual} does not match requested SHA {expected}")
-    return actual
+    return number, actual
 
 
 def outcome(workspace: Path, kind: str, state: str, result: dict,
@@ -135,15 +135,14 @@ def outcome(workspace: Path, kind: str, state: str, result: dict,
 def publish(workspace: Path, state: str, gate_result: Path | None, kind: str = "rust",
             job_status: str = "success", gate_outcome: str = "skipped") -> int:
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    sha = source_sha(workspace, event, os.environ["GITHUB_EVENT_NAME"], kind)
-    if sha is None:
+    revision = pr_revision(workspace, event, os.environ["GITHUB_EVENT_NAME"])
+    if revision is None:
         print("No private Desktop PR revision to report")
         return 0
-    payload = event.get("client_payload", {}) if os.environ["GITHUB_EVENT_NAME"] == "repository_dispatch" else event.get("inputs", {})
-    pr_number = str(payload["pr_number"])
+    pr_number, sha = revision
     pr = github_json("GET", f"pulls/{pr_number}")
-    if pr.get("head", {}).get("sha") != sha:
-        print("Desktop PR advanced; skipping this older revision's status")
+    if pr.get("head", {}).get("sha") != sha or pr.get("state") == "closed" or pr.get("draft"):
+        print("Desktop PR advanced, closed or returned to draft. Skipping status.")
         return 0
     if state == "pending" and gate_result:
         gate_result.unlink(missing_ok=True)

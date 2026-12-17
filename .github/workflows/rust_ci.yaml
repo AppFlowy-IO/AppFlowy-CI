@@ -1,24 +1,13 @@
 name: Rust-CI
-run-name: >-
-  [ci-v2 source=${{ github.event_name == 'pull_request' && github.repository || 'AppFlowy-IO/AppFlowy-Premium' }}
-  pr=${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'workflow_dispatch' && inputs.pr_number || (github.event.client_payload.event_type == 'pr_opened' || github.event.client_payload.event_type == 'pr_sync') && github.event.client_payload.pr_number || 'none' }}
-  parent=none]
-  ${{ github.workflow }}
 
+# The private caller owns the run, artifacts, caches and concurrency group.
 on:
-  repository_dispatch:
-    types: [private-repo-rust-ci]
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      pr_number:
-        description: "PR number from private repo"
-        required: false
-        type: string
       pr_ref:
-        description: "Git ref to checkout from private repo"
-        required: false
+        description: Immutable Desktop commit selected by the private caller
         type: string
-        default: "main"
+        required: true
       cloud_source_sha:
         description: "Optional exact Cloud source SHA; requires cloud_image_run_id and immutable pr_ref"
         required: false
@@ -27,6 +16,18 @@ on:
         description: "Successful private image build for cloud_source_sha (manual premerge validation)"
         required: false
         type: string
+    secrets:
+      CLOUD_READ_TOKEN:
+        required: true
+      CI_OPENAI_API_KEY:
+        required: true
+      DOCKER_HUB_USERNAME:
+        required: true
+      DOCKER_HUB_ACCESS_TOKEN:
+        required: true
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -40,35 +41,27 @@ env:
   # Disable incremental compilation in CI (faster clean builds)
   CARGO_INCREMENTAL: "0"
 
-concurrency:
-  # A manual CI-branch validation must coexist with automatic main runs for the
-  # same private PR. Retries within that CI branch still replace older attempts.
-  # Merges to one branch share a group: a running post-merge run finishes, and a newer merge
-  # replaces a run that is still waiting. Each run tests the commit of its own merge.
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.ref != format('refs/heads/{0}', github.event.repository.default_branch) && format('ci-branch-{0}', github.ref) || github.event.client_payload.event_type == 'push' && 'push' || 'validation' }}-${{ github.event.client_payload.event_type == 'push' && github.event.client_payload.push_branch || github.event.client_payload.pr_number || github.event.inputs.pr_number || github.event.client_payload.pr_ref || github.event.inputs.pr_ref || github.ref }}
-  cancel-in-progress: ${{ github.event.client_payload.event_type != 'push' }}
-
 jobs:
   lint:
+    if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private
     name: Lint
     runs-on: ubuntu-latest
     steps:
       - name: Checkout private repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: AppFlowy-IO/AppFlowy-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          ref: ${{ github.event.client_payload.pr_ref || github.event.inputs.pr_ref || 'main' }}
+          ref: ${{ inputs.pr_ref }}
+          persist-credentials: false
 
       - name: Check out the exact CI runtime tools
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: AppFlowy-IO/AppFlowy-CI
-          ref: ${{ github.sha }}
+          ref: ${{ job.workflow_sha }}
           path: .desktop-ci-tools
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
 
@@ -76,20 +69,20 @@ jobs:
         run: python3 .desktop-ci-tools/.github/scripts/select_desktop_toolchain.py --source frontend --fallback-rust "$RUST_TOOLCHAIN"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
 
       - name: Install Dart SDK
-        uses: dart-lang/setup-dart@v1
+        uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1
 
       - name: Install protoc-gen-dart
         run: |
           dart pub global activate protoc_plugin 21.1.2
           echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: ${{ runner.os }}
           shared-key: "rust-ci"
@@ -98,30 +91,31 @@ jobs:
           workspaces: |
             frontend/rust-lib
 
-      - name: Configure Git credentials for Cargo
+      - name: Fetch private Cargo dependencies
+        working-directory: frontend/rust-lib
+        env:
+          CARGO_GIT_TOKEN: ${{ secrets.CLOUD_READ_TOKEN }}
         run: |
-          git config --global credential.helper store
-          echo "https://${{ secrets.ADMIN_GITHUB_TOKEN }}:x-oauth-basic@github.com" > ~/.git-credentials
+          python3 -I -B "$GITHUB_WORKSPACE/.desktop-ci-tools/.github/scripts/with_private_cargo_auth.py" cargo fetch
 
       - name: Build (generate code from build.rs)
         working-directory: frontend/rust-lib
-        env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
         run: cargo check --workspace --no-default-features --features="dart"
 
       - name: rustfmt rust-lib
         run: cargo fmt --all -- --check
-        env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
         working-directory: frontend/rust-lib/
 
       - name: clippy rust-lib
         run: cargo clippy --all-targets -- -D warnings
-        env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
         working-directory: frontend/rust-lib
 
   test:
+    if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
     name: Tests (${{ matrix.test_group }})
     runs-on: ubuntu-latest
     env:
@@ -147,7 +141,7 @@ jobs:
             test_modules: ""
     steps:
       - name: Set timezone for action
-        uses: szenius/set-timezone@v2.0
+        uses: szenius/set-timezone@1f9716b0f7120e344f0c62bb7b1ee98819aefd42 # v2.0
         with:
           timezoneLinux: "US/Pacific"
 
@@ -160,21 +154,20 @@ jobs:
           sudo docker image prune --all --force
 
       - name: Checkout private repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: AppFlowy-IO/AppFlowy-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          ref: ${{ github.event.client_payload.pr_ref || github.event.inputs.pr_ref || 'main' }}
+          ref: ${{ inputs.pr_ref }}
+          persist-credentials: false
 
       - name: Check out the exact CI runtime tools
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: AppFlowy-IO/AppFlowy-CI
-          ref: ${{ github.sha }}
+          ref: ${{ job.workflow_sha }}
           path: .desktop-ci-tools
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
 
@@ -184,20 +177,20 @@ jobs:
       - name: Mark the Desktop PDF regression gate pending
         if: matrix.test_group == 'integration_group2'
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 .desktop-ci-tools/.github/scripts/desktop_pdf_status.py \
             --workspace frontend/rust-lib --state pending \
             --gate-result "$RUNNER_TEMP/pdf-regression/gate-result.json"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
 
       - name: Install Dart SDK
-        uses: dart-lang/setup-dart@v1
+        uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1
 
       - name: Install protoc-gen-dart
         run: |
@@ -206,7 +199,7 @@ jobs:
 
       - name: Setup sccache
         id: sccache
-        uses: mozilla-actions/sccache-action@v0.0.6
+        uses: mozilla-actions/sccache-action@9e326ebed976843c9932b3aa0e021c6f50310eb4 # v0.0.6
         continue-on-error: true
 
       - name: Configure sccache
@@ -236,7 +229,7 @@ jobs:
             echo "⚠ sccache server startup failed, proceeding without it"
           fi
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: ${{ runner.os }}
           shared-key: "rust-ci"
@@ -246,12 +239,13 @@ jobs:
             frontend/rust-lib
 
       - name: Checkout AppFlowy-Cloud-Premium code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
           path: AppFlowy-Cloud-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          ref: ${{ github.event.client_payload.cloud_source_sha || inputs.cloud_source_sha || 'main' }}
+          token: ${{ secrets.CLOUD_READ_TOKEN }}
+          persist-credentials: false
+          ref: ${{ inputs.cloud_source_sha || 'main' }}
 
       - name: Clean and Run Docker-Compose
         working-directory: AppFlowy-Cloud-Premium
@@ -272,13 +266,15 @@ jobs:
 
       - name: Prepare Server environment
         working-directory: AppFlowy-Cloud-Premium
+        env:
+          OPENAI_KEY: ${{ secrets.CI_OPENAI_API_KEY }}
         run: |
           cp deploy.env .env
           sed -i 's|RUST_LOG=.*|RUST_LOG=appflowy_cloud=debug,appflowy_collaborate=debug,appflowy_worker=debug|' .env
           sed -i 's|GOTRUE_MAILER_AUTOCONFIRM=.*|GOTRUE_MAILER_AUTOCONFIRM=true|' .env
           sed -i 's|API_EXTERNAL_URL=.*|API_EXTERNAL_URL=http://localhost|' .env
           sed -i 's|APPFLOWY_SPAM_DETECT_ENABLED=.*|APPFLOWY_SPAM_DETECT_ENABLED=false|' .env
-          sed -i 's|AI_OPENAI_API_KEY=.*|AI_OPENAI_API_KEY=${{ secrets.CI_OPENAI_API_KEY }}|' .env
+          sed -i "s|AI_OPENAI_API_KEY=.*|AI_OPENAI_API_KEY=$OPENAI_KEY|" .env
           sed -i 's|APPFLOWY_DATABASE_BLOB_APPEND_FLUSH_INTERVAL_MS=.*|APPFLOWY_DATABASE_BLOB_APPEND_FLUSH_INTERVAL_MS=500|' .env
           sed -i 's|^# APPFLOWY_S3_PRESIGNED_URL_ENDPOINT=.*|APPFLOWY_S3_PRESIGNED_URL_ENDPOINT=${APPFLOWY_BASE_URL}/minio-api|' .env
 
@@ -290,18 +286,21 @@ jobs:
           echo 'APPFLOWY_INVITE_RATE_LIMIT_PER_HOUR=0' >> .env
           echo 'APPFLOWY_INVITE_RATE_LIMIT_PER_DAY=0' >> .env
 
-          cat .env
-
-          docker login -u appflowyinc -p ${{ secrets.DOCKER_TOKEN }}
+      - name: Log in to Docker Hub
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
 
       - name: Start the verified exact Cloud runtime
         id: exact-cloud
         uses: ./.desktop-ci-tools/.github/actions/desktop-cloud-runtime
         with:
-          cloud-source-sha: ${{ github.event.client_payload.cloud_source_sha || inputs.cloud_source_sha }}
-          image-run-id: ${{ github.event.client_payload.cloud_image_run_id || inputs.cloud_image_run_id }}
-          desktop-ref: ${{ github.event.client_payload.pr_ref || inputs.pr_ref || 'main' }}
-          github-token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          cloud-source-sha: ${{ inputs.cloud_source_sha }}
+          image-run-id: ${{ inputs.cloud_image_run_id }}
+          desktop-ref: ${{ inputs.pr_ref }}
+          github-token: ${{ secrets.CLOUD_READ_TOKEN }}
+          ci-tools-ref: ${{ job.workflow_sha }}
         env:
           APP_ENVIRONMENT: local
 
@@ -360,21 +359,15 @@ jobs:
         run: |
           docker compose -f docker-compose-ci.yml logs ai
 
-      - name: Configure Git credentials for Cargo
-        run: |
-          git config --global credential.helper store
-          echo "https://${{ secrets.ADMIN_GITHUB_TOKEN }}:x-oauth-basic@github.com" > ~/.git-credentials
-
-      - name: Fetch dependencies
+      - name: Fetch private Cargo dependencies
         working-directory: frontend/rust-lib
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-        run: cargo fetch
+          CARGO_GIT_TOKEN: ${{ secrets.CLOUD_READ_TOKEN }}
+        run: |
+          python3 -I -B "$GITHUB_WORKSPACE/.desktop-ci-tools/.github/scripts/with_private_cargo_auth.py" cargo fetch
 
       - name: Build (generate code from build.rs)
         working-directory: frontend/rust-lib
-        env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
         run: cargo check --workspace --no-default-features --features="dart"
 
       - name: Install workspace plan fixture client
@@ -407,7 +400,7 @@ jobs:
 
       - name: Upload PDF regression evidence
         if: always() && matrix.test_group == 'integration_group2'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-pdf-regression-${{ github.run_id }}
           path: ${{ runner.temp }}/pdf-regression
@@ -417,7 +410,7 @@ jobs:
       - name: Publish the Desktop PDF regression result
         if: always() && matrix.test_group == 'integration_group2'
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           PDF_JOB_STATUS: ${{ job.status }}
           PDF_GATE_OUTCOME: ${{ steps.pdf-regression.outcome || 'skipped' }}
         run: |
@@ -435,7 +428,6 @@ jobs:
           af_cloud_test_base_url: http://localhost
           af_cloud_test_ws_url: ws://localhost/ws/v2
           af_cloud_test_gotrue_url: http://localhost/gotrue
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
         run: |
           set -e
           echo "Running tests for ${{ matrix.test_group }}"
@@ -485,7 +477,7 @@ jobs:
 
       - name: Upload exact Cloud runtime manifest
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-cloud-manifest-${{ matrix.test_group }}
           path: ${{ runner.temp }}/desktop-cloud-manifest.json
@@ -494,7 +486,7 @@ jobs:
 
       - name: Upload Appflowy-Cloud logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: appflowy-cloud-logs-${{ matrix.test_group }}
           path: |

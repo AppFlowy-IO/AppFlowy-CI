@@ -130,10 +130,9 @@ class MobileCloudWorkflowTest(unittest.TestCase):
             "${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.test_runner == '4' "
             "&& '[4]' || github.event_name == 'workflow_dispatch' && inputs.test_runner == '3' "
             "&& '[3]' || '[1,2,3,4]') }}"})
-        inputs = self.workflow[True]["workflow_dispatch"]["inputs"]
-        self.assertEqual(inputs["test_runner"]["options"], ["all", "3", "4"])
+        inputs = self.workflow[True]["workflow_call"]["inputs"]
         self.assertEqual(inputs["test_runner"]["default"], "all")
-        self.assertEqual(inputs["test_runner"]["type"], "choice")
+        self.assertEqual(inputs["test_runner"]["type"], "string")
         self.assertEqual(self.job["runs-on"],
                          "${{ matrix.test_number == 4 && 'macos-15-intel' || 'macos-latest' }}")
         local = self.step("Run Flutter integration tests (runner ${{ matrix.test_number }})")
@@ -156,8 +155,8 @@ class MobileCloudWorkflowTest(unittest.TestCase):
         self.assertIn("steps.local-mobile-tests.outcome == 'failure'", discovery["if"])
         self.assertIn("steps.local-mobile-tests.outcome == 'success'", discovery["if"])
         tools = self.step("Checkout workflow tools")
-        self.assertIn("!cancelled()", tools["if"])
-        self.assertIn("steps.cloud-discovery.outputs.enabled == 'true'", tools["if"])
+        self.assertLess(self.steps.index(tools), self.steps.index(self.step("Fetch private Cargo dependencies")))
+        self.assertIn("steps.cloud-discovery.outputs.enabled == 'true'", self.step("Checkout Cloud fixture")["if"])
         previous = tools
         for name in (
             "Checkout Cloud fixture", "Prepare private Cloud and simulator configuration",
@@ -279,7 +278,7 @@ class MobileCloudWorkflowTest(unittest.TestCase):
                 self.assertFalse(output.exists())
 
     def test_exact_runtime_reuses_the_source_verified_composite(self):
-        inputs = self.workflow[True]["workflow_dispatch"]["inputs"]
+        inputs = self.workflow[True]["workflow_call"]["inputs"]
         for name in ("cloud_source_sha", "cloud_image_run_id"):
             self.assertEqual(inputs[name]["type"], "string")
             self.assertFalse(inputs[name]["required"])
@@ -288,11 +287,11 @@ class MobileCloudWorkflowTest(unittest.TestCase):
         self.assertEqual(exact["with"]["cloud-source-sha"], "${{ env.CLOUD_SOURCE_SHA }}")
         self.assertEqual(exact["with"]["image-run-id"], "${{ env.CLOUD_IMAGE_RUN_ID }}")
         self.assertEqual(exact["with"]["desktop-ref"],
-                         "${{ github.event.client_payload.pr_ref || inputs.pr_ref || 'main' }}")
+                         "${{ inputs.pr_ref }}")
         self.assertEqual(exact["with"]["cloud-path"], ".mobile-cloud")
         self.assertEqual(self.step("Checkout Cloud fixture")["with"]["ref"],
-                         "${{ github.event.client_payload.cloud_source_sha || inputs.cloud_source_sha || 'main' }}")
-        self.assertEqual(self.step("Checkout workflow tools")["with"]["ref"], "${{ github.sha }}")
+                         "${{ inputs.cloud_source_sha || 'main' }}")
+        self.assertEqual(self.step("Checkout workflow tools")["with"]["ref"], "${{ job.workflow_sha }}")
         self.assertIn("steps.exact-cloud.outcome == 'success'",
                       self.step("Start job-owned Cloud services")["if"])
         self.assertIn("desktop-cloud-manifest.json", self.step("Upload Cloud image identities")["with"]["path"])
@@ -361,7 +360,7 @@ class MobileCloudWorkflowTest(unittest.TestCase):
         self.assertIn("matrix.test_number == 4 && 'x86_64-apple-ios'", env["IOS_RUST_TARGET"])
         self.assertIn("matrix.test_number == 4 && 'development-ios-x86_64-sim'", env["IOS_BUILD_PROFILE"])
         toolchain = self.step("Install Rust toolchain")
-        self.assertEqual(toolchain["with"]["target"], "${{ env.IOS_RUST_TARGET }}")
+        self.assertEqual(toolchain["with"]["targets"], "${{ env.IOS_RUST_TARGET }}")
         self.assertIn('rustup target install "$IOS_RUST_TARGET"', self.step("Install prerequisites")["run"])
         build = self.step("Build AppFlowy")["run"]
         self.assertEqual(build.count('cargo make --profile "$IOS_BUILD_PROFILE"'), 2)
@@ -458,7 +457,7 @@ class MobileCloudWorkflowTest(unittest.TestCase):
             checkout = self.step(name)
             self.assertLess(self.steps.index(desktop), self.steps.index(checkout))
             self.assertTrue(checkout["with"]["path"].startswith(".mobile-"))
-        self.assertEqual(self.step("Checkout workflow tools")["with"]["ref"], "${{ github.sha }}")
+        self.assertEqual(self.step("Checkout workflow tools")["with"]["ref"], "${{ job.workflow_sha }}")
 
     def test_latest_images_and_scoped_cleanup_have_no_global_prune(self):
         for variable in ("APPFLOWY_CLOUD_VERSION", "APPFLOWY_WORKER_VERSION", "APPFLOWY_HISTORY_VERSION"):

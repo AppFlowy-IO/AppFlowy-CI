@@ -320,7 +320,8 @@ class PdfStatusTest(unittest.TestCase):
         (self.root / gate.TEST_SOURCE).parent.mkdir(parents=True)
         (self.root / gate.TEST_SOURCE).touch()
         self.sha = "a" * 40
-        self.event = {"client_payload": {"pr_number": "1545", "pr_ref": self.sha}}
+        self.event = {"repository": {"full_name": status.REPOSITORY},
+                      "pull_request": {"number": 1545, "head": {"sha": self.sha}}}
         self.pages = {1: []}
         self.posts = []
 
@@ -338,8 +339,8 @@ class PdfStatusTest(unittest.TestCase):
         result_path = self.root / "gate.json"
         if result is not None:
             result_path.write_text(json.dumps(result))
-        environment = {"GITHUB_EVENT_PATH": str(event_path), "GITHUB_EVENT_NAME": "repository_dispatch",
-                       "GITHUB_REPOSITORY": "AppFlowy-IO/AppFlowy-CI", "GITHUB_RUN_ID": "123",
+        environment = {"GITHUB_EVENT_PATH": str(event_path), "GITHUB_EVENT_NAME": "pull_request",
+                       "GITHUB_REPOSITORY": status.REPOSITORY, "GITHUB_RUN_ID": "123",
                        "GH_TOKEN": "fixture-token"}
         def api(method, path, data=None):
             if actual_pr_sha is not None and method == "GET" and "files?" not in path:
@@ -350,9 +351,10 @@ class PdfStatusTest(unittest.TestCase):
              patch.object(status, "github_json", side_effect=api):
             status.publish(self.root, state, result_path)
 
-    def source_sha(self, actual=None, event_name="repository_dispatch"):
+    def source_sha(self, actual=None, event_name="pull_request"):
         with patch.object(status.subprocess, "check_output", return_value=(actual or self.sha) + "\n"):
-            return status.source_sha(self.root, self.event, event_name)
+            revision = status.pr_revision(self.root, self.event, event_name)
+            return revision[1] if revision else None
 
     def test_actual_checkout_must_match_immutable_requested_sha(self):
         self.assertEqual(self.source_sha(), self.sha)
@@ -360,11 +362,14 @@ class PdfStatusTest(unittest.TestCase):
             self.source_sha("b" * 40)
 
     def test_mutable_branch_cannot_receive_a_required_passing_status(self):
-        self.event["client_payload"]["pr_ref"] = "main"
+        self.event["pull_request"]["head"]["sha"] = "main"
         with self.assertRaisesRegex(ValueError, "immutable"):
             self.source_sha()
 
-    def test_public_ci_pr_does_not_publish_a_private_status(self):
+    def test_only_native_desktop_prs_publish_statuses(self):
+        for event in ("push", "workflow_dispatch", "repository_dispatch", "pull_request_target"):
+            self.assertIsNone(self.source_sha(event_name=event))
+        self.event["repository"]["full_name"] = "AppFlowy-IO/AppFlowy-CI"
         self.assertIsNone(self.source_sha(event_name="pull_request"))
 
     def test_legacy_ref_without_pdf_target_has_explicit_not_applicable_status(self):
@@ -625,7 +630,7 @@ class PdfWorkflowTest(unittest.TestCase):
                 select = next(i for i, step in enumerate(steps) if step.get("name") == "Select SDK pins from the tested Desktop source")
                 install = next(i for i, step in enumerate(steps) if step.get("name") == "Install Rust toolchain")
                 self.assertLess(select, install)
-                self.assertEqual(steps[install]["uses"], "dtolnay/rust-toolchain@stable")
+                self.assertRegex(steps[install]["uses"], r"^dtolnay/rust-toolchain@[a-f0-9]{40}$")
 
     def test_focused_result_is_published_before_unrelated_module_tests(self):
         steps = yaml.safe_load((WORKFLOWS / "rust_ci.yaml").read_text())["jobs"]["test"]["steps"]
@@ -644,7 +649,7 @@ class PdfWorkflowTest(unittest.TestCase):
         self.assertNotIn("prepare-windows", jobs)
         self.assertEqual(job["runs-on"], "ubuntu-latest")
         self.assertEqual(job["needs"], ["prepare-linux"])
-        self.assertEqual(job["if"], "always() && !cancelled() && !inputs.automation_editor_only")
+        self.assertTrue(job["if"].endswith("always() && !cancelled() && !inputs.automation_editor_only"))
         steps = job["steps"]
         checkout = next(step for step in steps if step.get("name") == "Checkout private repository")
         self.assertFalse(checkout["with"]["persist-credentials"])
@@ -656,7 +661,7 @@ class PdfWorkflowTest(unittest.TestCase):
         prepare_names = [step.get("name") for step in prepare["steps"]]
         self.assertLess(prepare_names.index("Build AppFlowy"),
                         prepare_names.index("Clean cargo build artifacts"))
-        download = next(step for step in steps if step.get("uses") == "actions/download-artifact@v4"
+        download = next(step for step in steps if step.get("uses", "").startswith("actions/download-artifact@")
                         and "name" in step["with"])
         self.assertEqual(download["with"]["name"], "${{ github.run_id }}-ubuntu-latest")
         upload = next(step for step in steps if step.get("name") == "Upload PDF UI regression evidence")
@@ -685,7 +690,8 @@ class PdfWorkflowTest(unittest.TestCase):
                 # Python AST attribute names cannot contain GitHub job-ID hyphens.
                 condition = condition.replace("needs.prepare-linux", "needs.prepare_linux")
                 for cancelled, focused, should_run in ((False, False, True), (True, False, False), (False, True, False)):
-                    context = {"cancelled": cancelled, "inputs": {"automation_editor_only": focused}, "needs": {
+                    context = {"github": {"repository": status.REPOSITORY, "event": {"repository": {"private": True}}},
+                               "cancelled": cancelled, "inputs": {"automation_editor_only": focused}, "needs": {
                         "prepare_linux": {"result": "cancelled" if cancelled else "failure", "outputs": {}},
                     }}
                     self.assertEqual(evaluate_expression(condition, context), should_run)

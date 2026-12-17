@@ -79,8 +79,14 @@ class ApiError(RuntimeError):
 
 
 def api(method, path):
+    env = os.environ.copy()
+    web_token = env.pop("WEB_ACTIONS_TOKEN", "")
+    if path.startswith(f"repos/{WEB_REPO}/"):
+        if not web_token:
+            raise ApiError("Web interop cleanup requires WEB_ACTIONS_TOKEN")
+        env["GH_TOKEN"] = web_token
     result = subprocess.run(
-        ["gh", "api", "--method", method, path], text=True,
+        ["gh", "api", "--method", method, path], text=True, env=env,
         capture_output=True, timeout=30,
     )
     if result.returncode:
@@ -544,7 +550,7 @@ def terminal_integrations_since(start, request):
                 break
 
 
-def cleanup(request=api, *, apply=False, peers=public_manifest_peers):
+def cleanup(request=api, *, apply=False, peers=public_manifest_peers, desktop_drafts=False):
     """Read trusted API identities; missing legacy dispatch metadata is never guessed."""
     from manifest_peers import PEERS
 
@@ -627,13 +633,32 @@ def cleanup(request=api, *, apply=False, peers=public_manifest_peers):
                native_pr=number if repo == CLIENT_REPO else None, draft_pr=number)
         return True
 
+    if desktop_drafts:
+        # A cancelled Desktop dispatcher can leave a queued Web child.
+        for repo in (CLIENT_REPO, WEB_REPO):
+            try:
+                workflow = WEB_INTEROP_WORKFLOW if repo == WEB_REPO else None
+                for run in active_runs(repo, request, workflow=workflow):
+                    try:
+                        number = (desktop_interop_pr(run, request) if repo == WEB_REPO
+                                  else native_pr_number(run, request, base_repo=CLIENT_REPO))
+                        cancel_draft(repo, run, number)
+                    except (ApiError, subprocess.TimeoutExpired) as error:
+                        errors.append(str(error))
+            except (ApiError, subprocess.TimeoutExpired) as error:
+                errors.append(str(error))
+        if errors:
+            raise RuntimeError("\n".join(errors))
+        return planned
+
     runs = list(active_runs(CI_REPO, request))
     for run in runs:
         try:
             if cancel_native(CI_REPO, run):
                 continue
             info = identity(run)
-            if info and info[0] == CLIENT_REPO and cancel_draft(CI_REPO, run, info[1]):
+            # Desktop owns its run lifecycle. Never query private Desktop PRs here.
+            if info and info[0] == CLIENT_REPO:
                 continue
             if info and info[1] and merged(info[0], info[1]):
                 cancel(CI_REPO, run, f"{info[0]} PR #{info[1]} is merged")
@@ -738,20 +763,6 @@ def cleanup(request=api, *, apply=False, peers=public_manifest_peers):
                         commercial_builds.remove((run, commercial))
     except (ApiError, subprocess.TimeoutExpired) as error:
         errors.append(str(error))
-    # A cancelled Desktop dispatcher can leave a queued Web child. The periodic
-    # sweep also catches runs GitHub had not yet indexed at draft conversion.
-    for repo in (CLIENT_REPO, WEB_REPO):
-        try:
-            workflow = WEB_INTEROP_WORKFLOW if repo == WEB_REPO else None
-            for run in active_runs(repo, request, workflow=workflow):
-                try:
-                    number = (desktop_interop_pr(run, request) if repo == WEB_REPO
-                              else native_pr_number(run, request, base_repo=CLIENT_REPO))
-                    cancel_draft(repo, run, number)
-                except (ApiError, subprocess.TimeoutExpired) as error:
-                    errors.append(str(error))
-        except (ApiError, subprocess.TimeoutExpired) as error:
-            errors.append(str(error))
     if errors:
         raise RuntimeError("\n".join(errors))
     print(f"{len(planned)} obsolete runs {'cancelled' if apply else 'identified'}.", flush=True)
@@ -760,6 +771,7 @@ def cleanup(request=api, *, apply=False, peers=public_manifest_peers):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--desktop-drafts", action="store_true", help="Only private Desktop drafts and their Web jobs")
     parser.add_argument("--apply", action="store_true", help="Cancel runs; default is a dry run")
     parser.add_argument("--check-pr", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--find-children", action="store_true", help=argparse.SUPPRESS)
@@ -783,6 +795,10 @@ def main():
                 print(f"{name}: {url}")
     elif args.failed_manifest:
         stop_failed_manifest(*args.failed_manifest, args.source_sha, apply=args.apply)
+    elif args.desktop_drafts:
+        if os.environ.get("GITHUB_REPOSITORY") != CLIENT_REPO:
+            parser.error("Desktop draft cleanup must run in the Desktop repository")
+        cleanup(apply=args.apply, desktop_drafts=True)
     else:
         cleanup(apply=args.apply)
 
