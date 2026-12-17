@@ -105,7 +105,7 @@ def find_manifest(source, parent, attempt, pr, *, request=None, now=time.monoton
             # An earlier successful attempt can supply the lock on a failed-job rerun.
             # Check the requester only after searching those artifacts.
             check_job_failure(read, f"repos/{REPOSITORY}/actions/runs/{parent}/attempts/{attempt}/jobs?per_page=100",
-                              "Wait for self-hosted images and Cloud test binaries",
+                              "Wait for standard services and Cloud test binaries",
                               f"https://github.com/{REPOSITORY}/actions/runs/{parent}/attempts/{attempt}")
         sleep(min(15 if now() - start < 120 else 60, max(0, deadline - now())))
     raise BuildWaitTimeout(timeout_message)
