@@ -24,7 +24,7 @@ CoreSimulator. Setup has a 15-minute bound. Compose concurrency is two for both
 legacy and exact-source fixtures.
 
 The automatic lane keeps its matching x86 simulator build. The separate
-`ios_ci_test.yaml` workflow stays unchanged; the default iOS matrix still uses
+`ios_ci_test.yaml` workflow is a separate manual diagnostic; the default iOS matrix still uses
 four runner slots. Intel has a 210-minute job provisioning window; the other
 jobs remain at 120 minutes. Local and Cloud functional limits remain 60 and
 20 minutes.
@@ -79,14 +79,12 @@ Both exact inputs are required together. A missing artifact or provenance failur
 fails the job; registry images cannot replace a failed exact request. The saved
 runtime manifest records the Desktop, Cloud and CI revisions and image identities.
 
-Manual `workflow_dispatch` accepts `test_runner=4` to run only the existing fourth
-job, including its local suite and focused Cloud phase. Omit it or select `all`
-for the normal four jobs. Repository dispatch and pull requests retain all four
-jobs. To validate a CI branch before merge, select that workflow branch with
-`--ref`, pass the feature's immutable Desktop SHA as `pr_ref`, and reuse its image
-build with the two exact inputs. Wait for active related runs before dispatching:
-the concurrency key includes `pr_number`, so another run for that PR can cancel
-its current iOS run. An iOS-only dispatch does not repeat Flutter/Rust pipelines.
+Run `desktop_ci.yml` in the private Desktop repository with `suite=ios` and
+`test_runner=4` to run the fourth job, including its local suite and focused Cloud
+phase. Omit the runner or select `all` for the normal four jobs. To test a specific
+CI revision, pin it in the Desktop caller on your branch and select that branch
+with `--ref`. Pass the tested Desktop SHA as `pr_ref` and supply both exact image
+inputs for paired validation. Manual runs have a separate concurrency group.
 
 Select `test_runner=3` to diagnose the existing ARM runner's loading/launch path
 without repeating the other three jobs. Runner 3 retains verbose/expanded local
@@ -99,7 +97,7 @@ regex with alternation to select a predecessor and the stalled case in their
 existing registration order. The input is passed as one literal argument and
 the job summary marks the local coverage as partial. The target, simulator,
 prebuild, assertions and Cloud suite stay the same. An empty value runs the full
-local suite; repository dispatch ignores this manual diagnostic input. A filtered
+local suite. Automatic PR and push runs ignore this manual diagnostic input. A filtered
 success does not validate the complete local suite.
 
 `mobile_row_cloud.py` creates a new private `.env` and a mode-0600 Dart-define

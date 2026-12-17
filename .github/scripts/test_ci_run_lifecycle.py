@@ -150,9 +150,9 @@ class CleanupTests(unittest.TestCase):
             "state": "closed", "merged": True, "merged_at": "2026-10-23T13:00:00Z",
         }
 
-    def cleanup(self, apply=True):
+    def cleanup(self, apply=True, desktop=False):
         with redirect_stdout(io.StringIO()):
-            return lifecycle.cleanup(self.api.request, apply=apply)
+            return lifecycle.cleanup(self.api.request, apply=apply, desktop_drafts=desktop)
 
     def test_draft_cancels_only_this_desktop_pr_and_its_web_child(self):
         self.api.prs[(CLIENT_REPO, 42)] = {"state": "open", "draft": True}
@@ -181,18 +181,21 @@ class CleanupTests(unittest.TestCase):
             web_child, dict(web_child, id=21, display_title="desktop-template-13-1"),
             dict(web_child, id=22, display_title="manual test"), dict(web_child, id=23, event="schedule"),
         ]
-        expected = {(lifecycle.CI_REPO, 1), (lifecycle.CI_REPO, 2), (CLIENT_REPO, 10),
-                    (CLIENT_REPO, 11), (lifecycle.WEB_REPO, 20)}
-        self.assertCountEqual(self.cleanup(), expected)
+        self.assertEqual(self.cleanup(), [])
+        self.assertFalse(any(CLIENT_REPO in path or lifecycle.WEB_REPO in path for _, path in self.api.calls))
+        self.api.calls.clear()
+        expected = {(CLIENT_REPO, 10), (CLIENT_REPO, 11), (lifecycle.WEB_REPO, 20)}
+        self.assertCountEqual(self.cleanup(desktop=True), expected)
+        self.assertFalse(any(lifecycle.CI_REPO in path or lifecycle.CLOUD_REPO in path for _, path in self.api.calls))
         # A child can enter GitHub's queue after the parent is already cancelled.
         self.api.runs[CLIENT_REPO] = []
         self.api.runs[lifecycle.CI_REPO] = []
-        self.assertEqual(self.cleanup(), [(lifecycle.WEB_REPO, 20)])
+        self.assertEqual(self.cleanup(desktop=True), [(lifecycle.WEB_REPO, 20)])
         self.api.prs[(CLIENT_REPO, 42)]["draft"] = False
-        self.assertEqual(self.cleanup(), [])
+        self.assertEqual(self.cleanup(desktop=True), [])
 
     def test_a_pr_marked_ready_during_a_cleanup_keeps_its_run(self):
-        self.api.runs[lifecycle.CI_REPO] = [run(1, source=CLIENT_REPO, workflow="rust_ci.yaml")]
+        self.api.runs[CLIENT_REPO] = [native_run(1, pr=123, base_repo=CLIENT_REPO, workflow="desktop_ci.yml")]
         states = iter((True, False))
 
         def mark_ready(method, path):
@@ -200,7 +203,7 @@ class CleanupTests(unittest.TestCase):
                 return {"state": "open", "draft": next(states)}
             return self.api.request(method, path)
 
-        self.assertEqual(lifecycle.cleanup(mark_ready, apply=True), [])
+        self.assertEqual(lifecycle.cleanup(mark_ready, apply=True, desktop_drafts=True), [])
         self.assertEqual(self.api.cancellations, [])
 
     def test_merged_pr_cancels_running_and_queued_jobs_and_laptop_build(self):
@@ -264,7 +267,7 @@ class CleanupTests(unittest.TestCase):
                     self.assertEqual(self.cleanup(), [])
                     self.assertEqual(self.api.cancellations, [])
                     self.api.prs[(source, 123)] = {"state": "closed", "merged": True}
-                    self.assertEqual(self.cleanup(), [(lifecycle.CI_REPO, 1)])
+                    self.assertEqual(self.cleanup(), [] if source == CLIENT_REPO else [(lifecycle.CI_REPO, 1)])
 
     def test_v2_rejects_unlisted_sources_workflows_and_events(self):
         for source, workflow, event in (
@@ -297,7 +300,7 @@ class CleanupTests(unittest.TestCase):
                     self.api.prs[(source, 123)] = {
                         "state": "closed" if merged else "open", "merged": merged,
                     }
-                self.assertEqual(self.cleanup(), [(lifecycle.CI_REPO, run_id)])
+                self.assertEqual(self.cleanup(), [] if merged_source == CLIENT_REPO else [(lifecycle.CI_REPO, run_id)])
 
     def test_legacy_cloud_pr_number_cannot_authorize_pr_cleanup(self):
         self.api.runs[lifecycle.CI_REPO] = [run(1, legacy=True)]
@@ -322,7 +325,7 @@ class CleanupTests(unittest.TestCase):
                 self.api.runs[lifecycle.CI_REPO] = [candidate, run(2, pr=None, parent=(1, 1))]
                 self.api.parents[(1, 1)] = candidate
                 self.api.runs[lifecycle.CLOUD_REPO] = [image(10, 1)]
-                self.assertEqual(self.cleanup(), [(lifecycle.CI_REPO, 1)])
+                self.assertEqual(self.cleanup(), [] if source == CLIENT_REPO else [(lifecycle.CI_REPO, 1)])
 
     def test_completed_runs_are_not_cancelled(self):
         self.api.runs[lifecycle.CI_REPO] = [run(1, status="completed")]

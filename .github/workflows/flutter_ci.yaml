@@ -1,24 +1,13 @@
 name: Flutter-CI
-run-name: >-
-  [ci-v2 source=${{ github.event_name == 'pull_request' && github.repository || 'AppFlowy-IO/AppFlowy-Premium' }}
-  pr=${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'workflow_dispatch' && inputs.pr_number || (github.event.client_payload.event_type == 'pr_opened' || github.event.client_payload.event_type == 'pr_sync') && github.event.client_payload.pr_number || 'none' }}
-  parent=none]
-  ${{ github.workflow }}
 
+# The private caller owns the run, artifacts, caches and concurrency group.
 on:
-  repository_dispatch:
-    types: [private-repo-flutter-ci]
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      pr_number:
-        description: "PR number from private repo"
-        required: false
-        type: string
       pr_ref:
-        description: "Git ref to checkout from private repo"
-        required: false
+        description: Immutable Desktop commit selected by the private caller
         type: string
-        default: "main"
+        required: true
       cloud_source_sha:
         description: "Optional exact Cloud source SHA; requires cloud_image_run_id and immutable pr_ref"
         required: false
@@ -40,6 +29,18 @@ on:
         description: "Optional self-hosted image override; defaults to public appflowy_cloud:latest-amd64"
         required: false
         type: string
+    secrets:
+      CLOUD_READ_TOKEN:
+        required: true
+      CI_OPENAI_API_KEY:
+        required: true
+      DOCKER_HUB_USERNAME:
+        required: true
+      DOCKER_HUB_ACCESS_TOKEN:
+        required: true
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -53,16 +54,9 @@ env:
   # Disable incremental compilation in CI (faster clean builds)
   CARGO_INCREMENTAL: "0"
 
-concurrency:
-  # A manual CI-branch validation must coexist with automatic main runs for the
-  # same private PR. Retries within that CI branch still replace older attempts.
-  # Merges to one branch share a group: a running post-merge run finishes, and a newer merge
-  # replaces a run that is still waiting. Each run tests the commit of its own merge.
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.ref != format('refs/heads/{0}', github.event.repository.default_branch) && format('ci-branch-{0}', github.ref) || github.event.client_payload.event_type == 'push' && 'push' || 'validation' }}-${{ github.event.client_payload.event_type == 'push' && github.event.client_payload.push_branch || github.event.client_payload.pr_number || github.event.inputs.pr_number || github.event.client_payload.pr_ref || github.event.inputs.pr_ref || github.ref }}
-  cancel-in-progress: ${{ github.event.client_payload.event_type != 'push' }}
-
 jobs:
   prepare-linux:
+    if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private
     outputs:
       cloud_test_suites: ${{ steps.cloud-test-suites.outputs.suites }}
       desktop_test_runners: ${{ steps.desktop-test-runners.outputs.runners }}
@@ -88,17 +82,16 @@ jobs:
           sudo rm -rf "$AGENT_TOOLSDIRECTORY"
 
       - name: Checkout private repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: AppFlowy-IO/AppFlowy-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          ref: ${{ github.event.client_payload.pr_ref || github.event.inputs.pr_ref || 'main' }}
+          ref: ${{ inputs.pr_ref }}
+          persist-credentials: false
 
       - name: Check out the exact CI runtime tools
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: AppFlowy-IO/AppFlowy-CI
-          ref: ${{ github.sha }}
+          ref: ${{ job.workflow_sha }}
           path: .desktop-ci-tools
           persist-credentials: false
 
@@ -169,7 +162,7 @@ jobs:
           echo "suites=$suites" >> "$GITHUB_OUTPUT"
           echo "Cloud integration suites: $suites"
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
 
@@ -178,14 +171,14 @@ jobs:
 
       - name: Install Rust toolchain
         id: rust_toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
 
       - name: Setup sccache
         id: sccache
-        uses: mozilla-actions/sccache-action@v0.0.6
+        uses: mozilla-actions/sccache-action@9e326ebed976843c9932b3aa0e021c6f50310eb4 # v0.0.6
         continue-on-error: true
 
       - name: Configure sccache
@@ -218,20 +211,20 @@ jobs:
 
       - name: Install flutter
         id: flutter
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           channel: "stable"
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: ${{ matrix.os }}
           workspaces: |
             frontend/rust-lib
           cache-all-crates: true
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-make@${{ env.CARGO_MAKE_VERSION }}, duckscript_cli
 
@@ -275,7 +268,7 @@ jobs:
 
       - name: Share Ubuntu packages with the test shards
         id: apt-archives
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: flutter-apt-${{ github.run_id }}-${{ github.run_attempt }}
           path: /var/cache/appflowy-flutter-apt/*.deb
@@ -287,11 +280,12 @@ jobs:
         working-directory: frontend
         run: cargo make appflowy-flutter-deps-tools
 
-      - name: Configure Git credentials for Cargo
-        shell: bash
+      - name: Fetch private Cargo dependencies
+        working-directory: frontend/rust-lib
+        env:
+          CARGO_GIT_TOKEN: ${{ secrets.CLOUD_READ_TOKEN }}
         run: |
-          git config --global credential.helper store
-          echo "https://${{ secrets.ADMIN_GITHUB_TOKEN }}:x-oauth-basic@github.com" > ~/.git-credentials
+          python3 -I -B "$GITHUB_WORKSPACE/.desktop-ci-tools/.github/scripts/with_private_cargo_auth.py" cargo fetch
 
       - name: Build AppFlowy
         working-directory: frontend
@@ -371,40 +365,47 @@ jobs:
           flutter analyze .
         shell: bash
 
-      - name: Compress appflowy_flutter
-        run: tar -czf appflowy_flutter.tar.gz frontend/appflowy_flutter
+      - name: Package generated Flutter files
+        # Every shard checks out the same source. Include ignored build products
+        # and generated changes without re-uploading the entire tracked tree.
         shell: bash
+        run: |
+          git ls-files --others --modified -z -- frontend/appflowy_flutter |
+            tar --null --no-recursion -czf appflowy_flutter.tar.gz -T -
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ github.run_id }}-${{ matrix.os }}
           path: appflowy_flutter.tar.gz
+          retention-days: 7
 
   pdf_export_ui:
+    if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private && always() && !cancelled() && !inputs.automation_editor_only
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
     name: PDF export regression (Linux)
     needs: [prepare-linux]
     # A failed preparation must produce a failing private status, not a missing success.
-    if: always() && !cancelled() && !inputs.automation_editor_only
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - name: Checkout private repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: AppFlowy-IO/AppFlowy-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          ref: ${{ inputs.pr_ref }}
           persist-credentials: false
-          ref: ${{ github.event.client_payload.pr_ref || github.event.inputs.pr_ref || 'main' }}
 
       - name: Check out the exact CI runtime tools
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: AppFlowy-IO/AppFlowy-CI
-          ref: ${{ github.sha }}
+          ref: ${{ job.workflow_sha }}
           path: .desktop-ci-tools
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
 
@@ -423,7 +424,7 @@ jobs:
 
       - name: Mark the Desktop PDF UI gate pending
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 .desktop-ci-tools/.github/scripts/desktop_pdf_status.py \
             --workspace frontend/rust-lib --kind ui --state pending \
@@ -431,7 +432,7 @@ jobs:
 
       - name: Download prepared Ubuntu packages
         if: steps.pdf-ui-source.outputs.enabled == 'true' && needs.prepare-linux.outputs.linux_apt_artifact != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         with:
           artifact-ids: ${{ needs.prepare-linux.outputs.linux_apt_artifact }}
@@ -446,13 +447,13 @@ jobs:
 
       - name: Install Rust toolchain
         if: steps.pdf-ui-source.outputs.enabled == 'true'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
       - name: Install Flutter
         if: steps.pdf-ui-source.outputs.enabled == 'true'
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -489,7 +490,7 @@ jobs:
           flutter config --enable-linux-desktop
         shell: bash
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: steps.pdf-ui-source.outputs.enabled == 'true'
         with:
           name: ${{ github.run_id }}-ubuntu-latest
@@ -539,7 +540,7 @@ jobs:
 
       - name: Upload PDF UI regression evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-pdf-ui-regression-${{ github.run_id }}
           path: ${{ runner.temp }}/pdf-ui-regression
@@ -549,7 +550,7 @@ jobs:
       - name: Publish the Desktop PDF UI result
         if: always()
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           PDF_JOB_STATUS: ${{ job.status }}
           PDF_GATE_OUTCOME: ${{ steps.pdf-ui-regression.outcome || 'skipped' }}
         run: |
@@ -560,7 +561,7 @@ jobs:
             --gate-result "$RUNNER_TEMP/pdf-ui-regression/gate-result.json"
 
   unit_test:
-    if: ${{ !inputs.automation_editor_only }}
+    if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private && !inputs.automation_editor_only
     name: Unit tests (${{ matrix.os }}, shard ${{ matrix.shard }})
     needs: [prepare-linux]
     strategy:
@@ -579,23 +580,22 @@ jobs:
 
     steps:
       - name: Checkout private repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: AppFlowy-IO/AppFlowy-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          ref: ${{ github.event.client_payload.pr_ref || github.event.inputs.pr_ref || 'main' }}
+          ref: ${{ inputs.pr_ref }}
+          persist-credentials: false
 
       - name: Check out the exact CI runtime tools
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: AppFlowy-IO/AppFlowy-CI
-          ref: ${{ github.sha }}
+          ref: ${{ job.workflow_sha }}
           path: .desktop-ci-tools
           persist-credentials: false
 
       - name: Download prepared Ubuntu packages
         if: runner.os == 'Linux' && needs.prepare-linux.outputs.linux_apt_artifact != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         with:
           artifact-ids: ${{ needs.prepare-linux.outputs.linux_apt_artifact }}
@@ -610,12 +610,10 @@ jobs:
 
       - name: Install Rust toolchain
         id: rust_toolchain
-        uses: actions-rs/toolchain@v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          target: ${{ matrix.target }}
-          override: true
-          profile: minimal
+          targets: ${{ matrix.target }}
 
       - name: Use the Flutter version pinned by the tested Desktop source
         # Desktop pins Flutter in appflowy_flutter/.fvmrc; revisions without
@@ -635,20 +633,20 @@ jobs:
 
       - name: Install flutter
         id: flutter
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           channel: "stable"
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: ${{ matrix.os }}
           workspaces: |
             frontend/rust-lib
           cache-all-crates: true
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-make@${{ env.CARGO_MAKE_VERSION }}, duckscript_cli
 
@@ -690,7 +688,7 @@ jobs:
           fi
         shell: bash
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ github.run_id }}-${{ matrix.os }}
 
@@ -774,7 +772,7 @@ jobs:
       - name: Upload unit test output
         if: always()
         timeout-minutes: 3
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unit-test-output-${{ matrix.os }}-${{ matrix.shard }}-${{ github.run_id }}
           path: |
@@ -783,43 +781,50 @@ jobs:
           retention-days: 7
 
   pdf_cloud_ui_availability:
+    if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private && always() && !cancelled() && !inputs.automation_editor_only && !contains(fromJSON(needs.prepare-linux.outputs.cloud_test_suites || '[]'), 'pdf_export')
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
     name: PDF cloud suite availability
     needs: [prepare-linux]
     # Legacy heads need an explicit NA status. A current contract without its
     # matrix suite must fail instead of silently losing the required check.
-    if: always() && !cancelled() && !inputs.automation_editor_only && !contains(fromJSON(needs.prepare-linux.outputs.cloud_test_suites || '[]'), 'pdf_export')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout private repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: AppFlowy-IO/AppFlowy-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          ref: ${{ inputs.pr_ref }}
           persist-credentials: false
-          ref: ${{ github.event.client_payload.pr_ref || github.event.inputs.pr_ref || 'main' }}
 
       - name: Check out the exact CI runtime tools
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: AppFlowy-IO/AppFlowy-CI
-          ref: ${{ github.sha }}
+          ref: ${{ job.workflow_sha }}
           path: .desktop-ci-tools
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
 
       - name: Report an absent PDF cloud suite explicitly
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 .desktop-ci-tools/.github/scripts/desktop_pdf_status.py \
             --workspace frontend/rust-lib --kind cloud_ui --state completed \
             --gate-outcome skipped
 
   cloud_integration_test:
+    if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
     name: Cloud integration test (${{ matrix.cloud_test_suite }})
     needs: [prepare-linux]
     strategy:
@@ -847,21 +852,20 @@ jobs:
 
     steps:
       - name: Checkout private repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: AppFlowy-IO/AppFlowy-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          ref: ${{ github.event.client_payload.pr_ref || github.event.inputs.pr_ref || 'main' }}
+          ref: ${{ inputs.pr_ref }}
+          persist-credentials: false
 
       - name: Check out the exact CI runtime tools
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: AppFlowy-IO/AppFlowy-CI
-          ref: ${{ github.sha }}
+          ref: ${{ job.workflow_sha }}
           path: .desktop-ci-tools
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
 
@@ -871,7 +875,7 @@ jobs:
       - name: Mark the Desktop cloud PDF UI gate pending
         if: matrix.cloud_test_suite == 'pdf_export'
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 .desktop-ci-tools/.github/scripts/desktop_pdf_status.py \
             --workspace frontend/rust-lib --kind cloud_ui --state pending \
@@ -879,7 +883,7 @@ jobs:
 
       - name: Download prepared Ubuntu packages
         if: runner.os == 'Linux' && needs.prepare-linux.outputs.linux_apt_artifact != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         with:
           artifact-ids: ${{ needs.prepare-linux.outputs.linux_apt_artifact }}
@@ -893,15 +897,18 @@ jobs:
           sudo --preserve-env=GITHUB_ACTIONS,RUNNER_OS python3 "$GITHUB_WORKSPACE/.desktop-ci-tools/.github/scripts/configure_flutter_apt.py"
 
       - name: Checkout AppFlowy-Cloud-Premium code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          token: ${{ secrets.CLOUD_READ_TOKEN }}
+          persist-credentials: false
           path: AppFlowy-Cloud-Premium
-          ref: ${{ github.event.client_payload.cloud_source_sha || inputs.cloud_source_sha || 'main' }}
+          ref: ${{ inputs.cloud_source_sha || 'main' }}
 
       - name: Prepare appflowy cloud env
         working-directory: AppFlowy-Cloud-Premium
+        env:
+          OPENAI_KEY: ${{ secrets.CI_OPENAI_API_KEY }}
         run: |
           # log level
           cp deploy.env .env
@@ -912,7 +919,7 @@ jobs:
           sed -i 's/GOTRUE_EXTERNAL_GOOGLE_ENABLED=.*/GOTRUE_EXTERNAL_GOOGLE_ENABLED=true/' .env
           sed -i 's|GOTRUE_MAILER_AUTOCONFIRM=.*|GOTRUE_MAILER_AUTOCONFIRM=true|' .env
           sed -i 's|API_EXTERNAL_URL=.*|API_EXTERNAL_URL=https://localhost|' .env
-          sed -i 's|AI_OPENAI_API_KEY=.*|AI_OPENAI_API_KEY=${{ secrets.CI_OPENAI_API_KEY }}|' .env
+          sed -i "s|AI_OPENAI_API_KEY=.*|AI_OPENAI_API_KEY=$OPENAI_KEY|" .env
           sed -i 's|APPFLOWY_SPAM_DETECT_ENABLED=.*|APPFLOWY_SPAM_DETECT_ENABLED=false|' .env
           sed -i 's|APPFLOWY_DATABASE_BLOB_APPEND_FLUSH_INTERVAL_MS=.*|APPFLOWY_DATABASE_BLOB_APPEND_FLUSH_INTERVAL_MS=500|' .env
           sed -i 's|.*APPFLOWY_S3_PRESIGNED_URL_ENDPOINT=.*|APPFLOWY_S3_PRESIGNED_URL_ENDPOINT=https://localhost/minio-api|' .env
@@ -955,7 +962,7 @@ jobs:
           sudo update-ca-certificates
 
       - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
@@ -977,7 +984,7 @@ jobs:
       - name: Enable row automations in the editor test services
         if: matrix.cloud_test_suite == 'database_automations'
         env:
-          CLOUD_SOURCE_SHA: ${{ github.event.client_payload.cloud_source_sha || inputs.cloud_source_sha }}
+          CLOUD_SOURCE_SHA: ${{ inputs.cloud_source_sha }}
           REQUIRE_WEBHOOK_POLICY: ${{ inputs.require_workspace_webhook_policy }}
         run: |
           echo "APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=true" >> "$GITHUB_ENV"
@@ -992,10 +999,11 @@ jobs:
         id: exact-cloud
         uses: ./.desktop-ci-tools/.github/actions/desktop-cloud-runtime
         with:
-          cloud-source-sha: ${{ github.event.client_payload.cloud_source_sha || inputs.cloud_source_sha }}
-          image-run-id: ${{ github.event.client_payload.cloud_image_run_id || inputs.cloud_image_run_id }}
-          desktop-ref: ${{ github.event.client_payload.pr_ref || inputs.pr_ref || 'main' }}
-          github-token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          cloud-source-sha: ${{ inputs.cloud_source_sha }}
+          image-run-id: ${{ inputs.cloud_image_run_id }}
+          desktop-ref: ${{ inputs.pr_ref }}
+          github-token: ${{ secrets.CLOUD_READ_TOKEN }}
+          ci-tools-ref: ${{ job.workflow_sha }}
           timeline: ${{ matrix.cloud_test_suite == 'timeline' }}
           timeline-image: ${{ env.TIMELINE_CLOUD_IMAGE }}
 
@@ -1099,13 +1107,13 @@ jobs:
 
       - name: Install flutter
         id: flutter
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           channel: "stable"
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-make@${{ env.CARGO_MAKE_VERSION }}
 
@@ -1118,7 +1126,8 @@ jobs:
           setup_log="$RUNNER_TEMP/flutter-prerequisites.log"
           trap 'setup_status=$?; if [ "$setup_status" -ne 0 ]; then echo "::error::Flutter prerequisites failed; last 100 log lines:"; tail -n 100 "$setup_log"; fi; exit "$setup_status"' EXIT
           echo "Installing Flutter Linux prerequisites..."
-          {
+          # Keep the EXIT trap on the parent shell so it can report a failing setup.
+          (
             apt_tool="$GITHUB_WORKSPACE/.desktop-ci-tools/.github/scripts/configure_flutter_apt.py"
             # APT fails over only when a request errors; a trickling mirror never does. Give each
             # download a deadline and one retry on an independent mirror, then install from the cache.
@@ -1136,7 +1145,7 @@ jobs:
             # Install libunwind-dev first to resolve dependency issues
             apt_install libunwind-dev
             apt_install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
-          } > "$setup_log" 2>&1
+          ) > "$setup_log" 2>&1
           echo "Flutter Linux prerequisites installed; full log retained in the cloud-test-output artifact."
 
       - name: Enable Flutter Desktop
@@ -1144,7 +1153,7 @@ jobs:
           flutter config --enable-linux-desktop
         shell: bash
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ github.run_id }}-${{ matrix.os }}
 
@@ -1243,7 +1252,7 @@ jobs:
 
       - name: Upload exact Cloud runtime manifest
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-cloud-manifest-flutter-${{ matrix.cloud_test_suite }}
           path: ${{ runner.temp }}/desktop-cloud-manifest.json
@@ -1253,7 +1262,7 @@ jobs:
       - name: Upload cloud test output
         if: always()
         timeout-minutes: 3
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cloud-test-output-${{ matrix.cloud_test_suite }}-${{ github.run_id }}
           path: |
@@ -1277,7 +1286,7 @@ jobs:
       - name: Upload Docker logs
         if: failure() || cancelled()
         timeout-minutes: 3
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cloud-integration-test-logs-${{ matrix.cloud_test_suite }}-${{ github.run_id }}
           path: |
@@ -1291,7 +1300,7 @@ jobs:
 
       - name: Upload PDF cloud UI regression evidence
         if: always() && matrix.cloud_test_suite == 'pdf_export'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-pdf-cloud-ui-regression-${{ github.run_id }}
           path: ${{ runner.temp }}/pdf-cloud-ui-regression
@@ -1314,7 +1323,7 @@ jobs:
       - name: Publish the Desktop cloud PDF UI result
         if: always() && matrix.cloud_test_suite == 'pdf_export'
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           PDF_JOB_STATUS: ${{ job.status }}
           PDF_GATE_OUTCOME: ${{ steps.cloud-test-run.outcome || 'skipped' }}
         run: |
@@ -1324,7 +1333,7 @@ jobs:
             --gate-result "$RUNNER_TEMP/pdf-cloud-ui-regression/gate-result.json"
 
   integration_test:
-    if: ${{ !inputs.automation_editor_only }}
+    if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private && !inputs.automation_editor_only
     needs: [prepare-linux]
     strategy:
       fail-fast: false
@@ -1338,23 +1347,22 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout private repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: AppFlowy-IO/AppFlowy-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          ref: ${{ github.event.client_payload.pr_ref || github.event.inputs.pr_ref || 'main' }}
+          ref: ${{ inputs.pr_ref }}
+          persist-credentials: false
 
       - name: Check out the exact CI runtime tools
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: AppFlowy-IO/AppFlowy-CI
-          ref: ${{ github.sha }}
+          ref: ${{ job.workflow_sha }}
           path: .desktop-ci-tools
           persist-credentials: false
 
       - name: Download prepared Ubuntu packages
         if: runner.os == 'Linux' && needs.prepare-linux.outputs.linux_apt_artifact != ''
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         with:
           artifact-ids: ${{ needs.prepare-linux.outputs.linux_apt_artifact }}
@@ -1369,12 +1377,10 @@ jobs:
 
       - name: Install Rust toolchain
         id: rust_toolchain
-        uses: actions-rs/toolchain@v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          target: ${{ matrix.target }}
-          override: true
-          profile: minimal
+          targets: ${{ matrix.target }}
 
       - name: Use the Flutter version pinned by the tested Desktop source
         # Desktop pins Flutter in appflowy_flutter/.fvmrc; revisions without
@@ -1394,13 +1400,13 @@ jobs:
 
       - name: Install flutter
         id: flutter
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           channel: "stable"
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-make@${{ env.CARGO_MAKE_VERSION }}
 
@@ -1442,7 +1448,7 @@ jobs:
           flutter config --enable-linux-desktop
         shell: bash
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ github.run_id }}-ubuntu-latest
 
@@ -1566,7 +1572,7 @@ jobs:
       - name: Upload desktop test output
         if: always()
         timeout-minutes: 3
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-test-output-${{ matrix.test_number }}-${{ github.run_id }}
           path: |
@@ -1581,7 +1587,7 @@ jobs:
         if: always() && (matrix.test_number == 15 || matrix.test_number == 26)
         continue-on-error: true
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-video-native-stacks-${{ matrix.test_number }}-${{ github.run_id }}
           path: ${{ runner.temp }}/desktop-video-native-stacks.json

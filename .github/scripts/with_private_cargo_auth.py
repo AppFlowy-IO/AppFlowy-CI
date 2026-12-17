@@ -9,9 +9,10 @@ import sys
 
 def command_environment(environment):
     result = dict(environment)
-    token = result.pop("PRESENTATION_CARGO_TOKEN", "")
+    legacy_token = result.pop("PRESENTATION_CARGO_TOKEN", "")
+    token = result.pop("CARGO_GIT_TOKEN", legacy_token)
     if not token or any(character in token for character in "\r\n"):
-        raise ValueError("PRESENTATION_CARGO_TOKEN is required for private Cargo dependencies")
+        raise ValueError("A token is required for private Cargo dependencies")
     count = int(result.get("GIT_CONFIG_COUNT", "0"))
     if not 0 <= count <= 100:
         raise ValueError("Invalid inherited Git configuration count")

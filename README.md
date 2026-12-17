@@ -5,18 +5,23 @@ test-selection configuration without building an application. New commits cancel
 checks for the same PR; other PRs, main pushes, and manual checks have separate concurrency groups.
 The check runs for every PR so documentation and Docker-only changes have a consistent result.
 
-Application suites run through their existing private-repository dispatch events. For an intentional
-end-to-end check of a CI branch, dispatch the relevant workflow manually with that CI branch as
-`--ref` and the private source revision as `pr_ref`, for example:
+## Desktop workflows
+
+The Desktop repository calls the Rust, Flutter and iOS workflows in this repository
+at a reviewed commit SHA. Only the private Desktop repository can run their jobs.
+GitHub attaches job logs, caches and artifacts to that caller. Each job checks out
+the selected Desktop SHA and uses `job.workflow_sha` to check out its matching CI tools.
+
+Run a focused validation from the Desktop repository after updating its workflow pin.
 
 ```sh
-gh workflow run flutter_ci.yaml --repo AppFlowy-IO/AppFlowy-CI \
-  --ref <ci-branch> -f pr_ref=<desktop-commit>
+gh workflow run desktop_ci.yml --ref "$DESKTOP_BRANCH" -f suite=flutter
 ```
 
-Choose only the affected suite (`flutter_ci.yaml`, `rust_ci.yaml`, or `ios_ci.yaml`) and supply any
-additional runtime inputs it needs. Workflow-script tests do not replace an end-to-end validation
-when changing build or runtime behavior. Ordinary private-source CI keeps its full test matrices.
+The default suite runs Rust, Flutter and iOS. Choose `rust`, `flutter`, or `ios` for a
+single suite. The `rust-coverage` and `ios-docker` diagnostics run only on request.
+Supply `pr_ref` to test a specific full Desktop SHA. Manual runs do not report PR
+commit statuses. Cloud suites still use the Cloud webhook and their own manual triggers.
 
 ## Cloud test execution notifications
 
@@ -63,19 +68,13 @@ Supply `--output report.json` and `--strict` to fail on gaps. `--all-tests` prov
 legacy-source inventory; feature/platform-only and manual cases can legitimately lack evidence
 in a particular run. This checks test execution, not LLVM line or branch coverage.
 
-Manual Rust/Flutter validation from a non-default CI branch has its own concurrency
-group per CI branch and private PR, so the automatic main workflow cannot cancel it
-while testing that same PR. A newer manual attempt in the same group still replaces
-the old one. Cancellation does not queue new PDF reporting jobs; an ordinary failed
-preparation still reports a failing PDF status.
-
-PR #97 exposed why these triggers are separate: its CI/Gateway configuration changes started
-41 Flutter, four Rust, and four iOS jobs because those workflows accepted every CI-repository PR
-and defaulted their private source checkout to `main`.
+Desktop PRs use native checks. A new revision replaces the previous run for the
+same PR. A draft conversion or close stops its checks. Manual runs and post-merge
+pushes have separate concurrency groups.
 
 Desktop can optionally test direct shared-crate server pins against an exact
 private Cloud image build. See [Desktop exact Cloud runtime](docs/desktop-exact-cloud.md)
-for input provenance, legacy behavior and CI-branch validation before receiver activation.
+for input provenance and CI revision validation.
 
 Desktop PDF exports have three focused commit statuses: `PDF export regression (Rust)`,
 `PDF export regression (UI)` and `PDF export regression (Cloud UI)`. The source-owned
@@ -90,15 +89,14 @@ Machine test events must show the contracted scenarios completed without skips,
 and native process failures are preserved. Inventories, results, logs and saved
 PDF/CSV files are retained for seven days.
 
-The status bridge requires an immutable `pr_ref`, a matching checkout and current
-private PR head, and a passing current gate step. Legacy refs with no PDF tests or
+The status bridge verifies the checkout against the pull request event and the
+current private PR head before reporting each gate. Legacy refs with no PDF tests or
 contract receive an explicit not-applicable status; removing the contract or tests
 in a PR cannot use that fallback. Test execution does not receive the bridge's token.
 The status bridge logs the GitHub error and request ID on a rejected API call. It
 honors an explicit rate limit once when the requested wait fits within three minutes.
-To validate a CI branch's statuses, dispatch Rust and Flutter with both `pr_ref=<SHA>`
-and `pr_number=<private-PR>`. Merge the workflow and Desktop contract changes and verify
-the same Desktop SHA before making these statuses required in repository rules.
+Verify statuses on a private PR that pins the new CI workflow revision before
+making these statuses required in repository rules.
 Require up-to-date branches with the main-only status rule. Once main adopts the
 contract, an older head's legacy NA statuses must not allow untested changes to
 merge with the newer main revision.
@@ -233,8 +231,7 @@ dispatching any suites. If the PR has already merged, it skips the suites and PR
 Post-merge pushes continue to dispatch their own suites. Cloud integration and commercial runs
 for merges to one branch run one at a time: a newer merge replaces a run that is still waiting, and
 each run tests the branch head when it starts. A replaced merge's PR comment links a cancelled run.
-Desktop Rust, Flutter and iOS runs do the same for a push that names its branch in `push_branch`.
-Each of them tests the commit of its own merge. A push without `push_branch` keeps its own group.
+Desktop uses the private caller's branch concurrency group and tests each selected push SHA.
 The webhook links requested workflows created after dispatch began and checks their source PR.
 Cloud integration also records the specific parent dispatch attempt. Missing or ambiguous links
 prevent approval. On a Cloud push attributed to a merged PR, the suites still run and the webhook
@@ -247,8 +244,9 @@ while cancelled runs release their PR concurrency slot without waiting for a not
 
 `cancel_obsolete_ci.yaml` checks when this repository's main branch advances, every five minutes,
 and after parent cancellations. Main updates trigger a scan, and GitHub's verified PR state determines
-which runs qualify. Cloud Premium and Desktop Premium send `ci-pr-closed` with their source
-repository names using `PUBLIC_REPO_TOKEN`. Cleanup uses `ADMIN_GITHUB_TOKEN` with source PR read and Actions
+which runs qualify. Cloud Premium sends `ci-pr-closed` with its source
+repository name. Desktop draft cleanup runs in Desktop with `--desktop-drafts` and handles
+its own Web interop children. Cloud cleanup uses `ADMIN_GITHUB_TOKEN` with source PR read and Actions
 write on AppFlowy-CI and Cloud Premium, and executes only default-branch code. Post-merge branch
 builds and release publishing continue. Older integration dispatches without identity need manual
 cleanup; cleanup jobs can queue behind GitHub runner load.

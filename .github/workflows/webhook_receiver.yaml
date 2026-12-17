@@ -1,13 +1,13 @@
 name: Webhook Receiver for Private Repos
 run-name: >-
-  [ci-v2 source=${{ github.event.action == 'cloud-premium-webhook' && 'AppFlowy-IO/AppFlowy-Cloud-Premium' || format('AppFlowy-IO/{0}', inputs.source_repo || 'AppFlowy-Premium') }}
+  [ci-v2 source=AppFlowy-IO/AppFlowy-Cloud-Premium
   pr=${{ (github.event.client_payload.event_type == 'pr_opened' || github.event.client_payload.event_type == 'pr_sync') && github.event.client_payload.pr_number || (inputs.event_type == 'pr_opened' || inputs.event_type == 'pr_sync') && inputs.pr_number || 'none' }}
   parent=none]
   ${{ github.workflow }}
 
 on:
   repository_dispatch:
-    types: [private-repo-webhook, cloud-premium-webhook]
+    types: [cloud-premium-webhook]
   workflow_dispatch:
     inputs:
       event_type:
@@ -26,27 +26,19 @@ on:
         description: "Git ref/branch to test"
         required: true
         type: string
-      cloud_source_sha:
-        description: "Optional immutable Cloud commit; pair with cloud_image_run_id to use prebuilt exact images"
-        required: false
-        type: string
-      cloud_image_run_id:
-        description: "Optional completed Cloud image build run; requires cloud_source_sha"
-        required: false
-        type: string
       workflows:
-        description: "Workflows to trigger (comma-separated: flutter,rust,mobile,ios,rust_coverage,docker,commit_lint,backend,frontend,e2e,cloud_docker,rustlint,integration)"
+        description: "Comma-separated Cloud suites (backend,frontend,e2e,cloud_docker,rustlint,integration,commercial)"
         required: true
         type: string
-        default: "flutter,rust"
+        default: "backend,frontend"
       source_repo:
-        description: "Source repository (AppFlowy-Premium or AppFlowy-Cloud-Premium)"
-        required: false
-        type: string
-        default: "AppFlowy-Premium"
+        description: Cloud source repository
+        type: choice
+        options: [AppFlowy-Cloud-Premium]
+        default: AppFlowy-Cloud-Premium
 
 concurrency:
-  group: webhook-${{ github.event.action == 'cloud-premium-webhook' && 'AppFlowy-Cloud-Premium' || inputs.source_repo || 'AppFlowy-Premium' }}-${{ (github.event.client_payload.event_type || inputs.event_type) == 'push' && 'push' || 'pr' }}-${{ github.event.client_payload.pr_number || inputs.pr_number || github.event.client_payload.pr_ref || inputs.pr_ref || github.run_id }}
+  group: webhook-AppFlowy-Cloud-Premium-${{ (github.event.client_payload.event_type || inputs.event_type) == 'push' && 'push' || 'pr' }}-${{ github.event.client_payload.pr_number || inputs.pr_number || github.event.client_payload.pr_ref || inputs.pr_ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -63,15 +55,6 @@ jobs:
       workflows: ${{ steps.parse.outputs.workflows }}
       dispatch_attempt: ${{ steps.parse.outputs.dispatch_attempt }}
       validation_sha: ${{ steps.source_pr.outputs.validation_sha }}
-      cloud_source_sha: ${{ steps.parse.outputs.cloud_source_sha }}
-      cloud_image_run_id: ${{ steps.parse.outputs.cloud_image_run_id }}
-      flutter_run_url: ${{ steps.get_run_urls.outputs.flutter_run_url }}
-      rust_run_url: ${{ steps.get_run_urls.outputs.rust_run_url }}
-      mobile_run_url: ${{ steps.get_run_urls.outputs.mobile_run_url }}
-      ios_run_url: ${{ steps.get_run_urls.outputs.ios_run_url }}
-      rust_coverage_run_url: ${{ steps.get_run_urls.outputs.rust_coverage_run_url }}
-      docker_run_url: ${{ steps.get_run_urls.outputs.docker_run_url }}
-      commit_lint_run_url: ${{ steps.get_run_urls.outputs.commit_lint_run_url }}
       backend_run_url: ${{ steps.get_run_urls.outputs.backend_run_url }}
       frontend_run_url: ${{ steps.get_run_urls.outputs.frontend_run_url }}
       e2e_run_url: ${{ steps.get_run_urls.outputs.e2e_run_url }}
@@ -93,7 +76,7 @@ jobs:
           (github.event.client_payload.event_type || inputs.event_type) == 'pr_sync'
         env:
           GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          SOURCE_REPO: AppFlowy-IO/${{ github.event.action == 'cloud-premium-webhook' && 'AppFlowy-Cloud-Premium' || inputs.source_repo || 'AppFlowy-Premium' }}
+          SOURCE_REPO: AppFlowy-IO/AppFlowy-Cloud-Premium
           PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
           PR_REF: ${{ github.event.client_payload.pr_ref || inputs.pr_ref }}
           EVENT_TYPE: ${{ github.event.client_payload.event_type || inputs.event_type }}
@@ -105,74 +88,18 @@ jobs:
         id: parse
         if: steps.source_pr.outputs.skip != 'true' && steps.source_pr.outputs.merged != 'true'
         env:
-          EVENT_ACTION: ${{ github.event.action }}
-          REQUEST_SOURCE_REPO: ${{ inputs.source_repo || 'AppFlowy-Premium' }}
           EVENT_TYPE: ${{ github.event.client_payload.event_type || inputs.event_type }}
           PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
           PR_REF: ${{ steps.source_pr.outputs.validation_sha || github.event.client_payload.pr_ref || inputs.pr_ref }}
           WORKFLOWS: ${{ github.event.client_payload.workflows || inputs.workflows }}
           RECEIVER_RUN_ID: ${{ github.run_id }}
-          CLOUD_SOURCE_SHA: ${{ github.event.client_payload.cloud_source_sha || inputs.cloud_source_sha }}
-          CLOUD_IMAGE_RUN_ID: ${{ github.event.client_payload.cloud_image_run_id || inputs.cloud_image_run_id }}
-          PUSH_BRANCH: ${{ github.event.client_payload.push_branch }}
         run: |
-          case "$EVENT_ACTION" in
-            cloud-premium-webhook) SOURCE_REPO=AppFlowy-Cloud-Premium ;;
-            private-repo-webhook) SOURCE_REPO=AppFlowy-Premium ;;
-            *) SOURCE_REPO="$REQUEST_SOURCE_REPO" ;;
-          esac
-
-          if [[ -n "$CLOUD_SOURCE_SHA" && ! "$CLOUD_SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]; then
-            echo "::error::cloud_source_sha must be an immutable 40-character commit"
-            exit 1
-          fi
-          if [[ -n "$CLOUD_IMAGE_RUN_ID" && ! "$CLOUD_IMAGE_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
-            echo "::error::cloud_image_run_id must be a positive integer"
-            exit 1
-          fi
-          if [[ -n "$CLOUD_IMAGE_RUN_ID" ]]; then
-            if [[ -z "$CLOUD_SOURCE_SHA" ]]; then
-              echo "::error::cloud_image_run_id requires cloud_source_sha"
-              exit 1
-            fi
-            if [[ "$SOURCE_REPO" != AppFlowy-Premium ]]; then
-              echo "::error::exact Cloud images are only supported for Desktop requests"
-              exit 1
-            fi
-            if [[ ! "$PR_REF" =~ ^[a-f0-9]{40}$ ]]; then
-              echo "::error::exact Cloud images require an immutable Desktop pr_ref"
-              exit 1
-            fi
-            if [[ ",$WORKFLOWS," != *",rust,"* && ",$WORKFLOWS," != *",flutter,"* ]]; then
-              echo "::error::exact Cloud images require a Desktop rust or flutter lane"
-              exit 1
-            fi
-          elif [[ -n "$CLOUD_SOURCE_SHA" ]]; then
-            if [[ "$SOURCE_REPO" != AppFlowy-Premium ]]; then
-              echo "::error::cloud_source_sha is only supported for Desktop requests"
-              exit 1
-            fi
-            # Older Desktop triggers send only a protocol revision. They now
-            # use registry images; only an explicit prebuilt pair selects exact mode.
-            echo "::notice::Ignoring legacy Desktop cloud_source_sha without cloud_image_run_id; using registry images. No image build will be requested."
-            CLOUD_SOURCE_SHA=""
-          fi
-
-          # A Desktop push names its branch so that merges to it share one concurrency group.
-          # The name is written into the child payloads, so accept only a plain branch name.
-          if [[ "$EVENT_TYPE" != push || ! "$PUSH_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-            PUSH_BRANCH=""
-          fi
-
           {
-            echo "source_repo=$SOURCE_REPO"
+            echo "source_repo=AppFlowy-Cloud-Premium"
             echo "event_type=$EVENT_TYPE"
             echo "pr_number=$PR_NUMBER"
             echo "pr_ref=$PR_REF"
-            echo "push_branch=$PUSH_BRANCH"
             echo "workflows=$WORKFLOWS"
-            echo "cloud_source_sha=$CLOUD_SOURCE_SHA"
-            echo "cloud_image_run_id=$CLOUD_IMAGE_RUN_ID"
             echo "dispatch_attempt=$GITHUB_RUN_ATTEMPT"
             echo "dispatch_started=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "execution_id=exec-$(date +%s)-$RECEIVER_RUN_ID"
@@ -187,118 +114,6 @@ jobs:
           echo "Git Ref: ${{ steps.parse.outputs.pr_ref }}"
           echo "Workflows: ${{ steps.parse.outputs.workflows }}"
           echo "Execution ID: ${{ steps.parse.outputs.execution_id }}"
-
-      - name: Trigger Flutter CI
-        if: contains(steps.parse.outputs.workflows, 'flutter')
-        uses: peter-evans/repository-dispatch@v3
-        with:
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          event-type: private-repo-flutter-ci
-          client-payload: |
-            {
-              "pr_number": "${{ steps.parse.outputs.pr_number }}",
-              "pr_ref": "${{ steps.parse.outputs.pr_ref }}",
-              "event_type": "${{ steps.parse.outputs.event_type }}",
-              "push_branch": "${{ steps.parse.outputs.push_branch }}",
-              "execution_id": "${{ steps.parse.outputs.execution_id }}",
-              "cloud_source_sha": "${{ steps.parse.outputs.cloud_source_sha }}",
-              "cloud_image_run_id": "${{ steps.parse.outputs.cloud_image_run_id }}",
-              "workflow_type": "flutter"
-            }
-
-      - name: Trigger Rust CI
-        if: contains(steps.parse.outputs.workflows, 'rust') && steps.parse.outputs.source_repo == 'AppFlowy-Premium'
-        uses: peter-evans/repository-dispatch@v3
-        with:
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          event-type: private-repo-rust-ci
-          client-payload: |
-            {
-              "pr_number": "${{ steps.parse.outputs.pr_number }}",
-              "pr_ref": "${{ steps.parse.outputs.pr_ref }}",
-              "event_type": "${{ steps.parse.outputs.event_type }}",
-              "push_branch": "${{ steps.parse.outputs.push_branch }}",
-              "execution_id": "${{ steps.parse.outputs.execution_id }}",
-              "cloud_source_sha": "${{ steps.parse.outputs.cloud_source_sha }}",
-              "cloud_image_run_id": "${{ steps.parse.outputs.cloud_image_run_id }}",
-              "workflow_type": "rust"
-            }
-
-      - name: Trigger Mobile CI
-        if: contains(steps.parse.outputs.workflows, 'mobile')
-        uses: peter-evans/repository-dispatch@v3
-        with:
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          event-type: private-repo-mobile-ci
-          client-payload: |
-            {
-              "pr_number": "${{ steps.parse.outputs.pr_number }}",
-              "pr_ref": "${{ steps.parse.outputs.pr_ref }}",
-              "event_type": "${{ steps.parse.outputs.event_type }}",
-              "execution_id": "${{ steps.parse.outputs.execution_id }}",
-              "workflow_type": "mobile"
-            }
-
-      - name: Trigger iOS CI
-        if: contains(steps.parse.outputs.workflows, 'ios')
-        uses: peter-evans/repository-dispatch@v3
-        with:
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          event-type: private-repo-ios-ci
-          client-payload: |
-            {
-              "pr_number": "${{ steps.parse.outputs.pr_number }}",
-              "pr_ref": "${{ steps.parse.outputs.pr_ref }}",
-              "event_type": "${{ steps.parse.outputs.event_type }}",
-              "push_branch": "${{ steps.parse.outputs.push_branch }}",
-              "execution_id": "${{ steps.parse.outputs.execution_id }}",
-              "workflow_type": "ios"
-            }
-
-      - name: Trigger Rust Coverage
-        if: contains(steps.parse.outputs.workflows, 'rust_coverage')
-        uses: peter-evans/repository-dispatch@v3
-        with:
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          event-type: private-repo-rust-coverage
-          client-payload: |
-            {
-              "pr_number": "${{ steps.parse.outputs.pr_number }}",
-              "pr_ref": "${{ steps.parse.outputs.pr_ref }}",
-              "event_type": "${{ steps.parse.outputs.event_type }}",
-              "execution_id": "${{ steps.parse.outputs.execution_id }}",
-              "workflow_type": "rust_coverage"
-            }
-
-      - name: Trigger Docker CI
-        if: contains(steps.parse.outputs.workflows, 'docker')
-        uses: peter-evans/repository-dispatch@v3
-        with:
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          event-type: private-repo-docker-ci
-          client-payload: |
-            {
-              "pr_number": "${{ steps.parse.outputs.pr_number }}",
-              "pr_ref": "${{ steps.parse.outputs.pr_ref }}",
-              "event_type": "${{ steps.parse.outputs.event_type }}",
-              "execution_id": "${{ steps.parse.outputs.execution_id }}",
-              "workflow_type": "docker"
-            }
-
-      - name: Trigger Commit Lint
-        if: contains(steps.parse.outputs.workflows, 'commit_lint')
-        uses: peter-evans/repository-dispatch@v3
-        with:
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          event-type: private-repo-commit-lint
-          client-payload: |
-            {
-              "pr_number": "${{ steps.parse.outputs.pr_number }}",
-              "pr_ref": "${{ steps.parse.outputs.pr_ref }}",
-              "event_type": "${{ steps.parse.outputs.event_type }}",
-              "execution_id": "${{ steps.parse.outputs.execution_id }}",
-              "workflow_type": "commit_lint"
-            }
 
       - name: Trigger Backend CI
         if: contains(steps.parse.outputs.workflows, 'backend') && steps.parse.outputs.source_repo == 'AppFlowy-Cloud-Premium'
@@ -449,16 +264,7 @@ jobs:
         id: parse
         run: |
 
-          if [ "${{ github.event.action }}" = "cloud-premium-webhook" ]; then
-            echo "source_repo=AppFlowy-Cloud-Premium" >> $GITHUB_OUTPUT
-          elif [ "${{ github.event.action }}" = "private-repo-webhook" ]; then
-            echo "source_repo=AppFlowy-Premium" >> $GITHUB_OUTPUT
-          else
-
-            echo "source_repo=${{ github.event.inputs.source_repo || 'AppFlowy-Premium' }}" >> $GITHUB_OUTPUT
-          fi
-
-
+          echo "source_repo=AppFlowy-Cloud-Premium" >> "$GITHUB_OUTPUT"
           if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
             echo "pr_number=${{ github.event.client_payload.pr_number }}" >> $GITHUB_OUTPUT
             echo "workflows=${{ github.event.client_payload.workflows }}" >> $GITHUB_OUTPUT
@@ -469,7 +275,6 @@ jobs:
             echo "pr_ref=${{ github.event.inputs.pr_ref }}" >> $GITHUB_OUTPUT
           fi
 
-
           echo "timestamp=$(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> $GITHUB_OUTPUT
 
       - name: Generate workflow links
@@ -478,14 +283,6 @@ jobs:
           workflows="${{ steps.parse.outputs.workflows }}"
           pr_number="${{ steps.parse.outputs.pr_number }}"
 
-
-          flutter_run_url="${{ needs.dispatch-workflows.outputs.flutter_run_url }}"
-          rust_run_url="${{ needs.dispatch-workflows.outputs.rust_run_url }}"
-          mobile_run_url="${{ needs.dispatch-workflows.outputs.mobile_run_url }}"
-          ios_run_url="${{ needs.dispatch-workflows.outputs.ios_run_url }}"
-          rust_coverage_run_url="${{ needs.dispatch-workflows.outputs.rust_coverage_run_url }}"
-          docker_run_url="${{ needs.dispatch-workflows.outputs.docker_run_url }}"
-          commit_lint_run_url="${{ needs.dispatch-workflows.outputs.commit_lint_run_url }}"
           backend_run_url="${{ needs.dispatch-workflows.outputs.backend_run_url }}"
           frontend_run_url="${{ needs.dispatch-workflows.outputs.frontend_run_url }}"
           e2e_run_url="${{ needs.dispatch-workflows.outputs.e2e_run_url }}"
@@ -494,14 +291,6 @@ jobs:
           integration_run_url="${{ needs.dispatch-workflows.outputs.integration_run_url }}"
           commercial_run_url="${{ needs.dispatch-workflows.outputs.commercial_run_url }}"
 
-
-          flutter_link=""
-          rust_link=""
-          mobile_link=""
-          ios_link=""
-          rust_coverage_link=""
-          docker_link=""
-          commit_lint_link=""
           backend_link=""
           frontend_link=""
           e2e_link=""
@@ -509,62 +298,6 @@ jobs:
           rustlint_link=""
           integration_link=""
           commercial_link=""
-
-          if [[ ",$workflows," == *",flutter,"* ]]; then
-            if [ -n "$flutter_run_url" ]; then
-              flutter_link="- **Flutter CI/CD**: [$flutter_run_url]($flutter_run_url) (PR $pr_number)"
-            else
-              flutter_link="- **Flutter CI/CD**: [View Workflow](https://github.com/AppFlowy-IO/AppFlowy-CI/actions/workflows/flutter_ci.yaml) (PR $pr_number)"
-            fi
-          fi
-
-          if [[ ",$workflows," == *",rust,"* ]]; then
-            if [ -n "$rust_run_url" ]; then
-              rust_link="- **Rust Testing**: [$rust_run_url]($rust_run_url) (PR $pr_number)"
-            else
-              rust_link="- **Rust Testing**: [View Workflow](https://github.com/AppFlowy-IO/AppFlowy-CI/actions/workflows/rust_ci.yaml) (PR $pr_number)"
-            fi
-          fi
-
-          if [[ ",$workflows," == *",mobile,"* ]]; then
-            if [ -n "$mobile_run_url" ]; then
-              mobile_link="- **Mobile CI (iOS/Android)**: [$mobile_run_url]($mobile_run_url) (PR $pr_number)"
-            else
-              mobile_link="- **Mobile CI (iOS/Android)**: [View Workflow](https://github.com/AppFlowy-IO/AppFlowy-CI/actions/workflows/mobile_ci.yml) (PR $pr_number)"
-            fi
-          fi
-
-          if [[ ",$workflows," == *",ios,"* ]]; then
-            if [ -n "$ios_run_url" ]; then
-              ios_link="- **iOS CI**: [$ios_run_url]($ios_run_url) (PR $pr_number)"
-            else
-              ios_link="- **iOS CI**: [View Workflow](https://github.com/AppFlowy-IO/AppFlowy-CI/actions/workflows/ios_ci.yaml) (PR $pr_number)"
-            fi
-          fi
-
-          if [[ ",$workflows," == *",rust_coverage,"* ]]; then
-            if [ -n "$rust_coverage_run_url" ]; then
-              rust_coverage_link="- **Rust Coverage**: [$rust_coverage_run_url]($rust_coverage_run_url) (PR $pr_number)"
-            else
-              rust_coverage_link="- **Rust Coverage**: [View Workflow](https://github.com/AppFlowy-IO/AppFlowy-CI/actions/workflows/rust_coverage.yml) (PR $pr_number)"
-            fi
-          fi
-
-          if [[ ",$workflows," == *",docker,"* ]]; then
-            if [ -n "$docker_run_url" ]; then
-              docker_link="- **Docker CI**: [$docker_run_url]($docker_run_url) (PR $pr_number)"
-            else
-              docker_link="- **Docker CI**: [View Workflow](https://github.com/AppFlowy-IO/AppFlowy-CI/actions/workflows/docker_ci.yml) (PR $pr_number)"
-            fi
-          fi
-
-          if [[ ",$workflows," == *",commit_lint,"* ]]; then
-            if [ -n "$commit_lint_run_url" ]; then
-              commit_lint_link="- **Commit Lint**: [$commit_lint_run_url]($commit_lint_run_url) (PR $pr_number)"
-            else
-              commit_lint_link="- **Commit Lint**: [View Workflow](https://github.com/AppFlowy-IO/AppFlowy-CI/actions/workflows/commit_lint.yml) (PR $pr_number)"
-            fi
-          fi
 
           if [[ ",$workflows," == *",backend,"* ]]; then
             if [ -n "$backend_run_url" ]; then
@@ -622,14 +355,6 @@ jobs:
             fi
           fi
 
-
-          echo "flutter_link=$flutter_link" >> $GITHUB_OUTPUT
-          echo "rust_link=$rust_link" >> $GITHUB_OUTPUT
-          echo "mobile_link=$mobile_link" >> $GITHUB_OUTPUT
-          echo "ios_link=$ios_link" >> $GITHUB_OUTPUT
-          echo "rust_coverage_link=$rust_coverage_link" >> $GITHUB_OUTPUT
-          echo "docker_link=$docker_link" >> $GITHUB_OUTPUT
-          echo "commit_lint_link=$commit_lint_link" >> $GITHUB_OUTPUT
           echo "backend_link=$backend_link" >> $GITHUB_OUTPUT
           echo "frontend_link=$frontend_link" >> $GITHUB_OUTPUT
           echo "e2e_link=$e2e_link" >> $GITHUB_OUTPUT
@@ -646,26 +371,14 @@ jobs:
 
           cat > comment_body.md << 'EOF'
 
-
           **Started**: ${{ steps.parse.outputs.timestamp }}
           **Branch**: `${{ steps.parse.outputs.pr_ref }}`
           **Run ID**: `${{ github.run_id }}`
-          ${{ needs.dispatch-workflows.outputs.cloud_image_run_id != '' && format('**Cloud source**: `{0}`; [exact private image build](https://github.com/AppFlowy-IO/AppFlowy-Cloud-Premium/actions/runs/{1})', needs.dispatch-workflows.outputs.cloud_source_sha, needs.dispatch-workflows.outputs.cloud_image_run_id) || '' }}
 
           Your PR has triggered our CI/CD pipeline in the public repository. You can monitor the test results and build status here:
 
-
           **Main CI Workflows**: https://github.com/AppFlowy-IO/AppFlowy-CI/actions
 
-
-
-          ${{ steps.links.outputs.flutter_link }}
-          ${{ steps.links.outputs.rust_link }}
-          ${{ steps.links.outputs.mobile_link }}
-          ${{ steps.links.outputs.ios_link }}
-          ${{ steps.links.outputs.rust_coverage_link }}
-          ${{ steps.links.outputs.docker_link }}
-          ${{ steps.links.outputs.commit_lint_link }}
           ${{ steps.links.outputs.backend_link }}
           ${{ steps.links.outputs.frontend_link }}
           ${{ steps.links.outputs.e2e_link }}
@@ -676,9 +389,7 @@ jobs:
 
           EOF
 
-
           sed -i '/^$/d' comment_body.md
-
 
           curl -X POST \
             -H "Authorization: token $ADMIN_GITHUB_TOKEN" \
@@ -727,7 +438,6 @@ jobs:
         run: |
           echo "🎉 All CI tests passed! Auto-approving PR $PR_NUMBER..."
 
-
           curl -X POST \
             -H "Authorization: token $ADMIN_GITHUB_TOKEN" \
             -H "Accept: application/vnd.github.v3+json" \
@@ -751,215 +461,7 @@ jobs:
       - name: Report failed tests
         if: env.all_workflows_passed == 'false'
         env:
-          CI_READ_TOKEN: ${{ github.token }}
-          ADMIN_GITHUB_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          FLUTTER_RUN_URL: ${{ needs.dispatch-workflows.outputs.flutter_run_url }}
-          RUST_RUN_URL: ${{ needs.dispatch-workflows.outputs.rust_run_url }}
-          IOS_RUN_URL: ${{ needs.dispatch-workflows.outputs.ios_run_url }}
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
         run: |
-          echo "❌ Some CI tests failed or timed out for PR $PR_NUMBER"
-
-          # Only support these three main CI workflows for detailed error reporting
-          declare -A workflow_run_urls=(
-            ["flutter"]="$FLUTTER_RUN_URL"
-            ["rust"]="$RUST_RUN_URL"
-            ["ios"]="$IOS_RUN_URL"
-          )
-
-          declare -A workflow_display_names=(
-            ["flutter"]="Flutter CI/CD"
-            ["rust"]="Rust Testing"
-            ["ios"]="iOS CI"
-          )
-
-          # Process only the supported workflows
-          WORKFLOW_ARRAY=("flutter" "rust" "ios")
-
-          # Start building the failure report
-          FAILURE_REPORT="❌ **Some CI tests failed or timed out** for PR $PR_NUMBER. Please check the workflow results and fix any issues before requesting another review.\n\n"
-          FAILURE_REPORT+="### Failed Workflows\n\n"
-
-          HAS_FAILURES=false
-
-          for workflow in "${WORKFLOW_ARRAY[@]}"; do
-            run_url="${workflow_run_urls[$workflow]}"
-            workflow_name="${workflow_display_names[$workflow]}"
-
-            if [ -z "$run_url" ]; then
-              echo "No run URL found for $workflow, skipping"
-              continue
-            fi
-
-            # Extract run ID from URL
-            run_id=$(echo "$run_url" | grep -oE '[0-9]+$')
-
-            if [ -z "$run_id" ]; then
-              echo "Could not extract run ID from URL: $run_url"
-              continue
-            fi
-
-            echo "Checking workflow: $workflow (run ID: $run_id)"
-
-            # Get workflow run details
-            run_response=$(curl -s -H "Authorization: token $CI_READ_TOKEN" \
-              "https://api.github.com/repos/AppFlowy-IO/AppFlowy-CI/actions/runs/$run_id")
-
-            run_conclusion=$(echo "$run_response" | jq -r '.conclusion // "null"')
-
-            # Skip if workflow succeeded
-            if [ "$run_conclusion" = "success" ]; then
-              echo "Workflow $workflow succeeded, skipping"
-              continue
-            fi
-
-            HAS_FAILURES=true
-
-            # Add workflow to report
-            FAILURE_REPORT+="**$workflow_name**: $run_url (PR $PR_NUMBER)\n"
-
-            # Get all jobs for this workflow run
-            jobs_response=$(curl -s -H "Authorization: token $CI_READ_TOKEN" \
-              "https://api.github.com/repos/AppFlowy-IO/AppFlowy-CI/actions/runs/$run_id/jobs?per_page=100")
-
-            # Count failed jobs
-            failed_jobs=$(echo "$jobs_response" | jq '[.jobs[] | select(.conclusion == "failure")] | length')
-
-            echo "Found $failed_jobs failed jobs for workflow $workflow"
-
-            if [ "$failed_jobs" -eq 0 ]; then
-              FAILURE_REPORT+="- Status: $run_conclusion (no specific job failures detected)\n\n"
-              continue
-            fi
-
-            # Parse each failed job using process substitution to avoid subshell
-            while IFS= read -r line; do
-              if [[ $line == JOB_NAME:* ]]; then
-                JOB_NAME="${line#JOB_NAME:}"
-              elif [[ $line == JOB_ID:* ]]; then
-                JOB_ID="${line#JOB_ID:}"
-              elif [[ $line == JOB_URL:* ]]; then
-                JOB_URL="${line#JOB_URL:}"
-              elif [[ $line == JOB_RUNNER:* ]]; then
-                JOB_RUNNER="${line#JOB_RUNNER:}"
-              elif [[ $line == "---" ]]; then
-                echo "Processing failed job: $JOB_NAME (ID: $JOB_ID)"
-
-                # Add job to report
-                FAILURE_REPORT+="- **Job**: $JOB_NAME ($JOB_RUNNER) - [View Job]($JOB_URL)\n"
-
-                # Get job details including steps
-                job_details=$(curl -s -H "Authorization: token $CI_READ_TOKEN" \
-                  "https://api.github.com/repos/AppFlowy-IO/AppFlowy-CI/actions/jobs/$JOB_ID")
-
-                # Find failed steps
-                failed_steps=$(echo "$job_details" | jq -r '.steps[] | select(.conclusion == "failure") | .name' || true)
-
-                if [ -n "$failed_steps" ]; then
-                  while IFS= read -r step_name; do
-                    if [ -n "$step_name" ]; then
-                      FAILURE_REPORT+="  - ❌ Failed step: $step_name\n"
-                    fi
-                  done <<< "$failed_steps"
-                else
-                  FAILURE_REPORT+="  - ❌ Job failed (see logs for details)\n"
-                fi
-
-                # Try to fetch logs and extract test failures
-                echo "Attempting to fetch logs for job $JOB_ID..."
-                job_logs=$(curl -s -L -H "Authorization: token $CI_READ_TOKEN" \
-                  "https://api.github.com/repos/AppFlowy-IO/AppFlowy-CI/actions/jobs/$JOB_ID/logs" 2>/dev/null || true)
-
-                if [ -n "$job_logs" ]; then
-                  # Detect workflow type and extract failures accordingly
-                  test_failures=""
-
-                  # For Rust tests: look for "test ... FAILED" patterns
-                  if [[ "$workflow" == "rust" ]]; then
-                    echo "Extracting Rust test failures..."
-                    test_failures=$(echo "$job_logs" | grep -E "^test .* \.\.\. FAILED$" | head -n 20 || true)
-
-                    if [ -n "$test_failures" ]; then
-                      echo "Found Rust test failures"
-                      FAILURE_REPORT+="  **Failed Tests:**\n"
-                      while IFS= read -r failure_line; do
-                        if [ -n "$failure_line" ]; then
-                          # Extract test name from "test test_name ... FAILED"
-                          test_name=$(echo "$failure_line" | sed -E 's/^test (.*) \.\.\. FAILED$/\1/')
-                          FAILURE_REPORT+="  - \`$test_name\`\n"
-                        fi
-                      done <<< "$test_failures"
-                    else
-                      # Try alternative pattern for test failures
-                      test_failures=$(echo "$job_logs" | grep -E "---- .* ----" | head -n 20 || true)
-                      if [ -n "$test_failures" ]; then
-                        echo "Found Rust test failures (alternative pattern)"
-                        FAILURE_REPORT+="  **Failed Tests:**\n"
-                        while IFS= read -r failure_line; do
-                          if [ -n "$failure_line" ]; then
-                            # Extract test name from "---- test_name ----"
-                            test_name=$(echo "$failure_line" | sed -E 's/^---- (.*) ----$/\1/')
-                            FAILURE_REPORT+="  - \`$test_name\`\n"
-                          fi
-                        done <<< "$test_failures"
-                      fi
-                    fi
-                  fi
-
-                  # For Flutter tests: look for various failure patterns
-                  if [[ "$workflow" == "flutter" ]]; then
-                    echo "Extracting Flutter test failures..."
-                    # Try multiple patterns for Flutter test failures
-                    test_failures=$(echo "$job_logs" | grep -E "(^✖|^FAILED:.*test|^Error:|test.*FAILED)" | head -n 20 || true)
-
-                    if [ -n "$test_failures" ]; then
-                      echo "Found Flutter test failures"
-                      FAILURE_REPORT+="  **Failed Tests/Errors:**\n"
-                      while IFS= read -r failure_line; do
-                        if [ -n "$failure_line" ]; then
-                          # Clean and truncate the failure line
-                          cleaned_line=$(echo "$failure_line" | sed 's/^[[:space:]]*//g' | head -c 200)
-                          FAILURE_REPORT+="  - \`$cleaned_line\`\n"
-                        fi
-                      done <<< "$test_failures"
-                    fi
-                  fi
-
-                  # Generic error extraction if no specific test failures found
-                  if [ -z "$test_failures" ]; then
-                    echo "No specific test failures found, looking for generic errors..."
-                    generic_errors=$(echo "$job_logs" | grep -iE "(error:|failed|fatal:|panic)" | grep -v "0 failed" | head -n 10 || true)
-                    if [ -n "$generic_errors" ]; then
-                      echo "Found generic errors"
-                      FAILURE_REPORT+="  **Errors Found:**\n"
-                      while IFS= read -r error_line; do
-                        if [ -n "$error_line" ]; then
-                          cleaned_line=$(echo "$error_line" | sed 's/^[[:space:]]*//g' | head -c 200)
-                          FAILURE_REPORT+="  - \`$cleaned_line\`\n"
-                        fi
-                      done <<< "$generic_errors"
-                    fi
-                  fi
-                fi
-
-                FAILURE_REPORT+="\n"
-              fi
-            done < <(echo "$jobs_response" | jq -r '.jobs[] | select(.conclusion == "failure") | "JOB_NAME:\(.name)\nJOB_ID:\(.id)\nJOB_URL:\(.html_url)\nJOB_RUNNER:\(.runner_name // \"unknown\")\n---"')
-
-          done
-
-          if [ "$HAS_FAILURES" = false ]; then
-            FAILURE_REPORT+="No specific workflow failures detected. This may be due to a timeout or cancellation.\n\n"
-          fi
-
-          # Save the report to a file
-          echo -e "$FAILURE_REPORT" > failure_report.md
-
-          # Post the failure report as a comment
-          curl -X POST \
-            -H "Authorization: token $ADMIN_GITHUB_TOKEN" \
-            -H "Accept: application/vnd.github.v3+json" \
-            -H "Content-Type: application/json" \
-            "https://api.github.com/repos/$SOURCE_REPO/issues/$PR_NUMBER/comments" \
-            -d "{\"body\": $(jq -Rs . < failure_report.md)}"
-
-          echo "ℹ️  Failure notification posted to $SOURCE_REPO PR $PR_NUMBER"
+          gh api --method POST "repos/$SOURCE_REPO/issues/$PR_NUMBER/comments" \
+            -f body="CI failed. See the [Cloud CI run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) and linked child runs."

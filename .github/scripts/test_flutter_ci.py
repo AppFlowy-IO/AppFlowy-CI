@@ -40,7 +40,7 @@ class FlutterPrerequisitesWorkflowTest(unittest.TestCase):
                 configure = next(step for step in steps if step.get("name") == "Configure Ubuntu package downloads")
                 install = next(step for step in steps if step.get("name") == "Install prerequisites")
                 self.assertEqual(checkout["with"]["repository"], "AppFlowy-IO/AppFlowy-CI")
-                self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+                self.assertEqual(checkout["with"]["ref"], "${{ job.workflow_sha }}")
                 self.assertFalse(checkout["with"]["persist-credentials"])
                 self.assertEqual(configure["if"], "runner.os == 'Linux'")
                 self.assertIn(

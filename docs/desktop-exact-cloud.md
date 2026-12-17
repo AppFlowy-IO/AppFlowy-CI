@@ -5,11 +5,9 @@ Desktop CI uses the published Docker Hub images configured by
 Rust pins select the libraries compiled into Desktop; they do not request a
 server image build. The Cloud checkout supplies Compose configuration only.
 
-The receiver dispatches Flutter, Rust and iOS immediately without calling
-`request_image_build.py`. Older Desktop triggers that send only
-`cloud_source_sha` are normalized to registry mode with a notice. New Desktop
-triggers omit both Cloud fields unless an explicit prebuilt image selection is
-committed. Server-source CI retains its separate image-building workflows.
+The private Desktop caller starts Flutter, Rust and iOS with registry images
+by default. An explicit pair of Cloud inputs selects an existing image set.
+The Cloud repository owns image builds.
 
 Registry startup first pulls images, then starts Compose with
 `--no-build --pull never`. Missing images fail the job. Docker never compiles a
@@ -66,8 +64,8 @@ the `ai` runtime container. Unknown, duplicate, missing, or expired artifact rol
 remain errors. The Web profile requires AI and does not start Desktop's MCP service.
 
 An explicit pair of `cloud_source_sha` and `cloud_image_run_id` selects an
-already-completed private integration-image build. The receiver forwards the
-pair unchanged; it neither starts nor waits for a new build. An image run ID
+already-completed private integration-image build. The private caller forwards the
+pair unchanged. No new build starts. An image run ID
 without a source SHA, malformed values, or a non-immutable Desktop ref fails.
 The child workflows also reject a partial pair instead of falling back.
 
@@ -75,7 +73,7 @@ Use `build_ci_images_self_hosted.yml` on Server `main` with the desired
 `source_sha` to produce trusted images. A workflow defined on a topic branch
 does not qualify for paired Desktop CI.
 
-For a paired database automation release, dispatch `flutter_ci.yaml` with
+For a paired database automation release, dispatch `desktop_ci.yml` with `suite=flutter`,
 `automation_editor_only=true`, an immutable Desktop `pr_ref`, the Cloud source
 SHA and the private image run ID. This runs the `database_automations` suite
 with automation enabled in Cloud and Worker. The test signs in, opens the
@@ -111,11 +109,15 @@ image artifacts require selection of another already-completed build.
 
 ## Validation and activation
 
-Automatic repository dispatch uses AppFlowy-CI's default branch. Publishing a
-feature branch does not activate the receiver change. Workflow-dispatch can
-validate a CI branch before merge with an immutable Desktop `pr_ref`; omit the
-Cloud pair for the default registry mode and supply `timeline_cloud_image` for
-Flutter.
+Pin the reviewed AppFlowy-CI commit in the private Desktop caller.
+Use the private branch that contains the updated pin to validate CI changes.
+For an exact image run, pass the Desktop commit and both Cloud inputs.
+
+```sh
+gh workflow run desktop_ci.yml --ref "$DESKTOP_BRANCH" -f suite=flutter \
+  -f pr_ref="$DESKTOP_SHA" -f cloud_source_sha="$CLOUD_SHA" \
+  -f cloud_image_run_id="$CLOUD_IMAGE_RUN_ID"
+```
 
 The row automation suite checks the Flutter transcript for the assertion result.
 The enabled run must create and execute the rule. A registry run accepts the

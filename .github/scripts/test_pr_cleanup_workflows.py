@@ -14,8 +14,7 @@ CI_REPO = "AppFlowy-IO/AppFlowy-CI"
 DESKTOP_REPO = "AppFlowy-IO/AppFlowy-Premium"
 CLOUD_REPO = "AppFlowy-IO/AppFlowy-Cloud-Premium"
 SOURCE_WORKFLOWS = {
-    **dict.fromkeys(("flutter_ci.yaml", "rust_ci.yaml", "ios_ci.yaml",
-                     "mobile_ci.yml", "rust_coverage.yml"), DESKTOP_REPO),
+    "mobile_ci.yml": DESKTOP_REPO,
     **dict.fromkeys(("cloud_backend_ci.yaml", "cloud_frontend_ci.yaml",
                      "cloud_docker_ci.yaml", "cloud_e2e_ci.yaml",
                      "cloud_rustlint_ci.yaml", "cloud_integration_ci.yaml",
@@ -168,13 +167,11 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
             self.assertEqual(evaluate_expression(job["if"], {"github": {"event": {
                 "pull_request": {"draft": draft}}}}), not draft)
 
-    def test_desktop_suites_still_accept_source_events_and_manual_validation(self):
-        for suite in ("rust", "flutter", "ios"):
-            trigger = self.workflows[f"{suite}_ci.yaml"]["on"]
-            with self.subTest(suite=suite):
-                self.assertEqual(trigger["repository_dispatch"]["types"],
-                                 [f"private-repo-{suite}-ci"])
-                self.assertIn("pr_ref", trigger["workflow_dispatch"]["inputs"])
+    def test_receiver_dispatches_only_cloud_suites(self):
+        receiver = self.workflows["webhook_receiver.yaml"]
+        self.assertEqual(receiver["on"]["repository_dispatch"]["types"], ["cloud-premium-webhook"])
+        self.assertNotIn("private-repo-", str(receiver))
+        self.assertNotIn("AppFlowy-Premium", str(receiver))
 
     def test_integration_title_retains_the_exact_parent_attempt(self):
         title = self.assert_identity("cloud_integration_ci.yaml", CLOUD_REPO, 41, payload={
@@ -205,35 +202,24 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
                 "parent_run_attempt": "2", "validation_sha": sha, "pr_ref": sha})
             self.assertIn(f"parent=801-2] [validation={sha}]", title)
 
-    def test_receiver_titles_cover_both_sources_and_preserve_main_pushes(self):
-        for source, action in ((DESKTOP_REPO, "private-repo-webhook"),
-                               (CLOUD_REPO, "cloud-premium-webhook")):
-            for kind, expected in (("pr_opened", 41), ("pr_sync", 41), ("push", "none")):
-                with self.subTest(source=source, event=kind):
-                    self.assert_identity("webhook_receiver.yaml", source, expected, action=action,
-                                         payload={"event_type": kind, "pr_number": "41"})
-                    self.assert_identity("webhook_receiver.yaml", source, expected,
-                                         event="workflow_dispatch", inputs={
-                                             "source_repo": source.split("/")[1],
-                                             "event_type": kind, "pr_number": "41",
-                                         })
-
-    def test_receiver_concurrency_separates_sources_and_pushes_but_groups_pr_updates(self):
+    def test_receiver_concurrency_separates_cloud_pushes_and_prs(self):
         workflow = self.workflows["webhook_receiver.yaml"]
 
-        def group(action, kind, number="41"):
+        def group(kind, number="41"):
             return render_expression(workflow["concurrency"]["group"], event_context(
-                workflow, action=action,
+                workflow, action="cloud-premium-webhook",
                 payload={"event_type": kind, "pr_number": number, "pr_ref": "main"},
             )).casefold()
 
-        desktop = group("private-repo-webhook", "pr_opened")
-        cloud = group("cloud-premium-webhook", "pr_opened")
-        self.assertNotEqual(desktop, cloud)
-        for action in ("private-repo-webhook", "cloud-premium-webhook"):
-            self.assertEqual(group(action, "pr_opened"), group(action, "pr_sync"))
-            self.assertNotEqual(group(action, "pr_sync"), group(action, "push"))
-            self.assertNotEqual(group(action, "pr_sync"), group(action, "pr_sync", "42"))
+        for kind, expected in (("pr_opened", 41), ("pr_sync", 41), ("push", "none")):
+            self.assert_identity("webhook_receiver.yaml", CLOUD_REPO, expected,
+                                 action="cloud-premium-webhook",
+                                 payload={"event_type": kind, "pr_number": "41"})
+            self.assert_identity("webhook_receiver.yaml", CLOUD_REPO, expected,
+                                 event="workflow_dispatch", inputs={"event_type": kind, "pr_number": "41"})
+        self.assertEqual(group("pr_opened"), group("pr_sync"))
+        self.assertNotEqual(group("pr_sync"), group("push"))
+        self.assertNotEqual(group("pr_sync"), group("pr_sync", "42"))
 
     def test_approval_skips_only_an_identified_cloud_post_merge_push(self):
         workflow = self.workflows["webhook_receiver.yaml"]
@@ -247,8 +233,6 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
                                     payload={"event_type": kind, "pr_number": 42}))
         self.assertFalse(enabled(action="cloud-premium-webhook",
                                  payload={"event_type": "push", "pr_number": 42}))
-        self.assertTrue(enabled(action="private-repo-webhook",
-                                payload={"event_type": "push", "pr_number": 42}))
         self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["event_type"]["required"], "false")
         self.assertTrue(enabled(event="workflow_dispatch", inputs={"pr_number": "42"}))
         self.assertFalse(enabled(event="workflow_dispatch", inputs={}))
@@ -317,8 +301,8 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
                                        event_context(workflow, **event))
 
         self.assertTrue(enabled(event="push", ref="refs/heads/main"))
-        for source in (DESKTOP_REPO, CLOUD_REPO):
-            self.assertTrue(enabled(payload={"source_repository": source}))
+        self.assertTrue(enabled(payload={"source_repository": CLOUD_REPO}))
+        self.assertFalse(enabled(payload={"source_repository": DESKTOP_REPO}))
         self.assertFalse(enabled(payload={"source_repository": "unrelated/repository"}))
         self.assertFalse(enabled(payload={}))
         self.assertTrue(enabled(event="schedule"))

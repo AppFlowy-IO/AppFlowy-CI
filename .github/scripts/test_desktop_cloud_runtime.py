@@ -749,184 +749,33 @@ class WorkflowWiringTest(unittest.TestCase):
     def workflow(self, name):
         return yaml.safe_load((ROOT / f".github/workflows/{name}.yaml").read_text())
 
-    def test_receiver_forwards_prebuilt_images_without_requesting_a_build(self):
+    def test_public_receiver_only_uses_trusted_cloud_helpers(self):
         job = self.workflow("webhook_receiver")["jobs"]["dispatch-workflows"]
         steps = job["steps"]
         self.assertFalse(any("request_image_build.py" in step.get("run", "") for step in steps))
-        # Discovery may check out the trusted CI helpers, never private source or build tools.
         checkout, = [step["with"] for step in steps if step.get("uses", "").startswith("actions/checkout@")]
         self.assertEqual(checkout["ref"], "${{ github.event.repository.default_branch }}")
         self.assertEqual(checkout["sparse-checkout"], ".github/scripts")
         self.assertFalse(checkout["persist-credentials"])
         self.assertLessEqual(job["timeout-minutes"], 20)
-        self.assertEqual(job["outputs"]["cloud_image_run_id"], "${{ steps.parse.outputs.cloud_image_run_id }}")
-        inputs = self.workflow("webhook_receiver")[True]["workflow_dispatch"]["inputs"]
-        self.assertIn("cloud_image_run_id", inputs)
-        result, outputs = self.parse_receiver(CLOUD_SOURCE_SHA=SOURCE, CLOUD_IMAGE_RUN_ID="123456789")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        for name in ("Trigger Flutter CI", "Trigger Rust CI"):
-            step = next(step for step in steps if step.get("name") == name)
-            payload_text = step["with"]["client-payload"]
-            for key, value in outputs.items():
-                payload_text = payload_text.replace("${{ steps.parse.outputs." + key + " }}", value)
-            payload = json.loads(payload_text)
-            self.assertEqual(payload["cloud_source_sha"], SOURCE)
-            self.assertEqual(payload["cloud_image_run_id"], "123456789")
-            self.assertEqual(payload["pr_ref"], DESKTOP)
-            self.assertIn('"cloud_source_sha"', step["with"]["client-payload"])
-            self.assertIn('"cloud_image_run_id"', step["with"]["client-payload"])
-        ios = next(step for step in steps if step.get("name") == "Trigger iOS CI")
-        self.assertNotIn("cloud_image_run_id", ios["with"]["client-payload"])
-
-    def parse_receiver(self, **overrides):
-        """Execute the production YAML parser without GitHub or image builders."""
-        steps = self.workflow("webhook_receiver")["jobs"]["dispatch-workflows"]["steps"]
-        step = next(step for step in steps if step.get("id") == "parse")
-        # Payloads must enter the shell as data, not workflow-expression code.
-        self.assertNotIn("${{", step["run"])
-        env = {
-            "PATH": os.environ["PATH"],
-            "EVENT_ACTION": "private-repo-webhook",
-            "REQUEST_SOURCE_REPO": "AppFlowy-Premium",
-            "EVENT_TYPE": "pr_sync",
-            "PR_NUMBER": "42",
-            "PR_REF": DESKTOP,
-            "WORKFLOWS": "flutter,rust",
-            "RECEIVER_RUN_ID": "900",
-            "CLOUD_SOURCE_SHA": "",
-            "CLOUD_IMAGE_RUN_ID": "",
-            **overrides,
-        }
+        parser = next(step for step in steps if step.get("id") == "parse")
+        self.assertNotIn("${{", parser["run"])
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "outputs"
-            result = subprocess.run(
-                ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
-                env={**env, "GITHUB_OUTPUT": str(output)}, capture_output=True, text=True, timeout=10,
-            )
-            outputs = dict(line.split("=", 1) for line in output.read_text().splitlines()) if output.exists() else {}
-        return result, outputs
-
-    def test_receiver_forwards_only_a_plain_pushed_branch_to_the_desktop_suites(self):
-        steps = self.workflow("webhook_receiver")["jobs"]["dispatch-workflows"]["steps"]
-        parser = next(step for step in steps if step.get("id") == "parse")
-        self.assertEqual(parser["env"]["PUSH_BRANCH"], "${{ github.event.client_payload.push_branch }}")
-        cases = (
-            ("push", "main", "main"),
-            ("push", "release/0.18", "release/0.18"),
-            ("push", "", ""),
-            # The value is written into JSON payloads; it must not be able to add fields.
-            ("push", 'main", "pr_number": "1', ""),
-            ("push", "main\nworkflows=mobile", ""),
-            ("pr_sync", "main", ""),
-        )
-        for kind, branch, expected in cases:
-            with self.subTest(kind=kind, branch=branch):
-                result, outputs = self.parse_receiver(EVENT_TYPE=kind, PUSH_BRANCH=branch)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(outputs["push_branch"], expected)
-                self.assertEqual(outputs["workflows"], "flutter,rust")
-                for name in ("Trigger Flutter CI", "Trigger Rust CI", "Trigger iOS CI"):
-                    step = next(step for step in steps if step.get("name") == name)
-                    payload_text = step["with"]["client-payload"]
-                    for key, value in outputs.items():
-                        payload_text = payload_text.replace("${{ steps.parse.outputs." + key + " }}", value)
-                    payload = json.loads(payload_text)
-                    self.assertEqual(payload["push_branch"], expected)
-                    self.assertEqual(payload["pr_ref"], DESKTOP)
-                    # repository_dispatch accepts at most ten top-level payload properties.
-                    self.assertLessEqual(len(payload), 10)
-
-    def test_receiver_defaults_to_registry_images(self):
-        for action in ("private-repo-webhook", ""):
-            with self.subTest(action=action):
-                result, outputs = self.parse_receiver(EVENT_ACTION=action, PR_REF="main")
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(outputs["source_repo"], "AppFlowy-Premium")
-                self.assertEqual(outputs["pr_ref"], "main")
-                self.assertEqual(outputs["cloud_source_sha"], "")
-                self.assertEqual(outputs["cloud_image_run_id"], "")
-
-    def test_receiver_normalizes_legacy_desktop_source_only_to_registry(self):
-        for ref in (DESKTOP, "main"):
-            with self.subTest(ref=ref):
-                result, outputs = self.parse_receiver(CLOUD_SOURCE_SHA=SOURCE, PR_REF=ref)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(outputs["cloud_source_sha"], "")
-                self.assertEqual(outputs["cloud_image_run_id"], "")
-                self.assertEqual(outputs["pr_ref"], ref)
-                self.assertIn("::notice::", result.stdout)
-                self.assertIn("using registry images", result.stdout)
-                self.assertIn("No image build will be requested", result.stdout)
-
-    def test_receiver_preserves_explicit_pair_for_each_desktop_runtime_lane(self):
-        for action in ("private-repo-webhook", ""):
-            for lanes in ("rust", "flutter", "flutter,rust,ios"):
-                with self.subTest(action=action, lanes=lanes):
-                    result, outputs = self.parse_receiver(
-                        EVENT_ACTION=action, WORKFLOWS=lanes,
-                        CLOUD_SOURCE_SHA=SOURCE, CLOUD_IMAGE_RUN_ID="123456789",
-                    )
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertEqual(outputs["cloud_source_sha"], SOURCE)
-                    self.assertEqual(outputs["cloud_image_run_id"], "123456789")
-                    self.assertEqual(outputs["workflows"], lanes)
-
-    def test_receiver_rejects_incomplete_and_malformed_image_requests(self):
-        cases = [
-            {"CLOUD_IMAGE_RUN_ID": "123"},
-            *({"CLOUD_SOURCE_SHA": value} for value in ("main", "A" * 40, SOURCE + "\n")),
-            *({"CLOUD_SOURCE_SHA": SOURCE, "CLOUD_IMAGE_RUN_ID": value}
-              for value in ("0", "01", "-1", "12x", "123\n")),
-        ]
-        for request in cases:
-            with self.subTest(request=request):
-                result, outputs = self.parse_receiver(**request)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("::error::", result.stdout)
-                self.assertEqual(outputs, {})
-
-    def test_exact_pair_requires_desktop_source_immutable_ref_and_runtime_lane(self):
-        cases = [
-            {"EVENT_ACTION": "cloud-premium-webhook"},
-            {"EVENT_ACTION": "", "REQUEST_SOURCE_REPO": "AppFlowy-Cloud-Premium"},
-            {"EVENT_ACTION": "", "REQUEST_SOURCE_REPO": "other"},
-            {"PR_REF": "main"},
-            {"PR_REF": "refs/pull/42/head"},
-            *({"WORKFLOWS": value} for value in ("ios", "rustlint", "rust_coverage", "flutter-extra", "")),
-        ]
-        for request in cases:
-            with self.subTest(request=request):
-                result, outputs = self.parse_receiver(
-                    CLOUD_SOURCE_SHA=SOURCE, CLOUD_IMAGE_RUN_ID="123", **request,
-                )
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("::error::", result.stdout)
-                self.assertEqual(outputs, {})
-
-    def test_receiver_keeps_standard_server_dispatch_metadata(self):
-        for action in ("cloud-premium-webhook", ""):
-            with self.subTest(action=action):
-                result, outputs = self.parse_receiver(
-                    EVENT_ACTION=action, REQUEST_SOURCE_REPO="AppFlowy-Cloud-Premium",
-                    EVENT_TYPE="push", PR_NUMBER="", PR_REF="main", WORKFLOWS="backend,integration",
-                )
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(outputs["source_repo"], "AppFlowy-Cloud-Premium")
-                self.assertEqual(outputs["event_type"], "push")
-                self.assertEqual(outputs["pr_number"], "")
-                self.assertEqual(outputs["pr_ref"], "main")
-                self.assertEqual(outputs["workflows"], "backend,integration")
-                self.assertEqual(outputs["cloud_source_sha"], "")
-                self.assertEqual(outputs["cloud_image_run_id"], "")
-        # Source-only normalization is for old Desktop senders, not Server requests.
-        result, _ = self.parse_receiver(EVENT_ACTION="cloud-premium-webhook", CLOUD_SOURCE_SHA=SOURCE)
-        self.assertNotEqual(result.returncode, 0)
+            subprocess.run(["bash", "-ec", parser["run"]], check=True,
+                           env={"PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(output),
+                                "EVENT_TYPE": "push", "PR_REF": "main", "WORKFLOWS": "backend,integration"})
+            values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        self.assertEqual(values["source_repo"], "AppFlowy-Cloud-Premium")
+        self.assertEqual(values["event_type"], "push")
+        self.assertEqual(values["pr_ref"], "main")
+        self.assertEqual(values["workflows"], "backend,integration")
 
     def test_downstream_source_checkout_precedes_action_and_legacy_cannot_hide_failure(self):
         for workflow, job_name in (("rust_ci", "test"), ("flutter_ci", "cloud_integration_test")):
             value = self.workflow(workflow)
             # PyYAML follows YAML 1.1 and parses the Actions `on` key as True.
-            inputs = value[True]["workflow_dispatch"]["inputs"]
+            inputs = value[True]["workflow_call"]["inputs"]
             self.assertIn("cloud_source_sha", inputs)
             self.assertIn("cloud_image_run_id", inputs)
             job = value["jobs"][job_name]

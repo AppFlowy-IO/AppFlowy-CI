@@ -1,30 +1,18 @@
 name: iOS-CI
-run-name: >-
-  [ci-v2 source=${{ github.event_name == 'pull_request' && github.repository || 'AppFlowy-IO/AppFlowy-Premium' }}
-  pr=${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'workflow_dispatch' && inputs.pr_number || (github.event.client_payload.event_type == 'pr_opened' || github.event.client_payload.event_type == 'pr_sync') && github.event.client_payload.pr_number || 'none' }}
-  parent=none]
-  ${{ github.workflow }}
 
+# The private caller owns the run, artifacts, caches and concurrency group.
 on:
-  repository_dispatch:
-    types: [private-repo-ios-ci]
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      pr_number:
-        description: "PR number from private repo"
-        required: false
-        type: string
       pr_ref:
-        description: "Git ref to checkout from private repo"
-        required: false
+        description: Immutable Desktop commit selected by the private caller
         type: string
-        default: "main"
+        required: true
       test_runner:
         description: "Run all four mobile suites, or select runner 3 or 4 for diagnosis"
         required: false
-        type: choice
+        type: string
         default: "all"
-        options: ["all", "3", "4"]
       local_test_name:
         description: "Optional runner 4 test-name regex for diagnosis; empty runs its full local suite"
         required: false
@@ -38,20 +26,26 @@ on:
         description: "Existing successful private image build for cloud_source_sha; never starts another build"
         required: false
         type: string
+    secrets:
+      CLOUD_READ_TOKEN:
+        required: true
+      CI_OPENAI_API_KEY:
+        required: true
+      DOCKER_HUB_USERNAME:
+        required: true
+      DOCKER_HUB_ACCESS_TOKEN:
+        required: true
+
+permissions:
+  contents: read
 
 env:
   FLUTTER_VERSION: "3.41.9"
   RUST_TOOLCHAIN: "1.92.0"
 
-concurrency:
-  # Dispatches share the public workflow ref; isolate the private revision tested.
-  # Merges to one branch share a group: a running post-merge run finishes, and a newer merge
-  # replaces a run that is still waiting. Each run tests the commit of its own merge.
-  group: ${{ github.workflow }}-${{ github.event.client_payload.event_type == 'push' && 'push' || 'validation' }}-${{ github.event.client_payload.event_type == 'push' && github.event.client_payload.push_branch || github.event.client_payload.pr_number || github.event.inputs.pr_number || github.event.client_payload.pr_ref || github.event.inputs.pr_ref || github.ref }}
-  cancel-in-progress: ${{ github.event.client_payload.event_type != 'push' }}
-
 jobs:
   integration-tests:
+    if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private
     name: Mobile integration tests (runner ${{ matrix.test_number }})
     # Cold Intel native/Xcode compilation needs provisioning time outside the
     # unchanged local and Cloud functional-suite deadlines.
@@ -73,28 +67,25 @@ jobs:
       APPFLOWY_HISTORY_VERSION: latest-amd64
       APPFLOWY_WORKER_VERSION: latest-amd64
       APPFLOWY_ADMIN_FRONTEND_VERSION: latest-amd64
-      CLOUD_SOURCE_SHA: ${{ github.event.client_payload.cloud_source_sha || inputs.cloud_source_sha }}
-      CLOUD_IMAGE_RUN_ID: ${{ github.event.client_payload.cloud_image_run_id || inputs.cloud_image_run_id }}
+      CLOUD_SOURCE_SHA: ${{ inputs.cloud_source_sha }}
+      CLOUD_IMAGE_RUN_ID: ${{ inputs.cloud_image_run_id }}
 
     steps:
       - name: Checkout private repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: AppFlowy-IO/AppFlowy-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          ref: ${{ github.event.client_payload.pr_ref || github.event.inputs.pr_ref || 'main' }}
+          ref: ${{ inputs.pr_ref }}
+          persist-credentials: false
 
       - name: Verify Docker runner architecture
         if: matrix.test_number == 4
         run: test "$(uname -m)" = x86_64
 
       - name: Install Rust toolchain
-        uses: actions-rs/toolchain@v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          target: ${{ env.IOS_RUST_TARGET }}
-          override: true
-          profile: minimal
+          targets: ${{ env.IOS_RUST_TARGET }}
 
       - name: Use the Flutter version pinned by the tested Desktop source
         # Desktop pins Flutter in appflowy_flutter/.fvmrc; revisions without
@@ -113,13 +104,13 @@ jobs:
           fi
 
       - name: Install Flutter
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           channel: "stable"
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: ios-simulator-${{ env.IOS_RUST_TARGET }}
           workspaces: |
@@ -127,7 +118,7 @@ jobs:
           cache-all-crates: true
           cache-on-failure: true
 
-      - uses: davidB/rust-cargo-make@v1
+      - uses: davidB/rust-cargo-make@eb4338cc4e8145107109b722ee749f23e61455f0 # v1
         with:
           version: "0.37.15"
 
@@ -140,10 +131,21 @@ jobs:
           cargo make appflowy-flutter-deps-tools
         shell: bash
 
-      - name: Configure Git credentials for Cargo
+      - name: Checkout workflow tools
+        id: cloud-tools
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: AppFlowy-IO/AppFlowy-CI
+          ref: ${{ job.workflow_sha }}
+          path: .mobile-ci-tools
+          persist-credentials: false
+
+      - name: Fetch private Cargo dependencies
+        working-directory: frontend/rust-lib
+        env:
+          CARGO_GIT_TOKEN: ${{ secrets.CLOUD_READ_TOKEN }}
         run: |
-          git config --global credential.helper store
-          echo "https://${{ secrets.ADMIN_GITHUB_TOKEN }}:x-oauth-basic@github.com" > ~/.git-credentials
+          python3 -I -B "$GITHUB_WORKSPACE/.mobile-ci-tools/.github/scripts/with_private_cargo_auth.py" cargo fetch
 
       - name: Build AppFlowy
         working-directory: frontend
@@ -166,7 +168,7 @@ jobs:
         run: |
           xcrun simctl list --json devices available
 
-      - uses: futureware-tech/simulator-action@v4
+      - uses: futureware-tech/simulator-action@dab10d813144ef59b48d401cd95da151222ef8cd # v4
         id: simulator-action
         with:
           model: ${{ matrix.test_number == 4 && 'iPhone 16 Pro' || 'iPhone 17 Pro' }}
@@ -229,7 +231,7 @@ jobs:
       - name: Upload local mobile test results
         if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ios-local-${{ matrix.test_number }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/mobile-local-results/
@@ -253,23 +255,15 @@ jobs:
             echo "Cloud row-page coverage is not applicable to this older Desktop revision: its focused mobile runner is absent. The existing local runner still ran." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Checkout workflow tools
-        if: "!cancelled() && matrix.test_number == 4 && steps.cloud-discovery.outputs.enabled == 'true'"
-        id: cloud-tools
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ github.repository }}
-          ref: ${{ github.sha }}
-          path: .mobile-ci-tools
-
       - name: Checkout Cloud fixture
-        if: "!cancelled() && matrix.test_number == 4 && steps.cloud-tools.outcome == 'success'"
+        if: "!cancelled() && matrix.test_number == 4 && steps.cloud-discovery.outputs.enabled == 'true' && steps.cloud-tools.outcome == 'success'"
         id: cloud-fixture
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          ref: ${{ github.event.client_payload.cloud_source_sha || inputs.cloud_source_sha || 'main' }}
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          ref: ${{ inputs.cloud_source_sha || 'main' }}
+          token: ${{ secrets.CLOUD_READ_TOKEN }}
+          persist-credentials: false
           path: .mobile-cloud
 
       - name: Prepare private Cloud and simulator configuration
@@ -291,7 +285,7 @@ jobs:
       - name: Log in to Docker Hub
         if: "!cancelled() && matrix.test_number == 4 && steps.cloud-docker.outcome == 'success'"
         id: cloud-login
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
@@ -306,9 +300,10 @@ jobs:
         with:
           cloud-source-sha: ${{ env.CLOUD_SOURCE_SHA }}
           image-run-id: ${{ env.CLOUD_IMAGE_RUN_ID }}
-          desktop-ref: ${{ github.event.client_payload.pr_ref || inputs.pr_ref || 'main' }}
+          desktop-ref: ${{ inputs.pr_ref }}
           cloud-path: .mobile-cloud
-          github-token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          github-token: ${{ secrets.CLOUD_READ_TOKEN }}
+          ci-tools-ref: ${{ job.workflow_sha }}
 
       - name: Start job-owned Cloud services
         if: "!cancelled() && matrix.test_number == 4 && steps.exact-cloud.outcome == 'success'"
@@ -366,7 +361,7 @@ jobs:
       - name: Upload Cloud row-page test results
         if: always() && matrix.test_number == 4
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ios-row-cloud-tests-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/mobile-cloud-results/
@@ -375,7 +370,7 @@ jobs:
 
       - name: Upload Cloud image identities
         if: always() && matrix.test_number == 4 && steps.cloud-config.outcome == 'success'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ios-row-cloud-images-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
