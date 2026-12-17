@@ -26,8 +26,11 @@ inputs:
     description: Checked-out Web Compose override; required by the web profile.
     default: ''
   github-token:
-    description: Existing token with read access to private Client source and Cloud Actions/artifacts.
-    required: true
+    description: Cloud Actions read access for explicitly requested private image builds.
+    default: ''
+  client-token:
+    description: Dedicated Client read credential. Older interop callers use their existing shared credential.
+    default: ''
   timeline:
     description: Use a prebuilt self-hosted Cloud image for Timeline tests.
     default: 'false'
@@ -60,7 +63,7 @@ runs:
         repository: AppFlowy-IO/AppFlowy-Client
         ref: ${{ steps.pins.outputs.client-sha }}
         path: .ci-generated-client
-        token: ${{ inputs.github-token }}
+        token: ${{ inputs.client-token || inputs.github-token }}
         persist-credentials: false
     - name: Install the generated-source formatter
       if: steps.pins.outputs.client-sha != ''

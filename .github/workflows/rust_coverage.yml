@@ -9,7 +9,8 @@ on:
         type: string
         required: true
     secrets:
-      CLOUD_READ_TOKEN:
+      CLIENT_READ_TOKEN:
+        description: Read-only access to AppFlowy-Client for Cargo
         required: true
 
 permissions:
@@ -91,9 +92,9 @@ jobs:
       - name: Fetch private Cargo dependencies
         working-directory: frontend/rust-lib
         env:
-          CARGO_GIT_TOKEN: ${{ secrets.CLOUD_READ_TOKEN }}
+          CARGO_GIT_TOKEN: ${{ secrets.CLIENT_READ_TOKEN }}
         run: |
-          python3 -I -B "$GITHUB_WORKSPACE/.desktop-ci-tools/.github/scripts/with_private_cargo_auth.py" cargo fetch
+          python3 -I -B "$GITHUB_WORKSPACE/.desktop-ci-tools/.github/scripts/with_private_cargo_auth.py" cargo fetch --locked
 
       - name: Run tests with coverage
         working-directory: frontend

@@ -781,7 +781,7 @@ class WorkflowWiringTest(unittest.TestCase):
             job = value["jobs"][job_name]
             steps = job["steps"]
             exact = next(step for step in steps if step.get("id") == "exact-cloud")
-            for name in ("Checkout private repository", "Check out the exact CI runtime tools", "Checkout AppFlowy-Cloud-Premium code"):
+            for name in ("Checkout private repository", "Check out the exact CI runtime tools", "Prepare Cloud fixture"):
                 self.assertLess(steps.index(next(step for step in steps if step.get("name") == name)), steps.index(exact))
             legacy = next(step for step in steps if "published registry" in step.get("name", ""))
             self.assertEqual(legacy["if"], "steps.exact-cloud.outputs.enabled == 'false'")

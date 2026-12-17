@@ -2,12 +2,30 @@
 
 Desktop CI uses the published Docker Hub images configured by
 `docker-compose-ci.yml` and `CLOUD_VERSION` (currently `latest-amd64`). Shared
-Rust pins select the libraries compiled into Desktop; they do not request a
-server image build. The Cloud checkout supplies Compose configuration only.
+Rust pins select the generated Client libraries compiled into Desktop.
 
 The private Desktop caller starts Flutter, Rust and iOS with registry images
 by default. An explicit pair of Cloud inputs selects an existing image set.
 The Cloud repository owns image builds.
+
+## Private test data
+
+Ordinary runs fetch an immutable fixture layer using the Desktop job's
+`GITHUB_TOKEN` with `packages: read`. Grant the private Desktop repository
+read access under **Manage Actions access** on the private package.
+The public workflow repository needs no package access.
+
+The tested Desktop revision supplies `.github/desktop-ci/fixture.sha256` and
+`cloud.env.template`. The installer checks the digest before extracting the
+Compose configuration, test helpers and PostgreSQL and MinIO snapshot. It
+generates a JWT signing key and a temporary localhost TLS key for each job.
+The existing project directory name keeps container discovery compatible
+with Desktop tests. Missing or corrupt seed data fails setup.
+
+The Desktop credential `CLIENT_READ_TOKEN` needs only Contents read on the
+generated Client repository. The private caller forwards `CLOUD_READ_TOKEN`
+only for a manually requested exact build. That mode still needs to check out
+the selected Server commit and read its private build artifacts.
 
 Registry startup first pulls images, then starts Compose with
 `--no-build --pull never`. Missing images fail the job. Docker never compiles a

@@ -1,0 +1,41 @@
+name: Desktop integration test services
+description: Prepare the seeded Compose project before local test credentials are generated.
+inputs:
+  path:
+    description: New directory in the Desktop workspace for the job's services.
+    required: true
+  cloud-source-sha:
+    description: Optional immutable Server revision for manual exact-image validation.
+    default: ''
+  cloud-token:
+    description: Separate access to Server for exact-image validation.
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Install the pinned registry client
+      if: inputs.cloud-source-sha == ''
+      uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+      with:
+        version: 1.4.0
+        token: ''
+
+    - name: Load the private fixture with the caller's package permission
+      if: inputs.cloud-source-sha == ''
+      shell: bash
+      env:
+        DESTINATION: ${{ inputs.path }}
+        PACKAGE_TOKEN: ${{ github.token }}
+      run: |
+        python3 -I -B "$GITHUB_ACTION_PATH/../../scripts/desktop_cloud_fixture.py" "$DESTINATION"
+
+    # Regenerating Client from committed source is part of exact-image verification.
+    - name: Check out the requested source for exact-image validation
+      if: inputs.cloud-source-sha != ''
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        repository: AppFlowy-IO/AppFlowy-Cloud-Premium
+        ref: ${{ inputs.cloud-source-sha }}
+        path: ${{ inputs.path }}
+        token: ${{ inputs.cloud-token }}
+        persist-credentials: false
