@@ -228,9 +228,14 @@ The test job bind-mounts its workspace at the compiler's absolute path
 checkout path and Ubuntu 24.04 AMD64 runtime before use.
 Consumers select the exact source-named artifact from the recorded private build, then verify its
 recorded byte count, SHA256 digest when available, ZIP CRC and inner gzip trailer before making it
-available to restore. Downloads get at most three attempts of ten minutes each. Interrupted or
-slow transfers resume their unpublished prefix using a fresh signed URL and a validated HTTP byte
-range; checksum mismatches restart from zero. Servers that ignore Range also restart from zero.
+available to restore. For test, member and service archives of at least 256 MiB with a recorded
+digest, the first attempt requests four byte ranges. The first response must confirm partial
+content before the other three streams use the same signed URL without the API token.
+The downloader checks each range and assembles only consecutive pieces in order.
+An initial full response uses a single stream. Image downloads already run concurrently.
+Downloads get at most three attempts of ten minutes each. Interrupted or slow transfers resume
+their unpublished prefix with one stream and a fresh signed URL. Checksum mismatches restart
+from zero. Servers that ignore Range also restart from zero.
 API authorization, malformed artifacts and source/manifest mismatches fail without retries.
 The token is removed before following signed blob-storage redirects. This
 addresses partial downloads that previously reported success and failed later with gzip EOF; test
@@ -326,10 +331,19 @@ run before retrying the shards, or rerun all Cloud CI jobs for a fresh compiler.
 The private caller controls shared compilation with `CLOUD_SHARED_MEMBER_TESTS`.
 Custom builder refs use local member compilation.
 
-The integration matrix allows up to 21 parallel jobs. When the pinned Cloud source and repository
-configuration support Ollama, AI and authentication, AI service, and Search share a chat queue
-across PRs. Core APIs and Realtime collaboration share a second queue for embeddings when the
-source supports `--embedding-warmup-only`. Older revisions use the chat queue for all five jobs.
+If both the private test runner and its Docker containers already reach Ollama,
+the caller can set `ollama_on_runner_network: true` and store the OpenAI-compatible
+base URL in its own `CI_OLLAMA_BASE_URL` variable. This option skips the Tailscale
+login. It still checks model availability and fails if the URL or setup helper
+is absent. With the option off, the existing OAuth and provider selection applies.
+
+The standard matrix has 21 groups and admits up to four at once. When a shared member
+compiler is requested, three groups can run while one private slot is reserved for the
+compiler. The private runner pool can enforce a lower limit during other builds.
+When the pinned Cloud source and repository configuration support Ollama, Core APIs,
+AI and authentication, AI service, and Search share a chat queue across PRs. Core APIs
+uses both chat and embeddings. Realtime collaboration uses a separate embedding queue when
+the source supports `--embedding-warmup-only`. Older revisions use the chat queue for all five jobs.
 Each waits before runner allocation until the previous consumer in its queue finishes. GitHub
 holds up to 100 waiting jobs in the group. Other topics and runs using provider keys get
 independent groups. [GitHub Actions concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
@@ -407,12 +421,12 @@ Cloud runs cache recovery, permission shards and presentation acceptance inside 
 guests on its private runners. The matrix jobs check out the trusted private runner action
 from the default branch. The jobs run directly, so no hosted runner polls for completion.
 Two shared concurrency groups limit ARM guest work across runs. Published presentation images use one AMD64 guest at
-a time. Standard and commercial test matrices stay on private GitHub-hosted runners.
+a time. The standard and commercial matrices use the private caller's one-use test guests.
 
-Set `APPFLOWY_PRIVATE_CONTRACTS=disabled` in the private caller to use hosted contract jobs
-during runner maintenance. During rollout the hosted path also runs if the default branch
-predates the guest action. **Cache and snapshot recovery** and **Permission contracts**
-compile on all available hosted cores. These jobs and the presentation jobs leave
+Set `APPFLOWY_PRIVATE_CONTRACTS=disabled` in the private caller to use the one-use guests
+during native runner maintenance. This path also runs if the default branch predates
+the guest action. **Cache and snapshot recovery** and **Permission contracts** compile
+on all available guest cores. These jobs and the presentation jobs leave
 `CARGO_BUILD_JOBS` unset. Older Cloud refs use one **Cache, snapshot and permission contracts (all)**
 job. Each phase retains its own Cargo dependency snapshot, preserving the source runner's separate
 package feature graphs and existing test selections. The cache action can save completed dependency

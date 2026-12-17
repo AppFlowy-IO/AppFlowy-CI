@@ -774,7 +774,7 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
 
   def test_standard_lanes_leave_room_for_an_optional_shared_compiler(self):
     cap = self.job["strategy"]["max-parallel"][3:-2]
-    for result, expected in [("skipped", 3), ("success", 2), ("failure", 3)]:
+    for result, expected in [("skipped", 4), ("success", 3), ("failure", 4)]:
       context = {"needs": {"request_member_tests": {"result": result}}}
       self.assertEqual(evaluate_expression(cap, context), expected)
     self.assertEqual(len({lane["topic"] for lane in self.lanes}), len(self.lanes))
@@ -1084,8 +1084,14 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     check = steps[names.index("Check that Ollama answers over the tailnet")]
     point = steps[names.index("Point the AI at Ollama")]
     recover = steps[names.index("Check the Ollama chat slot")]
-    for step in (join, check, point):
+    for step in (check, point):
       self.assertEqual(step["if"], "env.AI_ON_OLLAMA == 'true'")
+    for enabled in (True, False):
+      for connected in (True, False):
+        self.assertEqual(evaluate_expression(join["if"], {
+          "env": {"AI_ON_OLLAMA": str(enabled).lower()},
+          "inputs": {"ollama_on_runner_network": connected},
+        }), enabled and not connected)
     self.assertEqual(recover["if"], "env.AI_ON_OLLAMA == 'true' && env.OLLAMA_EMBEDDINGS_ONLY != 'true'")
     self.assertIn("warmup+=(--embedding-warmup-only)", point["run"])
     self.assertIn('"${warmup[@]}"', point["run"])
@@ -1120,25 +1126,37 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     compose = steps[names.index("Run Docker-Compose")]
     self.assertIn('[ "$AI_ON_OLLAMA" = "true" ]', compose["run"])
 
-    def decide_with(base_url, client_id, secret, has_script, content=""):
+    def decide_with(base_url, client_id, secret, has_script, content="", connected=False, fails=False):
       with tempfile.TemporaryDirectory() as directory:
         if has_script:
           Path(directory, "script/ci").mkdir(parents=True)
           Path(directory, "script/ci/configure_ollama_ai.py").write_text(content)
         output = Path(directory, "github-output")
         configured = render_expression(decide["env"]["CONFIGURED"], {
+          "inputs": {"ollama_on_runner_network": connected},
           "vars": {"CI_OLLAMA_BASE_URL": base_url},
           "secrets": {"TS_OAUTH_CLIENT_ID": client_id, "TS_OAUTH_SECRET": secret},
         }).lower()
         result = subprocess.run(
           ["bash", "-e", "-o", "pipefail", "-c", decide["run"]], cwd=directory,
-          env={**os.environ, "GITHUB_OUTPUT": str(output), "CONFIGURED": configured},
+          env={**os.environ, "GITHUB_OUTPUT": str(output), "CONFIGURED": configured,
+               "RUNNER_NETWORK": str(connected).lower()},
           capture_output=True, text=True, check=False,
         )
+        if fails:
+          self.assertNotEqual(result.returncode, 0)
+          self.assertIn("::error::", result.stdout)
+          self.assertFalse(output.exists())
+          return
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return output.read_text().strip(), result.stdout
 
-    url = "http://100.64.0.7:11434/v1"
+    url = "https://models.example.invalid/v1"
+    self.assertEqual(decide_with(url, "", "", True, connected=True)[0], "enabled=true")
+    self.assertEqual(decide_with(url, "", "", True, "--embedding-warmup-only", connected=True)[0],
+                     "separate_embeddings=true\nenabled=true")
+    decide_with("", "", "", True, connected=True, fails=True)
+    decide_with(url, "", "", False, connected=True, fails=True)
     self.assertEqual(decide_with(url, "id", "secret", True)[0], "enabled=true")
     self.assertEqual(decide_with(url, "id", "secret", True, "--embedding-warmup-only")[0],
                      "separate_embeddings=true\nenabled=true")
@@ -1253,8 +1271,10 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
         mode = render_expression(self.job["env"]["OLLAMA_EMBEDDINGS_ONLY"], context)
         self.assertEqual(mode, "true" if group.endswith("-embeddings") else "false")
     self.assertEqual(groups, {
-      "cloud-integration-ollama-embeddings": {"appflowy_cloud_core", "appflowy_cloud_collab"},
-      "cloud-integration-ollama": {"appflowy_cloud_api", "appflowy_cloud_ai_service", "appflowy_cloud_search"},
+      "cloud-integration-ollama-embeddings": {"appflowy_cloud_collab"},
+      "cloud-integration-ollama": {
+        "appflowy_cloud_core", "appflowy_cloud_api", "appflowy_cloud_ai_service", "appflowy_cloud_search",
+      },
     })
 
   def test_ollama_lanes_that_grade_no_answers_do_not_rerun_failed_tests(self):
@@ -1381,6 +1401,7 @@ class PublishedGatewayWorkflowTests(unittest.TestCase):
     # PyYAML treats the unquoted YAML1.1 key `on` as True.
     triggers = workflow.get("on", workflow.get(True))
     self.assertEqual(triggers["workflow_call"]["inputs"]["image_workflow_ref"]["default"], "main")
+    self.assertIs(triggers["workflow_call"]["inputs"]["ollama_on_runner_network"]["default"], False)
     request = next(step for step in workflow["jobs"]["build_self_hosted"]["steps"]
                    if step.get("id") == "images")
     self.assertEqual(request["env"]["IMAGE_WORKFLOW_REF"],

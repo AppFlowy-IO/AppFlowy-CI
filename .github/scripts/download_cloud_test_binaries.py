@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Download the exact private build's test archive before the existing restore checks run."""
 
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
 import http.client
@@ -24,6 +25,8 @@ ARCHIVE_NAME = "cloud-tests.tar.gz"
 ATTEMPTS = 3
 ATTEMPT_SECONDS = 600
 CHUNK_BYTES = 1024 * 1024
+PARALLEL_THRESHOLD = 256 * CHUNK_BYTES
+STREAMS = 4
 
 
 class TransferFailure(RuntimeError):
@@ -78,7 +81,60 @@ def select_artifact(source_sha, run_id, request=api, *, prefix="cloud-test-binar
     return named_artifact(artifacts, f"{prefix}-{source_sha}", run_id, require_digest=False)
 
 
-def transfer(url, destination, artifact, token, *, timeout=ATTEMPT_SECONDS):
+def copy_response(response, output, length, deadline):
+    written = 0
+    while chunk := response.read1(CHUNK_BYTES):
+        written += len(chunk)
+        if written > length:
+            raise TransferFailure("Downloaded bytes exceed the recorded artifact size")
+        output.write(chunk)
+        if written < length and time.monotonic() >= deadline:
+            raise TransferFailure("Artifact download exceeded its attempt deadline", resumable=True)
+    if written != length:
+        raise TransferFailure(f"Incomplete artifact: received {written} of {length} bytes", resumable=True)
+
+
+def parallel_transfer(first, destination, size, deadline):
+    """Keep a contiguous prefix for retries, even if the other ranges finish out of order."""
+    def bounds(index):
+        return index * size // STREAMS, (index + 1) * size // STREAMS
+
+    def checked_length(response, index):
+        start, end = bounds(index)
+        if response.status != 206 or response.headers.get("Content-Range") != f"bytes {start}-{end - 1}/{size}":
+            raise ValueError("Artifact download returned an inconsistent byte range")
+        return end - start
+
+    def fetch(index):
+        # Only the initial request needs GitHub authorization. Reuse the signed
+        # blob URL for this attempt, without copying any headers from the API.
+        start, end = bounds(index)
+        request = urllib.request.Request(blob, headers={"Range": f"bytes={start}-{end - 1}"})
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TransferFailure("Artifact download exceeded its attempt deadline", resumable=True)
+        path = Path(directory) / str(index)
+        with urllib.request.build_opener(ArtifactRedirect()).open(request, timeout=min(30, remaining)) as response:
+            if response.status == 200:
+                raise TransferFailure("Blob ignored a follow-up range", resumable=True)
+            with path.open("wb") as output:
+                copy_response(response, output, checked_length(response, index), deadline)
+        return path
+
+    first_length = checked_length(first, 0)
+    blob = first.geturl()
+    with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
+        with ThreadPoolExecutor(max_workers=STREAMS - 1) as workers, destination.open("wb") as output:
+            parts = [workers.submit(fetch, i) for i in range(1, STREAMS)]
+            copy_response(first, output, first_length, deadline)
+            for part in parts:
+                path = part.result()
+                with path.open("rb") as source:
+                    shutil.copyfileobj(source, output, CHUNK_BYTES)
+                path.unlink()
+
+
+def transfer(url, destination, artifact, token, *, timeout=ATTEMPT_SECONDS, parallel=False):
     """Stream to an unpublished file, bounding each read and the whole transfer."""
     expected_size = artifact["size_in_bytes"]
     received = destination.stat().st_size if destination.exists() else 0
@@ -93,37 +149,26 @@ def transfer(url, destination, artifact, token, *, timeout=ATTEMPT_SECONDS):
     })
     if received:
         request.add_header("Range", f"bytes={received}-")
+    elif parallel:
+        request.add_header("Range", f"bytes=0-{expected_size // STREAMS - 1}")
     opener = urllib.request.build_opener(ArtifactRedirect())
     deadline = time.monotonic() + timeout
-    digest = hashlib.sha256()
-    if received:
-        with destination.open("rb") as prefix:
-            while chunk := prefix.read(CHUNK_BYTES):
-                digest.update(chunk)
     try:
         with opener.open(request, timeout=min(timeout, 30)) as response:
-            if response.status == 206:
+            if response.status == 206 and parallel and not received:
+                parallel_transfer(response, destination, expected_size, deadline)
+            elif response.status == 206:
                 expected_range = f"bytes {received}-{expected_size - 1}/{expected_size}"
                 if not received or response.headers.get("Content-Range") != expected_range:
                     raise ValueError("Artifact download returned an inconsistent byte range")
+                with destination.open("ab") as output:
+                    copy_response(response, output, expected_size - received, deadline)
             elif response.status == 200:
                 # Some storage endpoints ignore Range. Never append a full response to a prefix.
-                received = 0
-                digest = hashlib.sha256()
+                with destination.open("wb") as output:
+                    copy_response(response, output, expected_size, deadline)
             else:
                 raise ValueError(f"Artifact download returned unexpected HTTP {response.status}")
-            with destination.open("ab" if received else "wb") as output:
-                while chunk := response.read1(CHUNK_BYTES):
-                    received += len(chunk)
-                    if received > expected_size:
-                        raise TransferFailure("Downloaded bytes exceed the recorded artifact size")
-                    digest.update(chunk)
-                    output.write(chunk)
-                    if received < expected_size and time.monotonic() >= deadline:
-                        raise TransferFailure(
-                            f"Artifact download exceeded its attempt deadline ({received}/{expected_size} bytes)",
-                            resumable=True,
-                        )
     except urllib.error.HTTPError as error:
         if error.code in (403, 429):
             # Only record a recognized throttle message. Blob errors may contain signed URLs.
@@ -141,9 +186,14 @@ def transfer(url, destination, artifact, token, *, timeout=ATTEMPT_SECONDS):
     except (urllib.error.URLError, http.client.HTTPException, socket.timeout, ConnectionError):
         # Do not include signed URLs, request headers or access tokens in diagnostics.
         raise TransferFailure("Artifact download was interrupted", resumable=True) from None
+    received = destination.stat().st_size
     if received != expected_size:
         raise TransferFailure(f"Incomplete artifact: received {received} of {expected_size} bytes",
                               resumable=True)
+    digest = hashlib.sha256()
+    with destination.open("rb") as data:
+        while chunk := data.read(CHUNK_BYTES):
+            digest.update(chunk)
     actual = "sha256:" + digest.hexdigest()
     if artifact.get("digest") and actual != artifact["digest"]:
         raise TransferFailure("Artifact SHA256 differs from GitHub's recorded digest")
@@ -183,7 +233,12 @@ def download_artifact(artifact, destination, token, *, attempts=ATTEMPTS,
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("Private artifact download reached its deadline")
-                transfer(url, downloaded, artifact, token, timeout=min(timeout, remaining))
+                # Image downloads already run concurrently. Only split the large,
+                # individually downloaded archives with a recorded GitHub digest.
+                split = (attempt == 1 and artifact["size_in_bytes"] >= PARALLEL_THRESHOLD
+                         and bool(artifact.get("digest"))
+                         and archive_name in (ARCHIVE_NAME, "cloud-services.tar.gz", "cloud-member-tests.tar.gz"))
+                transfer(url, downloaded, artifact, token, timeout=min(timeout, remaining), parallel=split)
                 break
             except (TransferFailure, GitHubAPIError) as error:
                 # The immutable artifact ID and final digest still fence the complete payload.
