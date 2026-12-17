@@ -284,7 +284,8 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
         cache = next(step for step in job["steps"]
                      if step.get("uses", "").startswith("Swatinem/rust-cache@"))
         def planned(phases, shards):
-            return [dict(entry) for entry in plan.matrix_entries(phases, shards)]
+            return [{key: value for key, value in entry.items() if key != "slot"}
+                    for entry in plan.matrix_entries(phases, shards)]
         expected = {
             # (name, timeout minutes, saves the phase's Cargo snapshot)
             (("phase", "cache"),): ("Cache and snapshot recovery", 180, True),
@@ -302,7 +303,8 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
                 name, timeout, saves = expected[tuple(entry.items())]
                 self.assertEqual(evaluate(job["name"], entry), name)
                 self.assertEqual(evaluate(job["timeout-minutes"], entry), timeout)
-                self.assertEqual(evaluate(job["timeout-minutes"], entry, private=True), 360)
+                self.assertEqual(evaluate(job["timeout-minutes"], entry, private=True),
+                                 140 if entry.get("shard") else 320 if entry["phase"] == "permission" else 200)
                 self.assertIs(evaluate(cache["with"]["save-if"], entry), saves)
                 self.assertEqual(evaluate(job["env"]["APPFLOWY_PERMISSION_OWNER_SHARD"], entry),
                                  entry.get("shard"))
@@ -335,7 +337,7 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
         runner = next(step for step in job["steps"]
                       if "bash script/test_encoded_cache.sh" in step.get("run", ""))
         self.assertEqual(runner["if"], "needs.verify_test_module_coverage.outputs.private_contracts != 'true'")
-        forwarded = next(step for step in job["steps"] if "request_native_contract.py" in step.get("run", ""))
+        forwarded = next(step for step in job["steps"] if step.get("uses", "").endswith("/native-contract"))
         self.assertEqual(forwarded["if"], "needs.verify_test_module_coverage.outputs.private_contracts == 'true'")
 
     def test_image_gate_requires_the_private_self_hosted_build(self):

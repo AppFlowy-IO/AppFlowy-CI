@@ -71,7 +71,7 @@ jobs:
   image_source:
     if: github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private
     name: Resolve Cloud source
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.source.outputs.sha }}
@@ -194,7 +194,7 @@ jobs:
     needs: [image_source, published_images]
     # The private compiler accepts tools from CI main. Manual workflow branches and
     # image-builder validation refs keep their original local compilation path.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 6
     outputs:
       run_id: ${{ steps.compiler.outputs.run_id }}
@@ -258,10 +258,11 @@ jobs:
     if: github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private
     name: Verify test module coverage
     needs: [image_source, published_images]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 10
     outputs:
-      private_contracts: ${{ vars.APPFLOWY_PRIVATE_CONTRACTS == 'enabled' && 'true' || 'false' }}
+      private_contracts: ${{ steps.guest.outputs.enabled }}
+      guest_tools_sha: ${{ steps.guest.outputs.sha }}
       encoded_cache_available: ${{ steps.encoded_cache.outputs.enabled }}
       run_cache: ${{ steps.plan.outputs.cache }}
       encoded_cache_matrix: ${{ steps.plan.outputs.matrix }}
@@ -361,6 +362,29 @@ jobs:
             exit 1
           fi
 
+      - name: Resolve the trusted guest implementation
+        id: guest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          CONTRACTS: ${{ vars.APPFLOWY_PRIVATE_CONTRACTS }}
+        run: |
+          set -euo pipefail
+          if [[ "$CONTRACTS" == disabled ]]; then
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # During rollout main can still predate the guest action. Never load it from a PR.
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$DEFAULT_BRANCH" --jq .sha)
+          [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
+          enabled=$(gh api "repos/$GITHUB_REPOSITORY/contents/.github/actions?ref=$sha" \
+            --jq 'any(.[]; .name == "native-contract" and .type == "dir")')
+          [[ "$enabled" == true || "$enabled" == false ]]
+          if [[ "$enabled" == false ]]; then
+            echo "::notice::The default branch predates the guest action. Running the hosted contracts."
+          fi
+          printf 'enabled=%s\nsha=%s\n' "$enabled" "$sha" >> "$GITHUB_OUTPUT"
+
       - name: Select native contracts for the private source changes
         id: plan
         working-directory: appflowy-cloud-premium
@@ -386,28 +410,27 @@ jobs:
       (needs.verify_test_module_coverage.outputs.encoded_cache_available == 'true' && needs.verify_test_module_coverage.outputs.run_cache == 'true')
     permissions:
       contents: read
-      actions: write
-      pull-requests: read
+      actions: read
     name: ${{ matrix.phase == 'cache' && 'Cache and snapshot recovery' || matrix.shard && format('Permission contracts ({0})', matrix.shard) || matrix.phase == 'permission' && 'Permission contracts' || 'Cache, snapshot and permission contracts (all)' }}
     needs: [verify_test_module_coverage, image_source]
-    runs-on: ubuntu-latest
-    # Source-owned phases split cold build cost without changing package feature graphs. A source
-    # that declares permission shards gets one job per shard, each building its own owners.
+    # The two shared queues leave two Atom listeners available for commercial builds.
+    runs-on: >-
+      ${{ fromJSON(needs.verify_test_module_coverage.outputs.private_contracts == 'true' &&
+      '["self-hosted","Linux","ARM64","appflowy-docker","appflowy-docker-host"]' || '["ubuntu-latest"]') }}
+    concurrency:
+      group: >-
+        ${{ needs.verify_test_module_coverage.outputs.private_contracts == 'true' &&
+        format('private-contract-atom-{0}', matrix.slot) ||
+        format('hosted-contract-{0}-{1}-{2}-{3}', github.run_id, github.run_attempt, matrix.phase, matrix.shard) }}
+      queue: max
     strategy:
       fail-fast: false
-      # One merged push could fill the contract VMs with long-running jobs. Limit each merged
-      # push before dispatching its private jobs. The largest supported matrix otherwise has one
-      # cache phase and eight permission shards.
-      max-parallel: >-
-        ${{ github.event_name == 'push' &&
-        inputs.pr_number && needs.verify_test_module_coverage.outputs.private_contracts == 'true' &&
-        2 || 9 }}
       matrix:
         include: ${{ fromJSON(needs.verify_test_module_coverage.outputs.encoded_cache_matrix) }}
     # Two cold permission builds exhausted 180 minutes while compiling the Cloud graph.
     # Keep the smaller cache phase and the legacy combined job at their existing bound;
     # a shard builds only part of the permission owners.
-    timeout-minutes: ${{ needs.verify_test_module_coverage.outputs.private_contracts == 'true' && 360 || matrix.shard && 120 || matrix.phase == 'permission' && 300 || 180 }}
+    timeout-minutes: ${{ needs.verify_test_module_coverage.outputs.private_contracts == 'true' && (matrix.shard && 140 || matrix.phase == 'permission' && 320 || 200) || matrix.shard && 120 || matrix.phase == 'permission' && 300 || 180 }}
     env:
       DATABASE_URL: postgres://postgres:password@localhost:5432/postgres
       SQLX_OFFLINE: 'true'
@@ -470,24 +493,29 @@ jobs:
         if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
         run: bash script/test_encoded_cache.sh
 
-      - name: Checkout private dispatch helper
+      # Load only the trusted private runner implementation from the default branch.
+      # The guest action checks out the exact PR source separately as input data.
+      - name: Checkout trusted guest tools
         if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: AppFlowy-IO/AppFlowy-CI
-          ref: ${{ job.workflow_sha }}
-          path: contract-dispatch
+          repository: AppFlowy-IO/AppFlowy-Cloud-Premium
+          ref: ${{ needs.verify_test_module_coverage.outputs.guest_tools_sha }}
+          path: runner-tools
+          sparse-checkout: |
+            .github/actions/native-contract
+            script/ci
           persist-credentials: false
-      - name: Run the contract on the private runner pool
+      - name: Run the contract in a disposable guest
         if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
-          CI_TOOLS_SHA: ${{ job.workflow_sha }}
-          PHASE: ${{ matrix.phase }}
-        # A cancelled run signals only the step's shell. exec lets the follower receive the signal
-        # and cancel the private run it started, instead of leaving it on the runner pool.
-        run: exec python3 -B contract-dispatch/.github/scripts/request_native_contract.py
+        uses: ./runner-tools/.github/actions/native-contract
+        with:
+          source_sha: ${{ needs.image_source.outputs.sha }}
+          ci_sha: ${{ job.workflow_sha }}
+          request_id: ${{ github.run_id }}-${{ github.run_attempt }}
+          phase: ${{ matrix.phase }}
+          shard: ${{ matrix.shard || '' }}
+          share_permission_owners: ${{ needs.verify_test_module_coverage.outputs.share_permission_owners }}
 
   cache-observability:
     if: >-
@@ -1825,12 +1853,23 @@ jobs:
       (needs.verify_test_module_coverage.outputs.presentation_available == 'true' && needs.verify_test_module_coverage.outputs.run_presentation == 'true')
     permissions:
       contents: read
-      actions: write
-      pull-requests: read
+      actions: read
     name: Presentation acceptance (native stack and Gateway)
     needs: [verify_test_module_coverage, image_source, published_images]
-    runs-on: ubuntu-24.04
-    timeout-minutes: ${{ needs.verify_test_module_coverage.outputs.private_contracts == 'true' && 360 || 180 }}
+    # Published dependencies require AMD64. Historical source fixtures run on ARM.
+    runs-on: >-
+      ${{ fromJSON(needs.verify_test_module_coverage.outputs.private_contracts != 'true' &&
+      '["ubuntu-24.04"]' || needs.verify_test_module_coverage.outputs.presentation_images == 'true' &&
+      '["self-hosted","Linux","X64","appflowy-docker-amd64"]' ||
+      '["self-hosted","Linux","ARM64","appflowy-docker","appflowy-docker-host"]') }}
+    concurrency:
+      group: >-
+        ${{ needs.verify_test_module_coverage.outputs.private_contracts != 'true' &&
+        format('hosted-presentation-{0}-{1}', github.run_id, github.run_attempt) ||
+        needs.verify_test_module_coverage.outputs.presentation_images == 'true' &&
+        'private-presentation-framework' || 'private-contract-atom-0' }}
+      queue: max
+    timeout-minutes: ${{ needs.verify_test_module_coverage.outputs.private_contracts == 'true' && 200 || 180 }}
     # This target is intentionally excluded from the generic standalone wildcard. Missing
     # Service provenance fails this required lane instead of reporting 0 passed as green.
     services:
@@ -1944,27 +1983,35 @@ jobs:
           python3 -B ci-tools/.github/scripts/presentation_acceptance_runner.py
           --source "$GITHUB_WORKSPACE" --service-source "$GITHUB_WORKSPACE/presentation-service"
 
-      - name: Checkout private dispatch helper
+      # Load only the trusted private runner implementation from the default branch.
+      # The guest action checks out the exact PR source separately as input data.
+      - name: Checkout trusted guest tools
         if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: AppFlowy-IO/AppFlowy-CI
-          ref: ${{ job.workflow_sha }}
-          path: contract-dispatch
+          repository: AppFlowy-IO/AppFlowy-Cloud-Premium
+          ref: ${{ needs.verify_test_module_coverage.outputs.guest_tools_sha }}
+          path: runner-tools
+          sparse-checkout: |
+            .github/actions/native-contract
+            script/ci
           persist-credentials: false
-      - name: Run the contract on the private runner pool
+      - name: Run the contract in a disposable guest
         if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
-          CI_TOOLS_SHA: ${{ job.workflow_sha }}
-          PHASE: presentation
-          PRESENTATION_IMAGES: ${{ needs.verify_test_module_coverage.outputs.presentation_images }}
-          MANIFEST_RUN_ID: ${{ needs.published_images.outputs.run_id }}
-          MANIFEST_ARTIFACT: ${{ needs.published_images.outputs.artifact }}
-        # A cancelled run signals only the step's shell. exec lets the follower receive the signal
-        # and cancel the private run it started, instead of leaving it on the runner pool.
-        run: exec python3 -B contract-dispatch/.github/scripts/request_native_contract.py
+        uses: ./runner-tools/.github/actions/native-contract
+        with:
+          source_sha: ${{ needs.image_source.outputs.sha }}
+          ci_sha: ${{ job.workflow_sha }}
+          request_id: ${{ github.run_id }}-${{ github.run_attempt }}
+          phase: presentation
+          presentation_images: ${{ needs.verify_test_module_coverage.outputs.presentation_images || 'false' }}
+          manifest_run_id: ${{ needs.published_images.outputs.run_id }}
+          manifest_artifact: ${{ needs.published_images.outputs.artifact }}
+          service_sha: ${{ env.PRESENTATION_SERVICE_SHA }}
+          service_repo: ${{ env.PRESENTATION_SERVICE_REPOSITORY }}
+          service_read_token: ${{ needs.verify_test_module_coverage.outputs.presentation_images != 'true' && secrets.SERVICE_READ_TOKEN || '' }}
+          registry_user: ${{ needs.verify_test_module_coverage.outputs.presentation_images == 'true' && secrets.DOCKER_HUB_USERNAME || '' }}
+          registry_token: ${{ needs.verify_test_module_coverage.outputs.presentation_images == 'true' && secrets.DOCKER_HUB_ACCESS_TOKEN || '' }}
 
   results:
     if: >-

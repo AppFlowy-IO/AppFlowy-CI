@@ -374,6 +374,11 @@ def request_build(source_sha, request_id, request=None, wait=time.sleep,
             raise RuntimeError(f"Image build {run['conclusion']}: {url}")
         artifacts = read(f"{API_ROOT}/runs/{run_id}/artifacts?per_page=100")
         available = {item["name"] for item in artifacts["artifacts"] if not item["expired"]}
+        # While the private producer rolls out, older builds supply four services
+        # in a single archive. Both layouts use the same shard download pattern.
+        if commercial and "commercial-service-images" in available:
+            required_artifacts.difference_update(f"commercial-{name}-images" for name in
+                                                 ("worker", "search", "mcp", "ai"))
         if not required_artifacts.issubset(available):
             raise RuntimeError(f"Private build is missing artifacts: {sorted(required_artifacts - available)}")
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:

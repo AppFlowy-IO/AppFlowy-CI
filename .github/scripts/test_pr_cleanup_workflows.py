@@ -168,7 +168,7 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
 
     def test_private_runner_preserves_the_compiler_working_directory(self):
         jobs = self.workflows["cloud_integration_ci.yaml"]["jobs"]
-        self.assertIn("vars.APPFLOWY_PRIVATE_CONTRACTS == 'enabled'",
+        self.assertIn("steps.guest.outputs.enabled",
                       jobs["verify_test_module_coverage"]["outputs"]["private_contracts"])
         job = jobs["test"]
         path = job["defaults"]["run"]["working-directory"]

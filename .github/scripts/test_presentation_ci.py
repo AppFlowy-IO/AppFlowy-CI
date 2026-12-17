@@ -517,7 +517,7 @@ class PresentationWorkflowTest(unittest.TestCase):
                 self.assertGreater(install["timeout-minutes"], 0)
                 limit = WORKFLOW["jobs"][name]["timeout-minutes"]
                 if name == "presentation-acceptance":
-                    self.assertIn("private_contracts == 'true' && 360 || 180", limit)
+                    self.assertIn("private_contracts == 'true' && 200 || 180", limit)
                     limit = 180
                 self.assertLess(install["timeout-minutes"], limit)
 

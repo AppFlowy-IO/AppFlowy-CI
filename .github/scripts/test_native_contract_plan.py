@@ -67,7 +67,7 @@ class NativeContractPlanTests(unittest.TestCase):
                     outputs = dict(line.split("=", 1) for line in path.read_text().splitlines())
                     self.assertEqual(json.loads(outputs["phases"]), json.loads(phases))
                     self.assertEqual(json.loads(outputs["matrix"]),
-                                     [{"phase": phase} for phase in json.loads(phases)])
+                                     [{"phase": phase, "slot": i % 2} for i, phase in enumerate(json.loads(phases))])
                     self.assertEqual(outputs["share"], str(expected).lower())
                     self.assertEqual(outputs["presentation"], "true")
 
@@ -100,7 +100,8 @@ class NativeContractPlanTests(unittest.TestCase):
                 outputs = self.run_plan('["cache","permission"]', "4", paths)
                 self.assertEqual(outputs["cache"], cache)
                 self.assertEqual(json.loads(outputs["phases"]), phases)
-                self.assertEqual(json.loads(outputs["matrix"]), entries)
+                self.assertEqual(json.loads(outputs["matrix"]),
+                                 [dict(item, slot=i % 2) for i, item in enumerate(entries)])
                 self.assertEqual(outputs["share"], share)
         outputs = self.run_plan('["cache","permission"]', "8")
         self.assertEqual([entry.get("shard") for entry in json.loads(outputs["matrix"])],
@@ -111,10 +112,10 @@ class NativeContractPlanTests(unittest.TestCase):
             with self.subTest(shards=shards):
                 outputs = self.run_plan('["cache","permission"]', shards)
                 self.assertEqual(json.loads(outputs["matrix"]),
-                                 [{"phase": "cache"}, {"phase": "permission"}])
+                                 [{"phase": "cache", "slot": 0}, {"phase": "permission", "slot": 1}])
                 self.assertEqual(outputs["share"], "true")
                 outputs = self.run_plan('["all"]', shards)
-                self.assertEqual(json.loads(outputs["matrix"]), [{"phase": "all"}])
+                self.assertEqual(json.loads(outputs["matrix"]), [{"phase": "all", "slot": 0}])
                 self.assertEqual(outputs["share"], "false")
 
     def test_unsupported_shard_counts_fail_the_plan(self):
