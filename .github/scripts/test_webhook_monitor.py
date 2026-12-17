@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from ci_run_lifecycle import CHILD_WORKFLOWS, CI_REPO, CLIENT_REPO, CLOUD_REPO
 from request_image_build import GitHubAPIError
-from webhook_monitor import discover_runs, main, observe_children, requested_runs, source_pr
+from webhook_monitor import discover_runs, main, observe_children, requested_runs, source_pr, verify_private_lint
 
 
 IDS = {"rustlint": 10, "integration": 20, "commercial": 30}
@@ -26,6 +26,33 @@ def run(name, state, attempt=1, *, pr="42"):
 
 
 class WebhookMonitorTests(unittest.TestCase):
+    def test_approval_requires_a_successful_private_lint_job_and_current_revision(self):
+        sha = "a" * 40
+        base = f"repos/{CLOUD_REPO}/actions/runs/701"
+        sender = {"id": 701, "path": ".github/workflows/trigger_public_ci.yml",
+                  "event": "pull_request", "head_sha": sha, "status": "completed",
+                  "run_attempt": 2, "conclusion": "success", "repository": {"private": True}}
+        pr = {"state": "open", "draft": False, "head": {"sha": sha, "ref": "feature"}}
+        lint = {"name": "Cloud Rust lint", "conclusion": "success"}
+        def check(run=sender, latest=pr, jobs=(lint,)):
+            def request(method, path):
+                self.assertEqual(method, "GET")
+                return {base: run, f"{base}/attempts/2/jobs": {"jobs": jobs},
+                        f"repos/{CLOUD_REPO}/pulls/42": latest}[path]
+            verify_private_lint("42", sha, "701", request)
+        check()
+        for change in ({"head_sha": "b" * 40}, {"path": "other.yml"}, {"id": 702},
+                       {"event": "push"}, {"status": "queued"}, {"conclusion": "failure"},
+                       {"repository": {"private": False}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(run={**sender, **change})
+        for change in ({"state": "closed"}, {"draft": True}, {"head": {"sha": "b" * 40}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(latest={**pr, **change})
+        for jobs in ([], [lint, lint], [{**lint, "conclusion": "skipped"}]):
+            with self.subTest(jobs=jobs), self.assertRaises(ValueError):
+                check(jobs=jobs)
+
     def test_dispatch_checks_only_known_pr_events_and_source(self):
         calls = []
         def verify(method, path):
@@ -183,6 +210,19 @@ class WebhookMonitorTests(unittest.TestCase):
         self.assertEqual(self.reads[:5], ["rustlint", "integration", "integration", "integration",
                                          "commercial"])
         self.assertEqual(self.sleeps, [200, 120])
+
+    def test_confirmed_failure_reports_without_waiting_for_or_cancelling_the_other_suite(self):
+        self.assertFalse(self.observe({"integration": ["in_progress", "in_progress"],
+                                       "commercial": ["failure", "failure"]}))
+        self.assertEqual(self.sleeps, [])
+
+    def test_a_retry_started_before_failure_confirmation_is_followed(self):
+        self.assertTrue(self.observe({
+            "integration": ["in_progress", "success", "success"],
+            "commercial": ["failure", run("commercial", "in_progress", 2),
+                           run("commercial", "success", 2), run("commercial", "success", 2)],
+        }))
+        self.assertEqual(self.sleeps, [60])
 
     def test_throttled_verification_rechecks_previously_read_siblings(self):
         throttled = GitHubAPIError("GET", "run", status=429, headers={"retry-after": "80"})

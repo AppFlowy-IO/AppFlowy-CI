@@ -112,7 +112,8 @@ def main(arguments):
     if len(arguments) > 1:
         sys.exit("Usage: ollama_chat_slot.py [actions-step.sh]")
     command = ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", *arguments]
-    if arguments and os.environ.get("AI_ON_OLLAMA") != "true":
+    if arguments and (os.environ.get("AI_ON_OLLAMA") != "true"
+                      or os.environ.get("OLLAMA_EMBEDDINGS_ONLY") == "true"):
         os.execvp(command[0], command)
     slot = ChatSlot(os.environ["CI_OLLAMA_BASE_URL"], os.environ["CI_OLLAMA_CHAT_MODEL"])
     if arguments:
