@@ -21,24 +21,24 @@ def concurrency_group(workflow, *, payload=None, inputs=None, ref="refs/heads/ma
 
 
 class CloudContractConcurrencyTest(unittest.TestCase):
-    def test_only_private_merged_pushes_limit_cache_and_permission_fanout(self):
+    def test_two_guest_slots_are_shared_across_runs_and_hosted_shards_are_independent(self):
+        from native_contract_plan import matrix_entries
         workflow = yaml.safe_load((WORKFLOWS / "cloud_integration_ci.yaml").read_text())
-        expression = workflow["jobs"]["cache-contracts"]["strategy"]["max-parallel"]
-        cases = (
-            ("push", "push", "1742", "true", 2),
-            ("pull_request", "pr_opened", "1742", "true", 9),
-            ("pull_request", "pr_sync", "1742", "true", 9),
-            ("push", "push", "", "true", 9),
-            ("push", "push", "1742", "false", 9),
-            ("workflow_dispatch", "push", "1742", "true", 9),
-        )
-        for event, kind, pr, private, expected in cases:
-            with self.subTest(event=event, kind=kind, pr=pr, private=private):
-                request = {"event_type": kind, "pr_number": pr}
-                argument = "inputs"
-                context = event_context(workflow, event=event, **{argument: request})
+        job = workflow["jobs"]["cache-contracts"]
+        self.assertEqual(job["concurrency"]["queue"], "max")
+        for private in ("true", "false"):
+            groups = []
+            for run_id in (810, 811):
+                context = event_context(workflow, event="pull_request")
+                context["github"]["run_id"] = run_id
                 context["needs"] = {"verify_test_module_coverage": {"outputs": {"private_contracts": private}}}
-                self.assertEqual(int(render_expression(expression, context)), expected)
+                for entry in matrix_entries(["cache", "permission"], 4):
+                    context["matrix"] = entry
+                    groups.append(render_expression(job["concurrency"]["group"], context))
+            if private == "true":
+                self.assertEqual(set(groups), {"private-contract-atom-0", "private-contract-atom-1"})
+            else:
+                self.assertEqual(len(set(groups)), 10)
 
 
 class WorkflowChecksConcurrencyTest(unittest.TestCase):

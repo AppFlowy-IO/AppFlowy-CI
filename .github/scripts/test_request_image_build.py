@@ -115,6 +115,16 @@ class RequestTests(unittest.TestCase):
         self.assertIn(f"lock_artifact=private-image-lock-{REQUEST_ID}", self.output.read_text())
         self.assertEqual(len(self.github.writes), 1)
 
+    def test_pre_rollout_commercial_bundle_still_requires_cloud_and_the_manifest(self):
+        self.github.artifacts = [{"name": name, "expired": False} for name in
+                                 ("commercial-cloud-images", "commercial-service-images", f"private-image-lock-{REQUEST_ID}")]
+        self.assertEqual(self.request(commercial=True, lock_published_images=True), 42)
+        for required in self.github.artifacts:
+            required["expired"] = True
+            with self.assertRaisesRegex(RuntimeError, "missing artifacts"):
+                self.request(commercial=True, lock_published_images=True)
+            required["expired"] = False
+
     def test_dispatches_pinned_revision_and_ignores_other_requests(self):
         self.assertEqual(self.request(), 42)
         self.assertEqual(self.output.read_text(), (

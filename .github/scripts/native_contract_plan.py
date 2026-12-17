@@ -72,6 +72,10 @@ def matrix_entries(phases, shards):
                         for index in range(1, shards + 1)]
         else:
             entries.append({"phase": phase})
+    # Concurrency groups are shared across PRs. Alternate the phases between two
+    # guest slots, leaving the other Atom listeners free for commercial images.
+    for index, entry in enumerate(entries):
+        entry["slot"] = index % 2
     return entries
 
 

@@ -131,6 +131,9 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
                 if name == "workflow_checks.yaml":
                     self.assertNotIn("secrets.", str(flow))
                     self.assertNotIn("AppFlowy-Cloud-Premium", str(flow))
+                    checkout = flow["jobs"]["workflow-tests"]["steps"][0]
+                    self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+                    self.assertEqual(checkout["with"]["persist-credentials"], "false")
                 else:
                     self.assertEqual(set(flow["on"]), {"workflow_call"})
 
@@ -165,7 +168,7 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
 
     def test_private_runner_preserves_the_compiler_working_directory(self):
         jobs = self.workflows["cloud_integration_ci.yaml"]["jobs"]
-        self.assertIn("vars.APPFLOWY_PRIVATE_CONTRACTS == 'enabled'",
+        self.assertIn("steps.guest.outputs.enabled",
                       jobs["verify_test_module_coverage"]["outputs"]["private_contracts"])
         job = jobs["test"]
         path = job["defaults"]["run"]["working-directory"]

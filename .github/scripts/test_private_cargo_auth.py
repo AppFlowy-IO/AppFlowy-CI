@@ -24,12 +24,16 @@ class PrivateCargoAuthTest(unittest.TestCase):
         })
         self.assertNotIn("CARGO_GIT_TOKEN", environment)
         self.assertNotIn("PRESENTATION_CARGO_TOKEN", environment)
+        # Disabling system and global config still leaves the checkout's local HTTP headers.
+        # Query Git in a test-owned repository so the only header comes from the wrapper.
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        subprocess.run(["git", "init", "--quiet", directory], check=True, env=environment)
         for repo in ("AppFlowy-Client", "AppFlowy-Client.git", "AppFlowy-Cloud-Premium",
                      "AppFlowy-Client-fork", "AppFlowy-Premium", "AppFlowy-CI"):
             with self.subTest(repo=repo):
                 url = f"https://github.com/AppFlowy-IO/{repo}/info/refs"
                 run = subprocess.run(["git", "config", "--get-urlmatch", "http.extraheader", url],
-                                     env=environment, text=True, capture_output=True)
+                                     cwd=directory, env=environment, text=True, capture_output=True)
                 allowed = repo in ("AppFlowy-Client", "AppFlowy-Client.git")
                 self.assertEqual(run.returncode, 0 if allowed else 1)
                 self.assertEqual(run.stdout.strip(), f"AUTHORIZATION: basic {credential}" if allowed else "")

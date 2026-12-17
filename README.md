@@ -408,18 +408,17 @@ October 2026) outnumbered what the slot could clear (6–10), so the public wait
 5 h 45 min, failed the integration result, and left its private request queued.
 Backup qualification has its own schedule and evidence in Cloud.
 
-Cloud runs tests on its GitHub-hosted runners by default. Setting
-`APPFLOWY_PRIVATE_CONTRACTS=enabled` in Cloud routes cache recovery, the selected
-permission shards and presentation acceptance to its private runner pool. Each caller links to its exact execution and
-propagates its result. Each execution gets an isolated
-Ubuntu guest and Docker daemon. The source resolver, image waits and coverage check run on GitHub.
-After a Cloud PR merges, its push runs up to two private cache or permission jobs at once.
-All selected shards still run. This leaves more runner capacity available for image builds
-when several merges land close together. Presentation is scheduled separately.
+Cloud runs cache recovery, permission shards and presentation acceptance inside disposable
+guests on its private runners. The matrix jobs check out the trusted private runner action
+from the default branch. The jobs run directly, so no hosted runner polls for completion.
+Two shared concurrency groups limit ARM guest work across runs. Published presentation images use one AMD64 guest at
+a time. Standard and commercial test matrices stay on private GitHub-hosted runners.
 
-The separate **Cache and snapshot recovery** and **Permission contracts** jobs compile on
-GitHub-hosted runners with every core of the runner; neither they nor the presentation jobs set
-`CARGO_BUILD_JOBS`. Older Cloud refs use one **Cache, snapshot and permission contracts (all)**
+Set `APPFLOWY_PRIVATE_CONTRACTS=disabled` in the private caller to use hosted contract jobs
+during runner maintenance. During rollout the hosted path also runs if the default branch
+predates the guest action. **Cache and snapshot recovery** and **Permission contracts**
+compile on all available hosted cores. These jobs and the presentation jobs leave
+`CARGO_BUILD_JOBS` unset. Older Cloud refs use one **Cache, snapshot and permission contracts (all)**
 job. Each phase retains its own Cargo dependency snapshot, preserving the source runner's separate
 package feature graphs and existing test selections. The cache action can save completed dependency
 builds after an ordinary test failure, so a failed contract does not automatically discard that
