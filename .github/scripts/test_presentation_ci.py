@@ -509,7 +509,7 @@ class PresentationWorkflowTest(unittest.TestCase):
                 steps = WORKFLOW["jobs"][name]["steps"]
                 tools = next(step for step in steps if step.get("name") == "Checkout pinned CI tools")
                 install = next(step for step in steps if step.get("name") == "Install presentation test prerequisites")
-                self.assertEqual(tools["with"]["ref"], "${{ github.sha }}")
+                self.assertEqual(tools["with"]["ref"], "${{ job.workflow_sha }}")
                 self.assertLess(steps.index(tools), steps.index(install))
                 script = tools["with"]["path"] + '/.github/scripts/configure_flutter_apt.py" --network-only'
                 self.assertLess(install["run"].index(script), install["run"].index("apt-get update"))
@@ -551,10 +551,10 @@ class PresentationWorkflowTest(unittest.TestCase):
     def test_four_packages_have_independent_default_feature_builds_and_owned_database(self):
         job = WORKFLOW["jobs"]["presentation-contracts"]
         self.assertEqual(set(job["needs"]), {"image_source", "verify_test_module_coverage"})
-        self.assertEqual(job["if"], "needs.verify_test_module_coverage.outputs.presentation_available == 'true'")
+        self.assertIn("needs.verify_test_module_coverage.outputs.presentation_available == 'true'", job["if"])
         self.assertEqual(set(job["strategy"]["matrix"]["package"]), set(runner.POLICIES))
         self.assertFalse(job["strategy"]["fail-fast"])
-        self.assertIn("presentation-contracts", WORKFLOW["jobs"]["notify-webhook"]["needs"])
+        self.assertIn("presentation-contracts", WORKFLOW["jobs"]["results"]["needs"])
         self.assertEqual(job["services"]["postgres"]["ports"], ["5432:5432"])
         self.assertEqual(job["services"]["postgres"]["env"]["POSTGRES_DB"], "presentation_ci")
         self.assertIn("pg_isready -h 127.0.0.1 -U postgres -d presentation_ci",
@@ -609,7 +609,7 @@ class PresentationWorkflowTest(unittest.TestCase):
         self.assertEqual(steps[service]["with"]["ref"], "${{ env.PRESENTATION_SERVICE_SHA }}")
         cache = next(step for step in job["steps"] if step.get("uses") == "Swatinem/rust-cache@v2")
         self.assertEqual(cache["with"]["key"], "presentation-acceptance-ci-${{ env.PRESENTATION_SERVICE_SHA }}")
-        self.assertIn("presentation-acceptance", WORKFLOW["jobs"]["notify-webhook"]["needs"])
+        self.assertIn("presentation-acceptance", WORKFLOW["jobs"]["results"]["needs"])
         script = job["steps"][0]["run"]
         env = {**os.environ, "PRESENTATION_SERVICE_REPOSITORY": "", "PRESENTATION_SERVICE_SHA": ""}
         result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script],

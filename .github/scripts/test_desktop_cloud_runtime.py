@@ -749,27 +749,8 @@ class WorkflowWiringTest(unittest.TestCase):
     def workflow(self, name):
         return yaml.safe_load((ROOT / f".github/workflows/{name}.yaml").read_text())
 
-    def test_public_receiver_only_uses_trusted_cloud_helpers(self):
-        job = self.workflow("webhook_receiver")["jobs"]["dispatch-workflows"]
-        steps = job["steps"]
-        self.assertFalse(any("request_image_build.py" in step.get("run", "") for step in steps))
-        checkout, = [step["with"] for step in steps if step.get("uses", "").startswith("actions/checkout@")]
-        self.assertEqual(checkout["ref"], "${{ github.event.repository.default_branch }}")
-        self.assertEqual(checkout["sparse-checkout"], ".github/scripts")
-        self.assertFalse(checkout["persist-credentials"])
-        self.assertLessEqual(job["timeout-minutes"], 20)
-        parser = next(step for step in steps if step.get("id") == "parse")
-        self.assertNotIn("${{", parser["run"])
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "outputs"
-            subprocess.run(["bash", "-ec", parser["run"]], check=True,
-                           env={"PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(output),
-                                "EVENT_TYPE": "push", "PR_REF": "main", "WORKFLOWS": "backend,integration"})
-            values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-        self.assertEqual(values["source_repo"], "AppFlowy-Cloud-Premium")
-        self.assertEqual(values["event_type"], "push")
-        self.assertEqual(values["pr_ref"], "main")
-        self.assertEqual(values["workflows"], "backend,integration")
+    def test_no_legacy_receiver_can_request_private_builds(self):
+        self.assertFalse((ROOT / ".github/workflows/webhook_receiver.yaml").exists())
 
     def test_downstream_source_checkout_precedes_action_and_legacy_cannot_hide_failure(self):
         for workflow, job_name in (("rust_ci", "test"), ("flutter_ci", "cloud_integration_test")):

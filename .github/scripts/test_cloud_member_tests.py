@@ -375,7 +375,7 @@ sys.exit(int(os.environ["TEST_EXIT"]))
         env = {"CLOUD_RUN_ROOT": "false", "AI_ON_OLLAMA": "false"}
 
         self.assertNotIn("if", checkout)
-        self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+        self.assertEqual(checkout["with"]["ref"], "${{ job.workflow_sha }}")
         self.assertEqual(checkout["with"]["path"], "ci-tools")
         self.assertLess(steps.index(checkout), steps.index(prepare))
         with tempfile.TemporaryDirectory() as temporary:

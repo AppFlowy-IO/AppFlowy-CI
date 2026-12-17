@@ -1,4 +1,4 @@
-"""Run one contract on the private pool and propagate its result to the public matrix job."""
+"""Run one contract on the private pool and propagate its result to the calling matrix job."""
 
 import os
 import re
@@ -73,7 +73,7 @@ if __name__ == "__main__":
     e = os.environ
     if not re.fullmatch(r"[0-9a-f]{40}", e["SOURCE_SHA"]):
         raise ValueError("The Cloud source must be an immutable commit")
-    run_contract({"phase": e["PHASE"], "source_sha": e["SOURCE_SHA"], "ci_sha": e["GITHUB_SHA"],
+    run_contract({"phase": e["PHASE"], "source_sha": e["SOURCE_SHA"], "ci_sha": e["CI_TOOLS_SHA"],
                   "request_id": f"{e['GITHUB_RUN_ID']}-{e['GITHUB_RUN_ATTEMPT']}",
                   "shard": e.get("APPFLOWY_PERMISSION_OWNER_SHARD", ""),
                   "share_permission_owners": e.get("APPFLOWY_SHARE_PERMISSION_OWNERS", "") == "true",

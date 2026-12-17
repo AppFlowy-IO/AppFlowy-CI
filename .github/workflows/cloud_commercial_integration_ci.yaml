@@ -1,32 +1,36 @@
 name: AppFlowy-Cloud Commercial Integrations
-run-name: >-
-  [ci-v2 source=${{ github.event_name == 'pull_request' && github.repository || 'AppFlowy-IO/AppFlowy-Cloud-Premium' }}
-  pr=${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'workflow_dispatch' && inputs.pr_number || (github.event.client_payload.event_type == 'pr_opened' || github.event.client_payload.event_type == 'pr_sync') && github.event.client_payload.pr_number || 'none' }}
-  parent=${{ github.event.client_payload.validation_sha && github.event.client_payload.parent_run_id && format('{0}-{1}', github.event.client_payload.parent_run_id, github.event.client_payload.parent_run_attempt) || 'none' }}]${{ github.event.client_payload.validation_sha && format(' [validation={0}]', github.event.client_payload.validation_sha) || '' }}
-  ${{ github.workflow }}
+
+# Only definitions are shared. Every runner, artifact and cache belongs to the private caller.
 on:
-  repository_dispatch:
-    types: [commercial-cloud-integration-ci]
-  workflow_dispatch:
+  workflow_call:
     inputs:
       pr_ref:
-        description: Exact private Cloud commit SHA
-        required: true
         type: string
+        required: true
+        description: Exact Cloud commit SHA
       pr_number:
-        description: Private Cloud PR number for run discovery and concurrency
-        required: true
         type: string
+        default: ''
+        description: Source PR number when known
       image_workflow_ref:
-        description: Private builder branch for paired manual validation
         type: string
         default: main
+    secrets:
+      CI_AI_ANTHROPIC_API_KEY: {required: false}
+      CI_APPFLOWY_BILLING_ENDPOINT_ID: {required: false}
+      CI_APPFLOWY_BILLING_SIGNING_SECRET: {required: false}
+      CI_APPFLOWY_CLOUD_BILLING_STRIPE_API_SECRET_KEY: {required: false}
+      CI_APPFLOWY_CLOUD_BILLING_STRIPE_WEBHOOK_URL: {required: false}
+      CI_GOTRUE_SMTP_PASS: {required: false}
+      CI_GOTRUE_SMTP_USER: {required: false}
+      CI_OPENAI_API_KEY: {required: false}
+      DOCKER_HUB_ACCESS_TOKEN: {required: false}
+      DOCKER_HUB_USERNAME: {required: false}
 
-# Merges to one branch share a group: a running post-merge run finishes, and a newer merge
-# replaces a run that is still waiting. Each run tests the branch head when it starts.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' && format('manual-{0}', github.ref) || github.event.client_payload.event_type == 'push' && 'push' || 'validation' }}-${{ github.event.client_payload.event_type == 'push' && github.event.client_payload.pr_ref || github.event.client_payload.pr_number || inputs.pr_number || github.run_id }}
-  cancel-in-progress: ${{ github.event.client_payload.event_type != 'push' }}
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
 
 env:
   LOCALHOST_URL: http://localhost
@@ -54,7 +58,13 @@ env:
 
 jobs:
   setup:
+    if: github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
     name: Resolve commercial shards and wait for the private image build
+    timeout-minutes: 360
     runs-on: ubuntu-latest
     outputs:
       test_services: ${{ steps.shards.outputs.services }}
@@ -62,26 +72,28 @@ jobs:
       image_run_id: ${{ steps.images.outputs.run_id }}
       lock_artifact: ${{ steps.images.outputs.lock_artifact }}
     steps:
-      - name: Validate manual Cloud revision
-        if: github.event_name == 'workflow_dispatch'
+      - name: Validate Cloud revision
         env:
           PR_REF: ${{ inputs.pr_ref }}
           PR_NUMBER: ${{ inputs.pr_number }}
         run: |
-          [[ "$PR_REF" =~ ^[a-f0-9]{40}$ && "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+          [[ "$PR_REF" =~ ^[a-f0-9]{40}$ && ( -z "$PR_NUMBER" || "$PR_NUMBER" =~ ^[1-9][0-9]*$ ) ]]
 
       - name: Checkout Private Repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          token: ${{ github.token }}
           persist-credentials: false
-          ref: ${{ github.event.client_payload.pr_ref || inputs.pr_ref }}
+          ref: ${{ inputs.pr_ref }}
 
       - name: Record Cloud test source
         id: source
+        env:
+          EXPECTED_SHA: ${{ inputs.pr_ref }}
         run: |
           sha=$(git rev-parse HEAD)
+          [[ "$sha" == "$EXPECTED_SHA" ]]
           printf 'AF_TEST_SOURCE_SHA=%s\n' "$sha"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
@@ -100,24 +112,25 @@ jobs:
           echo "services=$services" >> "$GITHUB_OUTPUT"
 
       - name: Check out CI image request tools
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ github.repository }}
-          ref: ${{ github.workflow_sha }}
+          repository: AppFlowy-IO/AppFlowy-CI
+          ref: ${{ job.workflow_sha }}
           path: ci-tools
           persist-credentials: false
       - name: Request the private commercial image build
         id: images
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
-          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number || '' }}
+          PR_NUMBER: ${{ inputs.pr_number }}
           IMAGE_WORKFLOW_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.image_workflow_ref || 'main' }}
           COMMERCIAL_IMAGES: 'true'
           LOCK_PUBLISHED_IMAGES: 'true'
         run: python3 -I -B ci-tools/.github/scripts/request_image_build.py
 
   test:
+    if: github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private
     name: Integration Tests (${{ matrix.test_service }})
     # The outage shard runs the Cloud binary copied from its Ubuntu 24.04 image.
     runs-on: ${{ matrix.test_service == 'appflowy_cloud_license_outage' && 'ubuntu-24.04' || 'ubuntu-latest' }}
@@ -138,10 +151,10 @@ jobs:
             test_modules: "whitelist"
     steps:
       - name: Checkout Private Repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          token: ${{ github.token }}
           persist-credentials: false
           ref: ${{ needs.setup.outputs.cloud_sha }}
 
@@ -149,10 +162,10 @@ jobs:
         run: printf 'AF_TEST_SOURCE_SHA=%s\n' "$(git rev-parse HEAD)"
 
       - name: Checkout CI contract helpers
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: AppFlowy-IO/AppFlowy-CI
-          ref: ${{ github.workflow_sha }}
+          ref: ${{ job.workflow_sha }}
           path: ci-tools
           persist-credentials: false
 
@@ -194,14 +207,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "AppFlowy-Cloud"
+          workspaces: "."
+          shared-key: cloud-commercial-${{ matrix.test_service }}
 
       - name: Download private images for this shard
         uses: actions/download-artifact@v4
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
           run-id: ${{ needs.setup.outputs.image_run_id }}
-          github-token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          github-token: ${{ github.token }}
           pattern: ${{ matrix.test_service == 'appflowy_cloud_license_outage' && 'commercial-cloud-images' || 'commercial-*-images' }}
           merge-multiple: true
           path: ${{ runner.temp }}/private-commercial-images
@@ -229,7 +243,7 @@ jobs:
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
           run-id: ${{ needs.setup.outputs.image_run_id }}
-          github-token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          github-token: ${{ github.token }}
           name: ${{ needs.setup.outputs.lock_artifact }}
           path: ${{ runner.temp }}/private-dependencies
 
@@ -237,7 +251,17 @@ jobs:
         run: cp deploy.env .env
 
       - name: Replace values in .env
+        env:
+          CI_ENV_APPFLOWY_MAILER_SMTP_USERNAME: ${{ secrets.CI_GOTRUE_SMTP_USER }}
+          CI_ENV_APPFLOWY_MAILER_SMTP_PASSWORD: ${{ secrets.CI_GOTRUE_SMTP_PASS }}
+          CI_ENV_AI_OPENAI_API_KEY: ${{ secrets.CI_OPENAI_API_KEY }}
+          CI_ENV_ANTHROPIC_API_KEY: ${{ secrets.CI_AI_ANTHROPIC_API_KEY }}
+          CI_ENV_APPFLOWY_CLOUD_BILLING_STRIPE_API_SECRET_KEY: ${{ secrets.CI_APPFLOWY_CLOUD_BILLING_STRIPE_API_SECRET_KEY }}
+          CI_ENV_APPFLOWY_CLOUD_BILLING_STRIPE_WEBHOOK_URL: ${{ secrets.CI_APPFLOWY_CLOUD_BILLING_STRIPE_WEBHOOK_URL }}
+          CI_ENV_APPFLOWY_BILLING_ENDPOINT_ID: ${{ secrets.CI_APPFLOWY_BILLING_ENDPOINT_ID }}
+          CI_ENV_APPFLOWY_BILLING_SIGNING_SECRET: ${{ secrets.CI_APPFLOWY_BILLING_SIGNING_SECRET }}
         run: |
+          python3 -IB ci-tools/.github/scripts/cloud_test_env.py
           # log level
           sed -i 's|RUST_LOG=.*|RUST_LOG='appflowy_cloud=trace,appflowy_worker=trace,database=trace,indexer=trace'|' .env
           # GoTrue has a separate mailer from appflowy_cloud. Keep confirmation enabled so CI
@@ -253,8 +277,6 @@ jobs:
           sed -i 's|GOTRUE_MAILER_AUTOCONFIRM=.*|GOTRUE_MAILER_AUTOCONFIRM=false|' .env
           sed -i 's|API_EXTERNAL_URL=http://your-host/gotrue|API_EXTERNAL_URL=http://localhost/gotrue|' .env
           sed -i 's|GOTRUE_RATE_LIMIT_EMAIL_SENT=100|GOTRUE_RATE_LIMIT_EMAIL_SENT=1000|' .env
-          sed -i 's|APPFLOWY_MAILER_SMTP_USERNAME=.*|APPFLOWY_MAILER_SMTP_USERNAME=${{ secrets.CI_GOTRUE_SMTP_USER }}|' .env
-          sed -i 's|APPFLOWY_MAILER_SMTP_PASSWORD=.*|APPFLOWY_MAILER_SMTP_PASSWORD=${{ secrets.CI_GOTRUE_SMTP_PASS }}|' .env
           # Route outbound appflowy_cloud mail through the mailpit sidecar
           # (added to docker-compose-ci.yml) so the email_delivery_* tests in
           # commercial_test can assert delivery via mailpit's HTTP API. The
@@ -265,11 +287,9 @@ jobs:
           echo 'APPFLOWY_MAILER_TEST_SMTP_HOST=mailpit' >> .env
           echo 'APPFLOWY_MAILER_TEST_SMTP_PORT=1025' >> .env
 
-          sed -i 's|AI_OPENAI_API_KEY=.*|AI_OPENAI_API_KEY=${{ secrets.CI_OPENAI_API_KEY }}|' .env
           sed -i 's|AI_OPENAI_API_SUMMARY_MODEL=.*|AI_OPENAI_API_SUMMARY_MODEL="gpt-5-mini"|' .env
           sed -i 's|APPFLOWY_EMBEDDING_CHUNK_SIZE=.*|APPFLOWY_EMBEDDING_CHUNK_SIZE=500|' .env
           sed -i 's|APPFLOWY_EMBEDDING_CHUNK_OVERLAP=.*|APPFLOWY_EMBEDDING_CHUNK_OVERLAP=50|' .env
-          sed -i 's|ANTHROPIC_API_KEY=.*|ANTHROPIC_API_KEY=${{ secrets.CI_AI_ANTHROPIC_API_KEY }}|' .env
 
           sed -i 's|AI_APPFLOWY_HOST=.*|AI_APPFLOWY_HOST=http://localhost|' .env
           sed -i 's|APPFLOWY_WEB_URL=.*|APPFLOWY_WEB_URL=http://localhost:3000|' .env
@@ -278,10 +298,6 @@ jobs:
 
           # Ensure there's a newline at the end of .env before adding new variables
           echo "" >> .env
-          echo 'APPFLOWY_CLOUD_BILLING_STRIPE_API_SECRET_KEY=${{ secrets.CI_APPFLOWY_CLOUD_BILLING_STRIPE_API_SECRET_KEY }}' >> .env
-          echo 'APPFLOWY_CLOUD_BILLING_STRIPE_WEBHOOK_URL=${{ secrets.CI_APPFLOWY_CLOUD_BILLING_STRIPE_WEBHOOK_URL }}' >> .env
-          echo 'APPFLOWY_BILLING_ENDPOINT_ID=${{ secrets.CI_APPFLOWY_BILLING_ENDPOINT_ID }}' >> .env
-          echo 'APPFLOWY_BILLING_SIGNING_SECRET=${{ secrets.CI_APPFLOWY_BILLING_SIGNING_SECRET }}' >> .env
           echo 'APPFLOWY_SELF_HOST_BILLING_URL=http://appflowy_billing:4242' >> .env
           if [ -f nginx/api-limits-self-host-ci.conf ]; then
             echo 'APPFLOWY_CI_API_LIMITS_NGINX_CONFIG=./nginx/api-limits-self-host-ci.conf' >> .env

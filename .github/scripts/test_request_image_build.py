@@ -107,7 +107,8 @@ class RequestTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "missing artifacts"):
             self.request(commercial=True, lock_published_images=True)
         self.github.artifacts = [{"name": n, "expired": False} for n in
-                                 ("commercial-cloud-images", "commercial-service-images",
+                                 ("commercial-cloud-images", "commercial-worker-images", "commercial-mcp-images",
+                                  "commercial-search-images", "commercial-ai-images",
                                   f"private-image-lock-{REQUEST_ID}")]
         self.assertEqual(self.request(commercial=True, lock_published_images=True), 42)
         self.assertIn(f"[{SHA}]", self.github.run["display_title"])

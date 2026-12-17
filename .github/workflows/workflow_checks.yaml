@@ -2,7 +2,7 @@ name: Workflow checks
 
 on:
   # CI-repository PRs validate the orchestration itself. Application suites use
-  # Cloud dispatches or private Desktop callers.
+  # only private Cloud and Desktop callers.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   push:

@@ -703,6 +703,7 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     flag lines. Returns (None, the .env they leave), or the first failing step's name and
     output."""
     with tempfile.TemporaryDirectory() as directory:
+      Path(directory, "ci-tools").symlink_to(REPO, target_is_directory=True)
       # Cloud's deploy.env sizes the engine's pool and sets the production names of Worker's
       # budget and rate, which docker-compose-ci.yml does not read.
       Path(directory, "deploy.env").write_text(
@@ -1319,29 +1320,7 @@ class PublishedGatewayWorkflowTests(unittest.TestCase):
                 "presentation-acceptance"):
       self.assertIn("verify_test_module_coverage", jobs[job]["needs"], job)
     self.assertIn("needs.published_images.result == 'success'", jobs["test"]["if"])
-    self.assertIn("published_images", jobs["notify-webhook"]["needs"])
-
-  def test_cleanup_requires_a_failed_manifest_from_the_exact_cloud_pr_revision(self):
-    from test_pr_cleanup_workflows import evaluate_expression, event_context
-    workflow = yaml.safe_load(WORKFLOW.read_text())
-    job = workflow["jobs"]["stop_after_manifest_failure"]
-    sha = "c" * 40
-    def enabled(*, result="failure", event="pr_sync", revision=sha, number=1746,
-                branch="refs/heads/main", cancelled=False):
-      context = event_context(workflow, ref=branch, payload={
-        "event_type": event, "validation_sha": revision, "pr_number": number,
-      })
-      context["needs"] = {"published_images": {"result": result}, "image_source": {"outputs": {"sha": sha}}}
-      context["cancelled"] = cancelled
-      return bool(evaluate_expression(job["if"], context))
-    self.assertTrue(enabled())
-    self.assertTrue(enabled(event="pr_opened"))
-    self.assertTrue(enabled(result="timed_out"))
-    for change in ({"result": "success"}, {"result": "skipped"}, {"result": "cancelled"},
-                   {"revision": ""}, {"revision": "d" * 40}, {"event": "push"}, {"number": None},
-                   {"branch": "refs/heads/feature"}, {"cancelled": True}):
-      with self.subTest(change=change):
-        self.assertFalse(enabled(**change))
+    self.assertIn("published_images", jobs["results"]["needs"])
 
   def test_public_image_jobs_have_no_image_export_or_public_artifact_upload(self):
     jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
@@ -1392,25 +1371,12 @@ class PublishedGatewayWorkflowTests(unittest.TestCase):
     workflow = yaml.safe_load(WORKFLOW.read_text())
     # PyYAML treats the unquoted YAML1.1 key `on` as True.
     triggers = workflow.get("on", workflow.get(True))
-    self.assertEqual(triggers["workflow_dispatch"]["inputs"]["image_workflow_ref"]["default"], "main")
+    self.assertEqual(triggers["workflow_call"]["inputs"]["image_workflow_ref"]["default"], "main")
     request = next(step for step in workflow["jobs"]["build_self_hosted"]["steps"]
                    if step.get("id") == "images")
     self.assertEqual(request["env"]["IMAGE_WORKFLOW_REF"],
                      "${{ github.event_name == 'workflow_dispatch' && inputs.image_workflow_ref || 'main' }}")
-    group = workflow["concurrency"]["group"]
-    self.assertIn("github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'", group)
-    self.assertIn("github.event.client_payload.pr_number || inputs.pr_number || github.run_id", group)
-    def render(*, manual=False, branch="main", source="a" * 40):
-      context = event_context(workflow, event="workflow_dispatch" if manual else "repository_dispatch",
-                              inputs={"pr_number": "1523", "pr_ref": source} if manual else None,
-                              payload=None if manual else {"event_type": "pr_sync", "pr_number": "1523"},
-                              ref="refs/heads/" + branch)
-      return render_expression(group, context).lower()
-    self.assertNotEqual(render(manual=True, branch="ci-import"), render())
-    self.assertNotEqual(render(manual=True, branch="ci-import"),
-                        render(manual=True, branch="ci-other"))
-    self.assertEqual(render(manual=True, branch="ci-import"),
-                     render(manual=True, branch="ci-import", source="b" * 40))
+    self.assertNotIn("concurrency", workflow)  # Private caller owns the run.
 
   def test_compose_starts_with_the_run_lock_and_propagates_registry_failures(self):
     step = self.step("Run Docker-Compose")

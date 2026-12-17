@@ -1,4 +1,4 @@
-"""Wait for the exact private build selected by this public run's manifest job."""
+"""Wait for the exact private build selected by this Cloud CI run's manifest job."""
 
 import os
 import re
@@ -6,7 +6,6 @@ import signal
 import sys
 import time
 
-from ci_run_lifecycle import CI_REPO, CLOUD_REPO, cloud_integration, pr_is_merged
 from download_cloud_test_binaries import named_artifact, run_artifacts
 from private_image_lock import find_manifest
 from request_image_build import (
@@ -15,7 +14,7 @@ from request_image_build import (
 )
 
 
-REFRESH = "Use Re-run all jobs on the public workflow to select a fresh build and manifest."
+REFRESH = "Use Re-run all jobs on the Cloud CI workflow to select a fresh build and manifest."
 
 
 def wait_for_selected(env, *, request=api_once, now=time.monotonic, wait=time.sleep):
@@ -26,7 +25,7 @@ def wait_for_selected(env, *, request=api_once, now=time.monotonic, wait=time.sl
     if (run_id <= 0 or not separator or not re.fullmatch(r"[1-9][0-9]*", parent)
             or parent != env["GITHUB_RUN_ID"] or not re.fullmatch(r"[1-9][0-9]*", previous)
             or int(previous) > current):
-        raise ValueError("The selected private producer must belong to this public run and an eligible attempt")
+        raise ValueError("The selected private producer must belong to this Cloud CI run and an eligible attempt")
     source = env["SOURCE_SHA"]
     builder = env["PRIVATE_BUILDER_SHA"]
     ref = env["IMAGE_WORKFLOW_REF"]
@@ -57,19 +56,29 @@ def wait_for_selected(env, *, request=api_once, now=time.monotonic, wait=time.sl
     check_selection(run, run_id, title, builder, ref)
     if run["repository"].get("private") is not True:
         raise ValueError("Cloud build artifacts require a private producer repository")
-    # A failed-only public rerun retains the successful manifest job's outputs and all
+    # A failed-only Cloud CI rerun retains the successful manifest job's outputs and all
     # original dispatch inputs. Recover only failed private jobs, under that same ID.
     minimum_attempt = 0
     if int(previous) < current and run["status"] == "completed" and run["conclusion"] in {"failure", "timed_out"}:
-        owner = read(f"repos/{CI_REPO}/actions/runs/{parent}/attempts/{previous}")
+        owner = read(f"repos/{REPOSITORY}/actions/runs/{parent}/attempts/{previous}")
         if (owner.get("id") != int(parent) or owner.get("run_attempt") != int(previous)
                 or owner.get("status") != "completed" or owner.get("conclusion") != "failure"):
-            raise RuntimeError(f"The private build's original public attempt is no longer eligible. {REFRESH}")
-        identity = cloud_integration(owner)
-        if identity is None:
+            raise RuntimeError(f"The private build's original Cloud CI attempt is no longer eligible. {REFRESH}")
+        if (owner.get("path") != ".github/workflows/trigger_public_ci.yml"
+                or owner.get("event") not in {"pull_request", "push", "workflow_dispatch"}
+                or (owner["event"] != "workflow_dispatch" and owner.get("head_sha") != source)):
             raise RuntimeError(f"Cannot verify the original Cloud integration request. {REFRESH}")
-        if identity[1] and pr_is_merged(CLOUD_REPO, identity[1], lambda _, p: read(p)):
-            raise RuntimeError("The source PR merged; its validation is obsolete")
+        if owner["event"] == "pull_request":
+            linked = owner.get("pull_requests") or []
+            if not re.fullmatch(r"[1-9][0-9]*", pr) or (linked and
+                    (len(linked) != 1 or linked[0]["number"] != int(pr))):
+                raise RuntimeError("Unverified PR association on the original run")
+            pull = read(f"repos/{REPOSITORY}/pulls/{pr}")
+            head = pull["head"]
+            if (pull["state"] != "open" or pull["draft"] or head["sha"] != source
+                    or head["ref"] != owner.get("head_branch")
+                    or (head["repo"] or {}).get("full_name") != REPOSITORY):
+                raise RuntimeError("The source PR merged, changed or closed. Its validation is obsolete")
         # Retrying private failures cannot replace a successful manifest job whose
         # original output was deleted. Check this before reserving any build capacity.
         try:
@@ -81,7 +90,7 @@ def wait_for_selected(env, *, request=api_once, now=time.monotonic, wait=time.sl
             request("POST", f"{path}/rerun-failed-jobs")
         except GitHubAPIError as error:
             # A concurrent retry or a lost response can mean GitHub already started it.
-            # Observe the new attempt; never issue a second mutation on this public retry.
+            # Observe the new attempt; never issue a second mutation on this Cloud CI retry.
             if not (error.status == 409 or error.transport or error.retryable):
                 raise
         visibility = min(deadline, now() + 180)
@@ -91,7 +100,7 @@ def wait_for_selected(env, *, request=api_once, now=time.monotonic, wait=time.sl
             check_selection(run, run_id, title, builder, ref)
         if run["status"] == "completed" and run["run_attempt"] < minimum_attempt:
             raise RuntimeError(f"GitHub did not confirm the private failed-job retry. Check build {run_id}.")
-    # Earlier public attempts retain ownership of their producer. This read-only wait
+    # Earlier Cloud CI attempts retain ownership of their producer. This read-only wait
     # cannot cancel a manually recovered build or a newer private attempt.
     try:
         run = wait_for_terminal(run, read, now, wait, started, deadline, minimum_attempt=minimum_attempt)

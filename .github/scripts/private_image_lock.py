@@ -1,4 +1,4 @@
-"""Locate the source-matched dependency manifest without reading it into public job outputs."""
+"""Locate the source-matched dependency manifest within the private Cloud run."""
 
 import os
 import re
@@ -14,7 +14,7 @@ from request_image_build import (
 def check_job_failure(read, path, name, url):
     response = read(path, newly_created=True)
     for job in response["jobs"] if response is not None else ():
-        if job["name"] == name and job["status"] == "completed" and job["conclusion"] != "success":
+        if job["name"].rsplit(" / ", 1)[-1] == name and job["status"] == "completed" and job["conclusion"] != "success":
             raise ManifestFailed(f"{name} concluded {job['conclusion']}: {url}")
 
 
@@ -64,7 +64,6 @@ def find_manifest(source, parent, attempt, pr, *, request=None, now=time.monoton
     if read(f"repos/{REPOSITORY}").get("private") is not True:
         raise RuntimeError("Dependency manifests require a private producer repository")
     current = selection[0] if selection else None
-    public_repo = os.environ.get("GITHUB_REPOSITORY", "AppFlowy-IO/AppFlowy-CI")
     while now() < deadline:
         if current is None:
             recent = read(f"{API_ROOT}/workflows/{WORKFLOW}/runs?event=workflow_dispatch&per_page=100")
@@ -105,9 +104,9 @@ def find_manifest(source, parent, attempt, pr, *, request=None, now=time.monoton
         if current is None:
             # An earlier successful attempt can supply the lock on a failed-job rerun.
             # Check the requester only after searching those artifacts.
-            check_job_failure(read, f"repos/{public_repo}/actions/runs/{parent}/attempts/{attempt}/jobs?per_page=100",
+            check_job_failure(read, f"repos/{REPOSITORY}/actions/runs/{parent}/attempts/{attempt}/jobs?per_page=100",
                               "Wait for self-hosted images and Cloud test binaries",
-                              f"https://github.com/{public_repo}/actions/runs/{parent}/attempts/{attempt}")
+                              f"https://github.com/{REPOSITORY}/actions/runs/{parent}/attempts/{attempt}")
         sleep(min(15 if now() - start < 120 else 60, max(0, deadline - now())))
     raise BuildWaitTimeout(timeout_message)
 

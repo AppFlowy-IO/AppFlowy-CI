@@ -1,36 +1,28 @@
 name: Cloud test execution audit
-run-name: >-
-  [ci-v2 source=AppFlowy-IO/AppFlowy-Cloud-Premium
-  pr=${{ (github.event.client_payload.event_type == 'pr_opened' || github.event.client_payload.event_type == 'pr_sync') && github.event.client_payload.pr_number || 'none' }}
-  parent=none] Cloud test execution audit
 
+# Only definitions are shared. Every runner, artifact and cache belongs to the private caller.
 on:
-  repository_dispatch:
-    types: [cloud-test-execution-audit]
-  workflow_run:
-    workflows: [AppFlowy-Cloud Integration Tests, AppFlowy-Cloud Commercial Integrations]
-    types: [completed]
+  workflow_call:
+
 permissions:
   contents: read
   actions: read
-
-# Related workflow completions can arrive together. Serialize status publication so an older
-# pending observation cannot overwrite the completed audit for the same private source.
-concurrency:
-  group: cloud-test-execution-audit-${{ github.event.client_payload.event_type == 'push' && 'push' || 'validation' }}
-  cancel-in-progress: false
+  pull-requests: read
+  statuses: write
 
 jobs:
   audit:
+    if: github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
     steps:
-      # Use trusted default-branch tooling; the private checkout is parsed as data only.
-      - uses: actions/checkout@v4
+      # The default-branch caller pins these tools. Treat the PR checkout as data.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          repository: AppFlowy-IO/AppFlowy-CI
+          ref: ${{ job.workflow_sha }}
           persist-credentials: false
       - name: Resolve the current private PR revision
         id: source
@@ -40,11 +32,11 @@ jobs:
         run: >-
           python3 -B .github/scripts/cloud_test_execution_audit.py status
           --pr '${{ steps.source.outputs.pr }}' --sha '${{ steps.source.outputs.sha }}' --state pending
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.source.outputs.enabled == 'true'
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          token: ${{ github.token }}
           ref: ${{ steps.source.outputs.sha }}
           path: cloud-source
           persist-credentials: false

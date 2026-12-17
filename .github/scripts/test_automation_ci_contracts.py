@@ -169,23 +169,18 @@ elif '--no-fail-fast' in args:
     def test_manual_commercial_run_pins_source_and_isolates_branch_concurrency(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/cloud_commercial_integration_ci.yaml").read_text())
         triggers = workflow.get("on", workflow.get(True))
-        inputs = triggers["workflow_dispatch"]["inputs"]
+        inputs = triggers["workflow_call"]["inputs"]
         self.assertEqual(set(inputs), {"pr_ref", "pr_number", "image_workflow_ref"})
         self.assertEqual(inputs["image_workflow_ref"]["default"], "main")
         self.assertFalse(inputs["image_workflow_ref"].get("required", False))
         sha = "a" * 40
         manual = event_context(workflow, event="workflow_dispatch", ref="refs/heads/stacked-ci",
                                inputs={"pr_ref": sha, "pr_number": "123"})
-        auto = event_context(workflow, event="repository_dispatch",
-                             payload={"event_type": "pr_sync", "pr_ref": sha, "pr_number": "123"})
-        for context in (manual, auto):
-            context["needs"] = {"setup": {"outputs": {"cloud_sha": sha}}}
-            self.assertIn("pr=123 ", render_expression(workflow["run-name"], context))
-            for job in workflow["jobs"].values():
-                checkout = next(step for step in job["steps"] if step.get("name") == "Checkout Private Repo")
-                self.assertEqual(render_expression(checkout["with"]["ref"], context), sha)
-        self.assertNotEqual(render_expression(workflow["concurrency"]["group"], auto),
-                            render_expression(workflow["concurrency"]["group"], manual))
+        self.assertNotIn("concurrency", workflow)
+        manual["needs"] = {"setup": {"outputs": {"cloud_sha": sha}}}
+        for job in workflow["jobs"].values():
+            checkout = next(step for step in job["steps"] if step.get("name") == "Checkout Private Repo")
+            self.assertEqual(render_expression(checkout["with"]["ref"], manual), sha)
         guard = workflow["jobs"]["setup"]["steps"][0]["run"]
         for ref, number, valid in [(sha, "123", True), ("main", "123", False), (sha, "0", False)]:
             result = subprocess.run(["bash", "-euc", guard], env={"PR_REF": ref, "PR_NUMBER": number})
