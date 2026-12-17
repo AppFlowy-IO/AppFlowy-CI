@@ -84,7 +84,7 @@ def main():
         raise ValueError(f"Unsupported permission shard count {shards} for phases {phases}")
     selected = ALL
     pr = env.get("SOURCE_PR", "")
-    if (env["GITHUB_EVENT_NAME"] == "repository_dispatch" and phases == ["cache", "permission"]
+    if (env["GITHUB_EVENT_NAME"] == "pull_request" and phases == ["cache", "permission"]
             and env["SOURCE_EVENT"] in ("pr_opened", "pr_sync") and re.fullmatch(r"[1-9]\d*", pr)
             and re.fullmatch(r"[0-9a-f]{40}", env["SOURCE_SHA"])):
         def request(endpoint):

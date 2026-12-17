@@ -279,12 +279,35 @@ fn spawns() {
         explicit_other = "AF_TEST_SOURCE_SHA=" + "c" * 40 + "\n" + text
         self.assertEqual(audit.attest_private_log(explicit_other, {}, SHA, {})[0], explicit_other)
 
-    def test_private_completion_dispatch_is_bound_to_the_current_head(self):
-        event = {"client_payload": {"event_type": "pr_sync", "pr_number": "1583", "source_sha": SHA}}
-        with patch.object(audit, "api", return_value={"state": "open", "head": {"sha": SHA}}):
-            self.assertIsNotNone(audit.resolve(event))
-        with patch.object(audit, "api", return_value={"state": "open", "head": {"sha": "b" * 40}}):
+    def test_completion_is_bound_to_the_current_private_head(self):
+        repo = {"full_name": audit.CLOUD_REPO}
+        run = {"event": "pull_request", "pull_requests": [{"number": 1583}], "head_sha": SHA,
+               "head_repository": repo, "head_branch": "feature"}
+        pr = {"number": 1583, "state": "open", "head": {"sha": SHA, "ref": "feature", "repo": repo}}
+        event = {"workflow_run": run}
+        with patch.object(audit, "api", return_value=pr):
+            self.assertEqual(audit.resolve(event), pr)
+        with patch.object(audit, "api", return_value={**pr, "head": {**pr["head"], "sha": "b" * 40}}):
             self.assertIsNone(audit.resolve(event))
+        run["pull_requests"] = []
+        with patch.object(audit, "api", side_effect=[[pr], pr]):
+            self.assertEqual(audit.resolve(event), pr)
+        with patch.object(audit, "api", return_value=[pr, pr]):
+            self.assertIsNone(audit.resolve(event))
+        run["head_repository"] = {"full_name": "another/repository"}
+        with patch.object(audit, "api") as api:
+            self.assertIsNone(audit.resolve(event))
+            api.assert_not_called()
+
+    def test_no_log_downloads_when_there_are_no_new_test_cases(self):
+        def downloads():
+            self.fail("An empty diff should not enumerate jobs or request logs")
+            yield
+
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(audit.audit(Path(root), {}, downloads(), SHA)["cases"], [])
+            self.source(Path(root), "fn production() {}\n")
+            self.assertEqual(audit.audit(Path(root), {"src/lib.rs": {1}}, downloads(), SHA)["cases"], [])
 
     def test_signed_log_download_does_not_receive_the_repository_token(self):
         redirect = urllib.error.HTTPError("https://api.github.com/log", 302, "redirect",
@@ -307,7 +330,7 @@ fn spawns() {
                     if "/compare/" in path:
                         return {"merge_base_commit": {"sha": "c" * 40}}
                     if "/actions/runs?head_sha=" in path:
-                        return {"total_count": 0, "workflow_runs": []}
+                        return {"total_count": 1, "workflow_runs": runs}
                     if "/jobs?" in path:
                         return {"total_count": 3, "jobs": [
                             {"id": 11, "html_url": "never-started-url", "status": "completed",
@@ -318,10 +341,10 @@ fn spawns() {
                     self.fail("Unexpected API route: " + path)
 
                 runs = [{"id": 10, "html_url": "run-url", "status": "in_progress" if pending else "completed",
-                         "head_sha": "c" * 40, "run_attempt": 1}]
+                         "event": "pull_request", "pull_requests": [{"number": 1583}],
+                         "path": ".github/workflows/trigger_public_ci.yml", "head_sha": SHA, "run_attempt": 1}]
                 text = log({"tests::added_case": "ok"}) if executed else "cargo clippy compiled test code"
                 with patch.object(audit, "api", side_effect=api), \
-                        patch.object(audit, "related_runs", return_value=runs), \
                         patch.object(audit, "job_log", side_effect=lambda job_id, _: text if job_id == 12 else "") as fetch_log, \
                         patch.object(audit, "git_lines", return_value=audit.compare_lines(changes)) as git_diff, \
                         patch.object(audit, "publish") as publish, redirect_stdout(io.StringIO()):
@@ -339,7 +362,7 @@ fn spawns() {
         root = Path(__file__).resolve().parents[2]
         workflow = yaml.safe_load((root / ".github/workflows/cloud_test_execution_audit.yaml").read_text())
         steps = workflow["jobs"]["audit"]["steps"]
-        self.assertEqual(steps[0]["with"]["ref"], "main")
+        self.assertEqual(steps[0]["with"]["ref"], "${{ job.workflow_sha }}")
         source = next(step for step in steps if step.get("with", {}).get("repository") == audit.CLOUD_REPO)
         self.assertEqual(source["with"]["ref"], "${{ steps.source.outputs.sha }}")
         commands = "\n".join(step.get("run", "") for step in steps)

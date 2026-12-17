@@ -1,4 +1,4 @@
-"""Exercise the public failed-only retry against immutable private run metadata."""
+"""Exercise the failed-only retry against immutable private run metadata."""
 import json
 import os
 from pathlib import Path
@@ -50,8 +50,9 @@ class HandoffTests(unittest.TestCase):
             for i, name in enumerate(sorted(ARTIFACTS | {LOCK, f"cloud-test-binaries-{SOURCE}", "docker-image-ai"}), 1)
         ]
         self.owner = {"id": 1234, "run_attempt": 1, "status": "completed", "conclusion": "failure",
-                      "event": "repository_dispatch", "path": ".github/workflows/cloud_integration_ci.yaml",
-                      "display_title": f"[ci-v2 source={REPOSITORY} pr=21 parent=none] Cloud integration"}
+                      "event": "pull_request", "path": ".github/workflows/trigger_public_ci.yml",
+                      "head_sha": SOURCE, "pull_requests": [{"number": 21}],
+                      "head_branch": "topic"}
         self.merged = False
         self.writes = []
         self.elapsed = 0
@@ -69,7 +70,8 @@ class HandoffTests(unittest.TestCase):
         elif path.endswith("/actions/runs/1234/attempts/1"):
             return self.owner
         elif path.endswith("/pulls/21"):
-            return {"state": "closed" if self.merged else "open", "merged": self.merged}
+            return {"state": "closed" if self.merged else "open", "draft": False,
+                    "head": {"sha": SOURCE, "ref": "topic", "repo": {"full_name": REPOSITORY}}}
         else:
             self.fail(f"Unexpected read: {path}")
 

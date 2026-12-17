@@ -25,20 +25,33 @@ gh workflow run desktop_ci.yml --ref "$DESKTOP_BRANCH" -f suite=flutter
 The default suite runs Rust, Flutter and iOS. Choose `rust`, `flutter`, or `ios` for a
 single suite. The `rust-coverage` and `ios-docker` diagnostics run only on request.
 Supply `pr_ref` to test a specific full Desktop SHA. Manual runs do not report PR
-commit statuses. Cloud suites still use the Cloud webhook and their own manual triggers.
+commit statuses.
 
-## Cloud test execution notifications
+## Cloud workflows
 
-`cloud_test_execution_audit.yaml` runs after the Cloud integration and commercial workflows
-complete. Trusted default-branch tooling reads the current private PR source as data and
-reconciles newly added Rust test functions or changed test attributes against both workflows'
+Cloud owns the workflow run. Its private caller pins these definitions and passes one exact
+source commit to both integration suites. Every job checks the caller's repository and
+visibility. The audit runs from a trusted private completion workflow. Application logs,
+build records, caches, status reports and artifacts stay in the private repository.
+Only Workflow checks runs directly in this public repository.
+
+Start a manual run from the Cloud repository. Select **Cloud CI** and enable `full_ci` for
+integration tests. Leave it off to run lint alone. The optional `source_sha` must be a full
+commit SHA. Reusable definitions and their CI tools use the same pinned revision through
+`job.workflow_sha`. Review any changes to that revision before updating the private caller.
+
+### Test execution audit
+
+After a private Cloud CI run, `cloud_test_execution_audit.yaml` reads the current PR source
+as data and reconciles newly added Rust test functions or changed test attributes against both workflows'
 libtest logs and native private test workflows for the same head (including SDK and Backup).
 The audit compares the exact head and merge-base Git trees. A shallow checkout fetches only
 the missing merge-base snapshot. The GitHub compare API can omit large patches and limits its
 file list to 300 entries, so the audit uses that response only to identify the merge-base.
-Public test jobs record `AF_TEST_SOURCE_SHA`; older/native jobs require a recorded private
-checkout or an API-verified GitHub PR test merge whose second parent is the requested head.
-Private workflow completion dispatches let the audit settle when those jobs finish last.
+Test jobs record `AF_TEST_SOURCE_SHA`. Other native jobs require a recorded checkout or
+an API-verified GitHub PR test merge whose second parent is the requested head.
+Private workflow completions refresh the audit. When there are no new test cases, the
+audit skips job log downloads.
 Logs from another source, compilation
 output, incomplete/count-mismatched segments and ignored cases cannot establish execution.
 A `#[should_panic]` case and the libtest output of a child process that a test starts from its
@@ -59,18 +72,13 @@ case inventories or every feature/platform configuration from source parsing. Re
 exceptions use exact `path.rs::function` keys with explanatory values in the source's
 `script/ci/test_execution_exemptions.json`, and remain visible in the report.
 
-For commercial validation before a companion CI branch merges, run the existing commercial
-workflow on the CI branch and pass the full private Cloud head and PR number. For example,
-`gh workflow run cloud_commercial_integration_ci.yaml --ref CI_BRANCH -f pr_ref=CLOUD_SHA -f pr_number=PR`.
-This runs the self-hosted feature-off fixture once on Cloud revisions that contain it.
-Use `cloud_integration_ci.yaml` with the same inputs for the enabled Databases and member lanes.
-Manual runs on a CI branch have their own concurrency group.
-
 For an offline audit, `.github/scripts/cloud_test_execution_audit.py report` accepts `--source`,
 `--sha`, a GitHub compare JSON as `--changes`, and a directory of attested `.log` files as `--logs`.
 Supply `--output report.json` and `--strict` to fail on gaps. `--all-tests` provides an advisory
 legacy-source inventory; feature/platform-only and manual cases can legitimately lack evidence
 in a particular run. This checks test execution, not LLVM line or branch coverage.
+
+## Desktop runtime and checks
 
 Desktop PRs use native checks. A new revision replaces the previous run for the
 same PR. A draft conversion or close stops its checks. Manual runs and post-merge
@@ -133,26 +141,16 @@ records kernel wait states and native function names, library basenames and
 file offsets for the step's AppFlowy processes. Missing debugger access leaves
 the wait states available. The step retains its 45-minute timeout.
 
-Cloud integration images and shared Cloud test binaries build on the ARM64 laptop through
-AppFlowy-Cloud-Premium's `build_ci_images_self_hosted.yml`. Ordinary integration tests and coverage
+## Cloud integration builds and retries
 
-Cloud Premium's `build_ci_images_self_hosted.yml` builds AMD64 integration images and shared
-Cloud test binaries. The shared compiler runs natively on AMD64 or cross-compiles on ARM64. The
-private workflow chooses an available builder and checks the pinned compiler's supported hosts. Ordinary integration tests and coverage
-run on GitHub runners; Backup restore qualification runs nightly in Cloud Premium (see **Backup**).
-The requested Cloud ref resolves to one SHA for both images and tests. Four AMD64 image artifacts
-are downloaded from the private Cloud Premium run with their existing `latest-amd64` tags.
-For pull-request runs, the private run title includes the source PR number as
-`CI images <run>-<attempt> (<sha>) [PR #<number>]`, while the parent AppFlowy-CI title keeps the
-same number for correlation. Older image requests without a PR input retain the original title.
+The private caller requests standard and commercial builds independently. Both produce
+AMD64 service images. The standard build also compiles one shared Cloud test archive.
+Commercial shards download individual service artifacts directly. The outage test only
+needs the Cloud image. Each request carries the parent run ID and attempt, selected SHA
+and optional PR number. Distinct variant names keep both builds independent. The
+private caller grants the jobs that manage child runs Actions write access.
 
-Merge the Cloud Premium builder's `ci_tools_sha` support before enabling this caller. The existing
-`ADMIN_GITHUB_TOKEN` secret needs Cloud Premium access with Contents read and Actions write
-(dispatch/cancel builds and download artifacts). The five runners are registered in
-`AppFlowy-IO/AppFlowy-Cloud-Premium`; AppFlowy-CI needs no registered runner.
-
-Every integration run uses the private self-hosted image build. The workflow dispatches one private
-build and waits up to 330 minutes. For the first three minutes, the image and contract observers
+Each suite waits up to 330 minutes for its build. For the first three minutes, the image and contract observers
 check GitHub every 15 and 30 seconds respectively. After that, each polls every 90 seconds so
 concurrent revisions leave API capacity for downloading private artifacts. Each image job links its build in
 its job summary. Status/discovery/artifact reads receive at most four attempts within that original
@@ -162,29 +160,25 @@ Authentication/permission failures and malformed responses fail promptly. Diagno
 the HTTP status, a bounded redacted message, request ID and rate-limit headers.
 The delays follow [GitHub rate-limit guidance](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#handle-rate-limit-errors-appropriately).
 
-The public dependency manifest job dispatches the private build and records its run ID, builder
+The dependency manifest job dispatches the private build and records its run ID, builder
 commit and manifest digest. Presentation tests can use the manifest as soon as it appears.
 **Re-run failed jobs** keeps that successful selection. The image waiter reuses the recorded run
 after verifying the source-specific test archive, images (including AI when built from source)
-and original manifest. If the selected private producer also failed, a public retry of a failed
+and original manifest. If the selected producer also failed, a retry of a failed
 attempt requests only the failed private jobs once. A private retry already in progress is observed
 in place. Prior successful private jobs and their artifacts remain available under the same run ID.
 
-For Cloud PR validations, the receiver pins the PR head before starting its workflows.
-The shared library compiler and native test suites wait for the dependency manifest.
-Once it is published, those jobs can start while the application images are still building.
-If the manifest job fails, its integration workflow reports the original failure. CI cancels
-the remaining public validation work for that PR revision, including its commercial jobs
-and their private build requests. Private source lint continues independently.
-The cleanup checks ownership and attempt numbers
-before cancelling jobs. The webhook and execution audit can finish reporting the result.
+The caller verifies the current PR revision before requesting tests. Shared compilation
+and native contracts can start as soon as the dependency manifest is available, while
+application images continue building. Source lint runs independently.
 
-Use **Re-run all jobs** on the public workflow if the selected artifacts expired, or if a cancelled
-public attempt owned a private build that still needs restarting. This resolves the source again
-and requests a fresh build and dependency manifest together. A failed API observation preserves
-the build for recovery. Interrupting the original waiter can cancel its owned build.
-Reruns observing a producer selected by an earlier public attempt leave that producer running.
-The integration test matrix and its package-only Rust lanes run on GitHub after the private images
+Use **Re-run all jobs** on Cloud CI to select a fresh build and manifest after expiration
+or cancellation. A failed API observation preserves the selected build for recovery.
+Interrupting the original waiter can cancel its own build. Reruns observing a producer
+selected by an earlier attempt leave that producer running.
+
+### Integration coverage
+
 and shared Cloud test binaries are ready.
 
 The Worker lane selects `-p 'appflowy-worker*'` through Cargo so extracted Worker libraries keep
@@ -202,8 +196,7 @@ self-host lane runs the exact disabled-route HTTP test once against a server sta
 `APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=false`. Older Cloud checkouts skip the corresponding tests
 when their sources are absent.
 
-Release and integration builds have separate workflow queues and image caches. The laptop's
-current build settings are documented in Cloud Premium's `doc/context/ci/self_hosted_runner_context.md`.
+Release and integration builds have separate workflow queues and image caches.
 Cloud's CI image enables test features, and CI images use the `latest-amd64` artifact tags.
 Versioned Docker Hub release images are a separate build with different settings, even for the same
 source commit. Artifact retention is one day.
@@ -215,52 +208,8 @@ starting the stack; Gateway applies its own migrations at startup. Existing sour
 AI keep their existing source-image artifacts and fallback behavior. Merge this consumer update
 before removing the shared Gateway image build so older Source revisions remain usable.
 
-To manually validate a coordinated builder change, run
-`cloud_integration_ci.yaml --ref <ci-branch> -f pr_ref=<Cloud-SHA> -f pr_number=<Cloud-PR>
--f image_workflow_ref=<Cloud-branch>`. The explicit builder branch or tag must resolve to that
-same Cloud SHA; the request rejects a moved branch and records the actual builder revision.
-Automatic requests keep the builder on main. Manual runs on a CI branch have separate concurrency
-from automatic runs for the same Cloud PR; image request IDs and cleanup correlation stay intact.
-
-A confirmed merge cancels the source PR's public receiver and suites, plus native pull-request
-checks and dispatchers in Cloud Premium and AppFlowy-CI. Native runs use GitHub's PR association
-or an unambiguous exact PR head. For private Cloud images, member-test compilers and native
-contracts, cleanup follows the public integration or commercial run ID and attempt. This can
-reclaim a queued child even if the public requester finished before its PR merged. Main pushes
-and PR-less manual runs can test the same commit and retain their independent work.
-When a newer push cancels an integration run, each of its contract jobs cancels the private
-contract run it started. The cleanup leaves contract runs alone until their PR merges.
-
-When a queued PR-open or PR-sync webhook obtains a runner, it checks the private source PR before
-dispatching any suites. It skips merged PRs and rejects superseded revisions from pinned Cloud
-senders. Cloud runs Rust lint privately in parallel with this dispatch. Older requests that
-include `rustlint` only launch their remaining public suites.
-Post-merge pushes continue to dispatch their own suites. Cloud integration and commercial runs
-for merges to one branch run one at a time: a newer merge replaces a run that is still waiting, and
-each run tests the branch head when it starts. A replaced merge's PR comment links a cancelled run.
-Desktop uses the private caller's branch concurrency group and tests each selected push SHA.
-The webhook links requested workflows created after dispatch began and checks their source PR.
-Cloud integration also records the specific parent dispatch attempt. Missing or ambiguous links
-prevent approval. On a Cloud push attributed to a merged PR, the suites still run and the webhook
-skips the PR approval monitor. For PR requests the monitor uses the CI repository's read-only
-workflow token, polls unfinished children once a minute, and rechecks every latest attempt before
-reviewing the PR. A confirmed failure ends monitoring while other suites keep running.
-Approval requires both public suites and a successful private Cloud lint job on the current
-PR revision. Requests without the private run identity cannot approve a PR.
-API rate limits pause the whole monitor.
-
-Integration result notifications use `!cancelled()`: successful and failed runs report results,
-while cancelled runs release their PR concurrency slot without waiting for a notification runner.
-
-`cancel_obsolete_ci.yaml` checks when this repository's main branch advances, every five minutes,
-and after parent cancellations. Main updates trigger a scan, and GitHub's verified PR state determines
-which runs qualify. Cloud Premium sends `ci-pr-closed` with its source
-repository name. Desktop draft cleanup runs in Desktop with `--desktop-drafts` and handles
-its own Web interop children. Cloud cleanup uses `ADMIN_GITHUB_TOKEN` with source PR read and Actions
-write on AppFlowy-CI and Cloud Premium, and executes only default-branch code. Post-merge branch
-builds and release publishing continue. Older integration dispatches without identity need manual
-cleanup; cleanup jobs can queue behind GitHub runner load.
-Preview decisions locally with `python3 .github/scripts/ci_run_lifecycle.py`; add `--apply` to cancel.
+Cloud manages cancellation, review and audit in its private repository. Desktop's draft
+cleanup also runs in its own repository and handles its Web interop children.
 
 Cloud integration tests use `https://localhost`. The workflow generates a short-lived
 localhost certificate, installs its CA in the runner's system trust store, and
@@ -268,21 +217,20 @@ configures the server and Flutter client to use HTTPS/WSS. Public Form routes
 reject plaintext HTTP, so changing the cloud URL back to HTTP breaks submission
 tests. Keep certificate verification enabled when reproducing this setup.
 
-The private run's fifth job cross-compiles the root Cloud tests once with `CLOUD_TEST_FEATURES`,
-alongside its four image jobs. It uses the caller's pinned CI tools commit and the Rust version
+The private standard build compiles the root Cloud tests once with `CLOUD_TEST_FEATURES`
+alongside the image jobs. It uses the pinned CI tools commit and the Rust version
 resolved from the same immutable Cloud checkout's `rust-toolchain.toml`. `RUST_TOOLCHAIN` remains
 the fallback for older Cloud sources without a pin. The selected version is forwarded to the
-private compiler image so its cross-compilation target is installed under the compiler that
-rustup will actually select after copying the Cloud source.
-ARM64 Rust/C/C++ compilers produce `x86_64-unknown-linux-gnu` binaries; only the Ubuntu 24.04 startup
-check uses QEMU to list tests without executing their bodies. The 12 root test lanes download the
+private compiler image. The compiler targets `x86_64-unknown-linux-gnu` and verifies
+the binaries in Ubuntu 24.04. The root test lanes download the
 private run's binary archive and execute their existing Rust test harnesses and filters without
 invoking a compiler. The archive includes helper executables, generated runtime files and shared
 libraries, and expires after one day. Its executables carry no debug information, like those of
 the lanes that compile on their own runner: the test jobs print no backtraces, and line tables
 made the archive 3.4 GiB instead of 0.8 GiB for every lane to download and unpack.
-Compilation uses `/home/runner/work/AppFlowy-CI/AppFlowy-CI` inside Docker to match GitHub's checkout
-path. Consumers verify the source SHA, checkout path and Ubuntu 24.04 AMD64 runtime before use.
+The test job bind-mounts its workspace at the compiler's absolute path
+`/home/runner/work/AppFlowy-CI/AppFlowy-CI`. Consumers verify the source SHA,
+checkout path and Ubuntu 24.04 AMD64 runtime before use.
 Consumers select the exact source-named artifact from the recorded private build, then verify its
 recorded byte count, SHA256 digest when available, ZIP CRC and inner gzip trailer before making it
 available to restore. Downloads get at most three attempts of ten minutes each. Interrupted or
@@ -373,25 +321,15 @@ Older Cloud revisions still run their full package suites without guards for mis
 The SQL fixtures use the job's PostgreSQL; MCP token fixtures use the isolated test Redis above.
 These native package tests use the same resolved Cloud SHA as that run's images and root tests.
 
-With shared member compilation enabled on CI `main`, the integration workflow dispatches one private member compiler alongside the
+With shared member compilation enabled, the integration workflow dispatches one private member compiler alongside the
 image build. The request waits up to three minutes for GitHub to identify the compiler run by
 its request title, workflow, branch and commit. If verification fails, the four member shards
 stop before fixture setup. Each member shard downloads the SHA-specific artifact from the verified
 run and checks its digest. Other integration lanes can start as soon as their images are ready.
 Failed-job reruns reuse the original compiler run ID. If the compiler itself failed, rerun that
-private run before retrying the public shards, or rerun the full public workflow for a fresh
-compiler. Manual CI branches and custom image-builder refs use local member compilation.
-
-To validate the rollout, merge both workflows, then dispatch the public integration workflow on
-`main` with `image_workflow_ref=main` and `shared_member_tests=true` for a pinned Cloud commit.
-After that run passes all four member shards, set the AppFlowy-CI repository Actions variable
-`CLOUD_SHARED_MEMBER_TESTS` to `true`. Set it to `false` to restore local compilation for later
-automatic runs. Manual canaries can still opt in independently.
-
-Automatic repository dispatch uses this repository's default-branch workflow. A CI pull request
-must merge before its coverage changes apply to ordinary Cloud PR runs; it may merge before the
-managed-user server changes because the new count guards are source-gated. Cloud dispatches
-an immutable PR head SHA. The CI workflow/tools SHA is the public run's `github.sha`.
+run before retrying the shards, or rerun all Cloud CI jobs for a fresh compiler.
+The private caller controls shared compilation with `CLOUD_SHARED_MEMBER_TESTS`.
+Custom builder refs use local member compilation.
 
 The integration matrix allows up to 21 parallel jobs. When the pinned Cloud source and repository
 configuration support Ollama, AI and authentication, AI service, and Search share a chat queue
@@ -467,22 +405,17 @@ complete `suite=ci` restore qualification once a night on Cloud main, on the pri
 and can still be dispatched there for one commit. A qualification takes two to four hours on the
 VM's single Backup slot. While every integration run requested one, requests (7–26 a day in
 October 2026) outnumbered what the slot could clear (6–10), so the public waiter timed out after
-5 h 45 min, failed the integration result, and left its private request queued. Cloud owns the
-Backup tests, fixtures and private evidence; see its `doc/context/ci/README.md`. The obsolete-CI
-cleanup still cancels only private image builds, never a Backup run.
+5 h 45 min, failed the integration result, and left its private request queued.
+Backup qualification has its own schedule and evidence in Cloud.
 
-The laptop keeps registry downloads, Git dependencies and the complete Cargo `target/` directory in
-the dedicated `appflowy-premium-ci-integration-tests` BuildKit cache. It uses the machine's available
-CPU and memory without Docker resource quotas. Its cache survives runner jobs and laptop restarts.
-
-On main, `APPFLOWY_PRIVATE_CONTRACTS=enabled` forwards cache recovery, the selected permission
-shards and presentation acceptance to the private Cloud Premium runner pool. Each public job
-links to its exact private execution and propagates its result. Each execution gets an isolated
+Cloud runs tests on its GitHub-hosted runners by default. Setting
+`APPFLOWY_PRIVATE_CONTRACTS=enabled` in Cloud routes cache recovery, the selected
+permission shards and presentation acceptance to its private runner pool. Each caller links to its exact execution and
+propagates its result. Each execution gets an isolated
 Ubuntu guest and Docker daemon. The source resolver, image waits and coverage check run on GitHub.
 After a Cloud PR merges, its push runs up to two private cache or permission jobs at once.
 All selected shards still run. This leaves more runner capacity available for image builds
 when several merges land close together. Presentation is scheduled separately.
-Clearing the variable sends new contract executions to their GitHub-hosted paths.
 
 The separate **Cache and snapshot recovery** and **Permission contracts** jobs compile on
 GitHub-hosted runners with every core of the runner; neither they nor the presentation jobs set

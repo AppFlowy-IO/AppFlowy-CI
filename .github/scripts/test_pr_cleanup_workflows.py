@@ -2,11 +2,8 @@
 
 import ast
 import json
-import os
 from pathlib import Path
 import re
-import subprocess
-import tempfile
 import unittest
 
 import yaml
@@ -16,13 +13,6 @@ WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
 CI_REPO = "AppFlowy-IO/AppFlowy-CI"
 DESKTOP_REPO = "AppFlowy-IO/AppFlowy-Premium"
 CLOUD_REPO = "AppFlowy-IO/AppFlowy-Cloud-Premium"
-SOURCE_WORKFLOWS = {
-    "mobile_ci.yml": DESKTOP_REPO,
-    **dict.fromkeys(("cloud_backend_ci.yaml", "cloud_frontend_ci.yaml",
-                     "cloud_docker_ci.yaml", "cloud_e2e_ci.yaml",
-                     "cloud_integration_ci.yaml",
-                     "cloud_commercial_integration_ci.yaml", "cloud_test_execution_audit.yaml"), CLOUD_REPO),
-}
 
 
 def evaluate_expression(expression, context):
@@ -118,43 +108,6 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
         cls.workflows = {path.name: yaml.load(path.read_text(), Loader=yaml.BaseLoader)
                          for path in WORKFLOWS.iterdir()}
 
-    def assert_identity(self, name, source, pr, **event):
-        workflow = self.workflows[name]
-        title = render_expression(workflow["run-name"], event_context(workflow, **event))
-        self.assertTrue(title.startswith(f"[ci-v2 source={source} pr={pr} parent="), title)
-        return title
-
-    def test_every_private_source_workflow_has_identity_coverage(self):
-        actual = {name for name, workflow in self.workflows.items()
-                  if name not in {"webhook_receiver.yaml", "cancel_obsolete_ci.yaml"}
-                  and "repository_dispatch" in workflow.get("on", {})}
-        self.assertEqual(actual, set(SOURCE_WORKFLOWS))
-
-    def test_source_pr_dispatches_identify_the_correct_repository(self):
-        for name, source in SOURCE_WORKFLOWS.items():
-            for kind in ("pr_opened", "pr_sync"):
-                with self.subTest(workflow=name, event=kind):
-                    self.assert_identity(name, source, 41,
-                                         payload={"event_type": kind, "pr_number": "41"})
-
-    def test_post_merge_push_with_pr_attribution_is_not_a_pr_test(self):
-        for name, source in SOURCE_WORKFLOWS.items():
-            for kind in ("push", ""):
-                with self.subTest(workflow=name, event=kind):
-                    self.assert_identity(name, source, "none", payload={
-                        "event_type": kind, "pr_number": "41", "pr_ref": "main",
-                    })
-
-    def test_manual_validation_requires_an_explicit_pr(self):
-        for name, source in SOURCE_WORKFLOWS.items():
-            if "workflow_dispatch" not in self.workflows[name]["on"]:
-                continue
-            with self.subTest(workflow=name):
-                self.assert_identity(name, source, 41, event="workflow_dispatch",
-                                     inputs={"pr_number": "41", "pr_ref": "main"})
-                self.assert_identity(name, source, "none", event="workflow_dispatch",
-                                     inputs={"pr_ref": "main"})
-
     def test_ci_pull_requests_only_run_workflow_checks(self):
         native = {name for name, workflow in self.workflows.items()
                   if "pull_request" in workflow.get("on", {})}
@@ -170,178 +123,54 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
             self.assertEqual(evaluate_expression(job["if"], {"github": {"event": {
                 "pull_request": {"draft": draft}}}}), not draft)
 
-    def test_receiver_dispatches_only_cloud_suites(self):
-        receiver = self.workflows["webhook_receiver.yaml"]
-        self.assertEqual(receiver["on"]["repository_dispatch"]["types"], ["cloud-premium-webhook"])
-        self.assertNotIn("private-repo-", str(receiver))
-        self.assertNotIn("AppFlowy-Premium", str(receiver))
-
-    def test_legacy_senders_cannot_dispatch_lint_or_wait_for_it(self):
-        self.assertNotIn("cloud_rustlint_ci.yaml", self.workflows)
-        for name, workflow in self.workflows.items():
-            if name.startswith("cloud_"):
-                self.assertNotRegex(str(workflow), r"cargo (fmt|clippy)\b|\bcat \.env\b")
-        receiver = self.workflows["webhook_receiver.yaml"]
-        self.assertNotIn("cloud-premium-rustlint-ci", str(receiver))
-        parser = next(step for step in receiver["jobs"]["dispatch-workflows"]["steps"]
-                      if step.get("id") == "parse")
-        for suites in ("rustlint,integration,commercial", "integration,commercial", "rustlint", "unknown"):
-            with self.subTest(suites=suites), tempfile.TemporaryDirectory() as directory:
-                output = Path(directory) / "output"
-                result = subprocess.run(["bash", "-eo", "pipefail", "-c", parser["run"]],
-                                        env={**os.environ, "WORKFLOWS": suites, "GITHUB_OUTPUT": str(output)})
-                if suites.endswith("commercial"):
-                    self.assertEqual(result.returncode, 0)
-                    self.assertIn("workflows=integration,commercial", output.read_text().splitlines())
+    def test_no_public_application_entry_points(self):
+        # Include manual, webhook, scheduled and workflow_run paths in this check.
+        for name, flow in self.workflows.items():
+            with self.subTest(name=name):
+                self.assertNotIn("ADMIN_GITHUB_TOKEN", str(flow))
+                if name == "workflow_checks.yaml":
+                    self.assertNotIn("secrets.", str(flow))
+                    self.assertNotIn("AppFlowy-Cloud-Premium", str(flow))
                 else:
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertFalse(output.exists())
+                    self.assertEqual(set(flow["on"]), {"workflow_call"})
 
-    def test_integration_title_retains_the_exact_parent_attempt(self):
-        title = self.assert_identity("cloud_integration_ci.yaml", CLOUD_REPO, 41, payload={
-            "event_type": "pr_sync", "pr_number": "41",
-            "parent_run_id": "801", "parent_run_attempt": "2",
-        })
-        self.assertIn("parent=801-2]", title)
+    def test_cloud_jobs_can_only_run_in_the_private_caller(self):
+        expected = {"cloud_integration_ci.yaml", "cloud_commercial_integration_ci.yaml",
+                    "cloud_test_execution_audit.yaml"}
+        self.assertEqual({name for name in self.workflows if name.startswith("cloud_")}, expected)
+        for name in expected:
+            flow = self.workflows[name]
+            self.assertNotIn("client_payload", str(flow))
+            self.assertNotIn("cat .env", str(flow))
+            self.assertNotIn("concurrency", flow)
+            self.assertNotIn("repository-dispatch", str(flow))
+            for key, job in flow["jobs"].items():
+                with self.subTest(name=name, job=key):
+                    guard = job["if"].strip().split(" && (", 1)[0]
+                    self.assertTrue(guard.startswith("github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium'"))
+                    self.assertIn("github.event.repository.private", guard)
+                    for caller, private in ((CI_REPO, True), (CLOUD_REPO, False), (CLOUD_REPO, True)):
+                        ctx = {"github": {"repository": caller, "event": {"repository": {"private": private}}}}
+                        self.assertEqual(bool(evaluate_expression(guard, ctx)), caller == CLOUD_REPO and private)
+                    for step in job["steps"]:
+                        self.assertNotIn("secrets.", step.get("run", ""))
+                        if not step.get("uses", "").startswith("actions/checkout@"):
+                            continue
+                        args = step["with"]
+                        self.assertEqual(args["persist-credentials"], "false")
+                        self.assertIn(args["repository"], (CI_REPO, CLOUD_REPO, "${{ env.PRESENTATION_SERVICE_REPOSITORY }}"))
+                        if args["repository"] == CI_REPO:
+                            self.assertEqual(args["ref"], "${{ job.workflow_sha }}")
+            self.assertNotIn("secrets: inherit", str(flow))
 
-    def test_cloud_dispatch_preserves_the_verified_revision_in_every_peer(self):
-        sha = "a" * 40
-        receiver = self.workflows["webhook_receiver.yaml"]["jobs"]["dispatch-workflows"]
-        parser = next(step for step in receiver["steps"] if step.get("id") == "parse")
-        self.assertIn("steps.source_pr.outputs.validation_sha ||", parser["env"]["PR_REF"])
-        names = ("backend", "frontend", "e2e", "cloud_docker", "integration", "commercial")
-        paths = ("cloud_backend_ci.yaml", "cloud_frontend_ci.yaml", "cloud_e2e_ci.yaml",
-                 "cloud_docker_ci.yaml", "cloud_integration_ci.yaml",
-                 "cloud_commercial_integration_ci.yaml")
-        for name, workflow in zip(names, paths):
-            trigger = next(step for step in receiver["steps"] if f'"workflow_type": "{name}"'
-                           in step.get("with", {}).get("client-payload", ""))
-            args = json.loads(trigger["with"]["client-payload"])
-            self.assertEqual(args["validation_sha"], "${{ steps.source_pr.outputs.validation_sha }}")
-            self.assertEqual(args["pr_ref"], "${{ steps.parse.outputs.pr_ref }}")
-            self.assertIn("github.run_id", args["parent_run_id"])
-            self.assertIn("github.run_attempt", args["parent_run_attempt"])
-            title = self.assert_identity(workflow, CLOUD_REPO, 41, payload={
-                "event_type": "pr_sync", "pr_number": "41", "parent_run_id": "801",
-                "parent_run_attempt": "2", "validation_sha": sha, "pr_ref": sha})
-            self.assertIn(f"parent=801-2] [validation={sha}]", title)
-
-    def test_receiver_concurrency_separates_cloud_pushes_and_prs(self):
-        workflow = self.workflows["webhook_receiver.yaml"]
-
-        def group(kind, number="41"):
-            return render_expression(workflow["concurrency"]["group"], event_context(
-                workflow, action="cloud-premium-webhook",
-                payload={"event_type": kind, "pr_number": number, "pr_ref": "main"},
-            )).casefold()
-
-        for kind, expected in (("pr_opened", 41), ("pr_sync", 41), ("push", "none")):
-            self.assert_identity("webhook_receiver.yaml", CLOUD_REPO, expected,
-                                 action="cloud-premium-webhook",
-                                 payload={"event_type": kind, "pr_number": "41"})
-            self.assert_identity("webhook_receiver.yaml", CLOUD_REPO, expected,
-                                 event="workflow_dispatch", inputs={"event_type": kind, "pr_number": "41"})
-        self.assertEqual(group("pr_opened"), group("pr_sync"))
-        self.assertNotEqual(group("pr_sync"), group("push"))
-        self.assertNotEqual(group("pr_sync"), group("pr_sync", "42"))
-
-    def test_approval_skips_only_an_identified_cloud_post_merge_push(self):
-        workflow = self.workflows["webhook_receiver.yaml"]
-        job = workflow["jobs"]["auto-approve-pr"]
-
-        def enabled(**event):
-            return bool(evaluate_expression(job["if"], event_context(workflow, **event)))
-
-        for kind in ("pr_opened", "pr_sync", ""):
-            self.assertTrue(enabled(action="cloud-premium-webhook",
-                                    payload={"event_type": kind, "pr_number": 42}))
-        self.assertFalse(enabled(action="cloud-premium-webhook",
-                                 payload={"event_type": "push", "pr_number": 42}))
-        self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["event_type"]["required"], "false")
-        self.assertTrue(enabled(event="workflow_dispatch", inputs={"pr_number": "42"}))
-        self.assertFalse(enabled(event="workflow_dispatch", inputs={}))
-        for job_name in ("dispatch-workflows", "create-pr-comment"):
-            self.assertNotIn("event_type", workflow["jobs"][job_name].get("if", ""))
-
-    def test_merged_queue_entry_skips_fanout_discovery_pr_comment_and_review(self):
-        workflow = self.workflows["webhook_receiver.yaml"]
-        jobs = workflow["jobs"]
-        dispatch = jobs["dispatch-workflows"]
-        steps = dispatch["steps"]
-        by_id = {step["id"]: step for step in steps if "id" in step}
-        gate = by_id["source_pr"]
-        self.assertEqual(steps[0]["with"]["ref"], "${{ github.event.repository.default_branch }}")
-        self.assertEqual(steps[1], gate)
-        self.assertEqual(gate["env"]["GH_TOKEN"], "${{ secrets.ADMIN_GITHUB_TOKEN }}")
-        for kind in ("pr_opened", "pr_sync", "push", ""):
-            for ctx in (event_context(workflow, payload={"event_type": kind, "pr_number": 42}),
-                        event_context(workflow, event="workflow_dispatch", inputs={"event_type": kind})):
-                self.assertEqual(evaluate_expression(gate["if"], ctx), kind in ("pr_opened", "pr_sync"))
-        for outputs, expected in (({"merged": "true"}, False), ({"skip": "true"}, False),
-                                  ({"merged": "false", "skip": "false"}, True), ({}, True)):
-            ctx = {"steps": {"source_pr": {"outputs": outputs}}}
-            parse = evaluate_expression(by_id["parse"]["if"], ctx)
-            self.assertEqual(parse, expected)
-            ctx["steps"]["parse"] = {"outcome": "success" if parse else "skipped", "outputs": {}}
-            self.assertEqual(evaluate_expression(by_id["get_run_urls"]["if"], ctx), parse)
-            if not parse:
-                triggers = [s for s in steps if "repository-dispatch@" in s.get("uses", "")]
-                self.assertTrue(triggers)
-                for trigger in triggers:
-                    self.assertFalse(evaluate_expression(trigger["if"], ctx), trigger["name"])
-        self.assertEqual(dispatch["outputs"]["pr_number"], "${{ steps.parse.outputs.pr_number }}")
-        self.assertEqual(jobs["create-pr-comment"]["if"], "needs.dispatch-workflows.outputs.pr_number")
-        self.assertIn("create-pr-comment", jobs["auto-approve-pr"]["needs"])
-        self.assertNotIn("always()", jobs["auto-approve-pr"]["if"])
-
-    def test_approval_reads_public_actions_with_the_repo_token(self):
-        jobs = self.workflows["webhook_receiver.yaml"]["jobs"]
-        self.assertEqual(jobs["auto-approve-pr"]["permissions"],
-                         {"actions": "read", "contents": "read"})
-        steps = jobs["auto-approve-pr"]["steps"]
-        self.assertEqual(steps[0]["with"]["ref"], "${{ github.event.repository.default_branch }}")
-        self.assertEqual(steps[0]["with"]["persist-credentials"], "false")
-        monitor = next(step for step in steps if "webhook_monitor.py" in step.get("run", ""))
-        self.assertEqual(monitor["env"]["GH_TOKEN"], "${{ github.token }}")
-        self.assertNotIn("ADMIN_GITHUB_TOKEN", str(monitor))
-        discover = next(step for step in jobs["dispatch-workflows"]["steps"]
-                        if step.get("id") == "get_run_urls")
-        self.assertEqual(discover["env"]["GH_TOKEN"], "${{ github.token }}")
-        actions = [step for step in jobs["dispatch-workflows"]["steps"]
-                   if "repository-dispatch@" in step.get("uses", "")]
-        self.assertTrue(actions)
-        self.assertTrue(all(step["with"]["token"] == "${{ secrets.ADMIN_GITHUB_TOKEN }}"
-                            for step in actions))
-
-    def test_cleanup_triggers_on_main_updates_and_only_trusted_source_notifications(self):
-        workflow = self.workflows["cancel_obsolete_ci.yaml"]
-        self.assertEqual(workflow["on"]["push"], {"branches": ["main"]})
-        self.assertNotIn("pull_request_target", workflow["on"])
-        self.assertNotIn("pull_request", workflow["on"])
-        self.assertEqual(workflow["on"]["repository_dispatch"]["types"], ["ci-pr-closed", "ci-pr-drafted"])
-
-        def enabled(**event):
-            return evaluate_expression(workflow["jobs"]["cancel"]["if"],
-                                       event_context(workflow, **event))
-
-        self.assertTrue(enabled(event="push", ref="refs/heads/main"))
-        self.assertTrue(enabled(payload={"source_repository": CLOUD_REPO}))
-        self.assertFalse(enabled(payload={"source_repository": DESKTOP_REPO}))
-        self.assertFalse(enabled(payload={"source_repository": "unrelated/repository"}))
-        self.assertFalse(enabled(payload={}))
-        self.assertTrue(enabled(event="schedule"))
-        for conclusion in ("cancelled", "timed_out"):
-            self.assertTrue(enabled(event="workflow_run", conclusion=conclusion))
-        self.assertFalse(enabled(event="workflow_run", conclusion="success"))
-
-    def test_privileged_cleanup_checks_out_only_the_default_branch(self):
-        steps = self.workflows["cancel_obsolete_ci.yaml"]["jobs"]["cancel"]["steps"]
-        checkouts = [step for step in steps if step.get("uses", "").startswith("actions/checkout@")]
-        self.assertEqual(len(checkouts), 1)
-        self.assertEqual(checkouts[0]["with"]["ref"], "${{ github.event.repository.default_branch }}")
-        self.assertEqual(checkouts[0]["with"]["persist-credentials"], "false")
-        self.assertFalse(any(step.get("uses", "").startswith("actions/download-artifact@") for step in steps))
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_private_runner_preserves_the_compiler_working_directory(self):
+        jobs = self.workflows["cloud_integration_ci.yaml"]["jobs"]
+        self.assertIn("vars.APPFLOWY_PRIVATE_CONTRACTS == 'enabled'",
+                      jobs["verify_test_module_coverage"]["outputs"]["private_contracts"])
+        job = jobs["test"]
+        path = job["defaults"]["run"]["working-directory"]
+        self.assertIn(f"WORKDIR {path}", (WORKFLOWS.parent / "docker/cloud-tests.Dockerfile").read_text())
+        record = next(s for s in job["steps"] if s["name"] == "Record Cloud test source")
+        self.assertEqual(record["working-directory"], ".")
+        self.assertIn(f"directory={path}", record["run"])
+        self.assertIn('mount --bind "$GITHUB_WORKSPACE" "$directory"', record["run"])

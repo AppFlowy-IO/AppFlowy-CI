@@ -230,7 +230,7 @@ def request_build(source_sha, request_id, request=None, wait=time.sleep,
     if not re.fullmatch(r"[a-f0-9]{40}", source_sha):
         raise ValueError("Expected an immutable 40-character Cloud commit")
     if not re.fullmatch(r"[0-9]+-[0-9]+", request_id):
-        raise ValueError("Expected the AppFlowy-CI run ID and attempt")
+        raise ValueError("Expected the Cloud CI run ID and attempt")
     if (
         not isinstance(image_workflow_ref, str)
         or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,199}", image_workflow_ref)
@@ -249,7 +249,8 @@ def request_build(source_sha, request_id, request=None, wait=time.sleep,
     required_artifacts = set(ARTIFACTS)
     if commercial:
         inputs["commercial"] = "true"
-        required_artifacts = {"commercial-cloud-images", "commercial-service-images"}
+        required_artifacts = {f"commercial-{service}-images" for service in
+                              ("cloud", "worker", "search", "mcp", "ai")}
     if lock_published_images:
         inputs["lock_published_images"] = "true"
         required_artifacts.add(f"private-image-lock-{request_id}")

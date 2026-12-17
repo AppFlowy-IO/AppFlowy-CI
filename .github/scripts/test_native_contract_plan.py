@@ -54,11 +54,11 @@ class NativeContractPlanTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "outputs"
             env = {"GITHUB_OUTPUT": str(path), "AVAILABLE_PHASES": '["cache","permission"]',
-                   "GITHUB_EVENT_NAME": "repository_dispatch", "SOURCE_EVENT": "pr_sync",
+                   "GITHUB_EVENT_NAME": "pull_request", "SOURCE_EVENT": "pr_sync",
                    "SOURCE_PR": "123", "SOURCE_SHA": "1" * 40}
             for event, phases, expected in (("workflow_dispatch", env["AVAILABLE_PHASES"], True),
-                                            ("repository_dispatch", '["all"]', False),
-                                            ("repository_dispatch", env["AVAILABLE_PHASES"], True)):
+                                            ("pull_request", '["all"]', False),
+                                            ("pull_request", env["AVAILABLE_PHASES"], True)):
                 with self.subTest(event=event, phases=phases), patch.dict(os.environ, dict(
                         env, GITHUB_EVENT_NAME=event, AVAILABLE_PHASES=phases)), \
                         patch.object(plan, "changed_paths", side_effect=OSError):
@@ -77,7 +77,7 @@ class NativeContractPlanTests(unittest.TestCase):
             output = Path(directory) / "outputs"
             output.write_text("")
             env = {"GITHUB_OUTPUT": str(output), "AVAILABLE_PHASES": phases,
-                   "GITHUB_EVENT_NAME": "repository_dispatch", "SOURCE_EVENT": "pr_sync",
+                   "GITHUB_EVENT_NAME": "pull_request", "SOURCE_EVENT": "pr_sync",
                    "SOURCE_PR": "123", "SOURCE_SHA": "1" * 40}
             diff = {"side_effect": OSError} if paths is None else {"return_value": paths}
             with patch.dict(os.environ, env), patch.object(plan, "changed_paths", **diff), \
@@ -159,22 +159,6 @@ class PublishedImageTests(unittest.TestCase):
                 self.assertEqual(calls[0][1]["input"], "private\n")
                 self.assertFalse(Path(calls[0][0][2]).exists())
 
-    def test_private_source_smoke_builds_load_on_the_runner(self):
-        root = Path(__file__).resolve().parents[1]
-        workflow = yaml.safe_load((root / "workflows/cloud_docker_ci.yaml").read_text())
-        self.assertEqual(workflow["env"]["DOCKER_BUILD_RECORD_UPLOAD"], "false")
-        builds = []
-        for step in workflow["jobs"]["docker-build-and-test"]["steps"]:
-            self.assertNotIn("docker push", step.get("run", ""))
-            self.assertNotIn("upload-artifact", step.get("uses", ""))
-            if step.get("uses", "").startswith("docker/build-push-action@"):
-                builds.append(step["with"])
-        self.assertEqual(len(builds), 2)
-        for build in builds:
-            self.assertIs(build["push"], False)
-            self.assertIs(build["load"], True)
-            self.assertNotIn("cache-to", build)
-
     def test_outage_aliases_must_match_the_pinned_repository(self):
         pinned = "docker.io/appflowyinc/example@sha256:" + "b" * 64
         tags = {"billing": {"image": "appflowyinc/example:stable"}}
@@ -241,7 +225,7 @@ class PublishedImageTests(unittest.TestCase):
             ("Pin published dependencies for integration tests", [{"workflow_runs": [run]}, {"artifacts": []}]),
         ):
             with self.subTest(name=name):
-                failure = {"name": name, "status": "completed", "conclusion": "failure"}
+                failure = {"name": "integration / " + name, "status": "completed", "conclusion": "failure"}
                 request = Mock(side_effect=[{"private": True}, *responses, {"jobs": [failure]}])
                 with self.assertRaisesRegex(RuntimeError, f"{name} concluded failure"):
                     private_lock.locate(source, "123", 1, "", request=request,
@@ -287,7 +271,7 @@ class PublishedImageTests(unittest.TestCase):
         server = private_lock.GitHubAPIError("GET", "list", status=503)
         limited = private_lock.GitHubAPIError("GET", "artifacts", status=429, headers={"Retry-After": "70"})
         request = Mock(side_effect=[
-            {"private": True}, server, {"workflow_runs": []}, invisible,  # public attempt jobs
+            {"private": True}, server, {"workflow_runs": []}, invisible,  # caller attempt jobs
             {"workflow_runs": [run]}, invisible,                        # private artifacts
             invisible,                                                  # private run endpoint
             run, limited, {"artifacts": []}, invisible,                 # private job list

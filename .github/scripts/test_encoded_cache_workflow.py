@@ -28,7 +28,6 @@ REPORTED_JOBS = (
     "image_source",
     "build_self_hosted",
     "verify_test_module_coverage",
-    "image_build_gate",
     "test",
     "published_images",
     "presentation-contracts",
@@ -238,7 +237,7 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
                     == "AppFlowy-IO/AppFlowy-Cloud-Premium"
                 )
                 self.assertEqual(checkout["with"]["ref"], private_checkout["with"]["ref"])
-                self.assertEqual(checkout["with"]["token"], "${{ secrets.ADMIN_GITHUB_TOKEN }}")
+                self.assertEqual(checkout["with"]["token"], "${{ github.token }}")
                 self.assertNotIn("continue-on-error", job)
 
     def test_parallel_cache_contracts_keep_database_locale_and_test_runner(self):
@@ -276,7 +275,7 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
                       if "bash script/test_encoded_cache.sh" in step.get("run", ""))
         self.assertEqual(runner["run"].strip(), "bash script/test_encoded_cache.sh")
         # The existing required dependency consumes GitHub's aggregate matrix result.
-        self.assertIn("cache-contracts", self.jobs["notify-webhook"]["needs"])
+        self.assertIn("cache-contracts", self.jobs["results"]["needs"])
         self.assertEqual(self.aggregate({"cache-contracts": "failure"}), "failure")
         self.assertEqual(self.aggregate({"cache-contracts": "cancelled"}), "cancelled")
 
@@ -340,8 +339,8 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
         self.assertEqual(forwarded["if"], "needs.verify_test_module_coverage.outputs.private_contracts == 'true'")
 
     def test_image_gate_requires_the_private_self_hosted_build(self):
-        gate = self.jobs["image_build_gate"]
-        self.assertEqual(set(gate["needs"]), {"image_source", "build_self_hosted"})
+        gate = self.jobs["test"]
+        self.assertTrue({"image_source", "build_self_hosted"}.issubset(gate["needs"]))
         self.assertIn("needs.build_self_hosted.result == 'success'", gate["if"])
         self.assertNotIn("builder", self.jobs["image_source"].get("outputs", {}))
         for job in ("build_test_binaries", "build_cloud", "build_worker", "build_search", "build_mcp"):
@@ -367,25 +366,20 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
             self.assertNotIn("|| true", runner["run"])
 
     def test_notification_waits_for_every_gate_and_reports_aggregated_result(self):
-        job = self.jobs["notify-webhook"]
+        job = self.jobs["results"]
         self.assertTrue(set(REPORTED_JOBS).issubset(job["needs"]))
-        self.assertEqual(job["if"], "${{ !cancelled() }}")
+        self.assertIn("!cancelled()", job["if"])
         result = step_by_id(job, "result")
         self.assertEqual(result["env"]["NEEDS_JSON"], "${{ toJSON(needs) }}")
-        dispatch = next(
-            step for step in job["steps"]
-            if step.get("uses", "").startswith("peter-evans/repository-dispatch@")
-        )
-        payload = dispatch["with"]["client-payload"]
-        self.assertIn('"status": "${{ steps.result.outputs.status }}"', payload)
-        self.assertNotIn("needs.test.result", payload)
+        self.assertIn('[[ "$RESULT" == success ]]', job["steps"][-1]["run"])
+        self.assertEqual(job["steps"][-1]["env"]["RESULT"], "${{ steps.result.outputs.status }}")
 
     def aggregate(self, overrides, plan=None):
         needs = {job: {"result": "success"} for job in REPORTED_JOBS}
         needs["verify_test_module_coverage"]["outputs"] = plan or {}
         for job, result in overrides.items():
             needs[job]["result"] = result
-        step = step_by_id(self.jobs["notify-webhook"], "result")
+        step = step_by_id(self.jobs["results"], "result")
         with tempfile.TemporaryDirectory() as temporary:
             result, outputs = run_step(step, Path(temporary), NEEDS_JSON=json.dumps(needs))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -417,7 +411,7 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
         self.assertEqual(self.aggregate({job: "skipped" for job in CACHE_JOBS}), "success")
 
     def test_setup_and_build_failures_cannot_be_hidden_by_skipped_tests(self):
-        for job in REPORTED_JOBS[:4]:
+        for job in ("image_source", "published_images", "build_self_hosted", "verify_test_module_coverage"):
             with self.subTest(job=job):
                 self.assertEqual(
                     self.aggregate({job: "failure", "test": "skipped"}), "failure"
@@ -428,6 +422,9 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
         self.assertEqual(
             self.aggregate({"cache-contracts": "cancelled", "test": "failure"}), "failure"
         )
+
+    def test_skipped_coverage_cannot_pass_with_successful_integration_tests(self):
+        self.assertEqual(self.aggregate({"verify_test_module_coverage": "skipped"}), "failure")
 
     def test_integration_result_is_preserved_when_other_gates_succeed(self):
         for result in ("success", "failure", "cancelled", "skipped"):

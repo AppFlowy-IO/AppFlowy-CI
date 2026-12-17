@@ -351,7 +351,9 @@ class SharedBuildWorkflowTest(unittest.TestCase):
         expression = WORKFLOW["jobs"]["test"]["if"]
         expression = expression.replace("always()", "True").replace("!cancelled()", "True")
         expression = expression.replace("&&", "and").replace("||", "or")
-        return eval(expression, {"__builtins__": {}}, {"needs": SimpleNamespace(**needs)})
+        github = SimpleNamespace(repository="AppFlowy-IO/AppFlowy-Cloud-Premium",
+                                 event=SimpleNamespace(repository=SimpleNamespace(private=True)))
+        return eval(expression, {"__builtins__": {}}, {"needs": SimpleNamespace(**needs), "github": github})
 
     def test_private_self_hosted_build_is_required_before_tests(self):
         jobs = WORKFLOW["jobs"]

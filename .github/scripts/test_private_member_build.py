@@ -108,16 +108,15 @@ class PrivateMemberBuildTest(unittest.TestCase):
         workflow = Path(__file__).resolve().parents[1] / "workflows/cloud_integration_ci.yaml"
         config = yaml.safe_load(workflow.read_text())
         jobs = config["jobs"]
-        inputs = config[True]["workflow_dispatch"]["inputs"]
+        inputs = config[True]["workflow_call"]["inputs"]
         self.assertIs(inputs["shared_member_tests"]["default"], False)
         self.assertEqual(inputs["shared_member_tests"]["type"], "boolean")
         dispatch = jobs["request_member_tests"]
         self.assertEqual(set(dispatch["needs"]), {"image_source", "published_images"})
-        self.assertIn("github.ref == 'refs/heads/main'", dispatch["if"])
         self.assertIn("inputs.image_workflow_ref == 'main'", dispatch["if"])
         self.assertIn("(vars.CLOUD_SHARED_MEMBER_TESTS == 'true' || "
                       "(github.event_name == 'workflow_dispatch' && inputs.shared_member_tests))", dispatch["if"])
-        self.assertIn("request_member_tests", jobs["notify-webhook"]["needs"])
+        self.assertIn("request_member_tests", jobs["results"]["needs"])
         job = jobs["test"]
         self.assertIn("request_member_tests", job["needs"])
         self.assertNotIn("needs.request_member_tests", job["if"])

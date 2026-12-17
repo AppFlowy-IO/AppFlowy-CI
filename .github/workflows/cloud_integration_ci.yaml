@@ -1,43 +1,45 @@
 name: AppFlowy-Cloud Integration Tests
-run-name: >-
-  [ci-v2 source=${{ github.event_name == 'pull_request' && github.repository || 'AppFlowy-IO/AppFlowy-Cloud-Premium' }}
-  pr=${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'workflow_dispatch' && inputs.pr_number || (github.event.client_payload.event_type == 'pr_opened' || github.event.client_payload.event_type == 'pr_sync') && github.event.client_payload.pr_number || 'none' }}
-  parent=${{ github.event.client_payload.parent_run_id && format('{0}-{1}', github.event.client_payload.parent_run_id, github.event.client_payload.parent_run_attempt) || 'none' }}]${{ github.event.client_payload.validation_sha && format(' [validation={0}]', github.event.client_payload.validation_sha) || '' }}
-  ${{ github.workflow }}
 
+# Only definitions are shared. Every runner, artifact and cache belongs to the private caller.
 on:
-  repository_dispatch:
-    types: [cloud-premium-integration-ci]
-  workflow_dispatch:
+  workflow_call:
     inputs:
       pr_ref:
-        description: Branch or commit to test (e.g. refs/pull/123/head)
+        type: string
         required: true
-        type: string
+        description: Exact Cloud commit SHA
       pr_number:
-        description: PR number (optional, for concurrency grouping)
-        required: false
         type: string
-      execution_id:
-        description: Execution identifier (optional, forwarded to webhook)
-        required: false
-        type: string
+        default: ''
+        description: Source PR number when known
       image_workflow_ref:
-        description: Cloud image-builder branch or tag (non-main must match pr_ref's commit)
-        required: false
         type: string
         default: main
       shared_member_tests:
-        description: Use the private shared library compiler for this run on main
-        required: false
         type: boolean
         default: false
+    secrets:
+      CI_AI_ANTHROPIC_API_KEY: {required: false}
+      CI_ASSEMBLYAI_API_KEY: {required: false}
+      CI_AZURE_OPENAI_API_KEY: {required: false}
+      CI_AZURE_OPENAI_API_VERSION: {required: false}
+      CI_AZURE_OPENAI_ENDPOINT: {required: false}
+      CI_DEEPSEEK_API_BASE: {required: false}
+      CI_DEEPSEEK_API_KEY: {required: false}
+      CI_GEMINI_API_KEY: {required: false}
+      CI_GOTRUE_SMTP_PASS: {required: false}
+      CI_GOTRUE_SMTP_USER: {required: false}
+      CI_OPENAI_API_KEY: {required: false}
+      DOCKER_HUB_ACCESS_TOKEN: {required: false}
+      DOCKER_HUB_USERNAME: {required: false}
+      SERVICE_READ_TOKEN: {required: false}
+      TS_OAUTH_CLIENT_ID: {required: false}
+      TS_OAUTH_SECRET: {required: false}
 
-# Merges to one branch share a group: a running post-merge run finishes, and a newer merge
-# replaces a run that is still waiting. Each run tests the branch head when it starts.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' && format('manual-{0}', github.ref) || github.event.client_payload.event_type == 'push' && 'push' || 'validation' }}-${{ github.event.client_payload.event_type == 'push' && github.event.client_payload.pr_ref || github.event.client_payload.pr_number || inputs.pr_number || github.run_id }}
-  cancel-in-progress: ${{ github.event.client_payload.event_type != 'push' }}
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
 
 env:
   LOCALHOST_URL: http://localhost
@@ -67,11 +69,13 @@ env:
 
 jobs:
   image_source:
+    if: github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private
     name: Resolve Cloud source
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       sha: ${{ steps.source.outputs.sha }}
+      tools_sha: ${{ steps.tools.outputs.commit }}
       ref: ${{ steps.source.outputs.ref }}
       rust_toolchain: ${{ steps.toolchain.outputs.rust_toolchain }}
       ai_available: ${{ steps.ai.outputs.enabled }}
@@ -79,28 +83,30 @@ jobs:
       separate_embeddings: ${{ steps.ollama.outputs.separate_embeddings }}
     steps:
       - name: Checkout requested Cloud ref
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          ref: ${{ github.event.client_payload.pr_ref || inputs.pr_ref }}
+          token: ${{ github.token }}
+          ref: ${{ inputs.pr_ref }}
           persist-credentials: false
       - name: Pin the source commit
         id: source
         env:
-          SOURCE_REF: ${{ github.event.client_payload.pr_ref || inputs.pr_ref }}
+          SOURCE_REF: ${{ inputs.pr_ref }}
         run: |
           source_sha="$(git rev-parse --verify HEAD)"
+          [[ "$SOURCE_REF" == "$source_sha" ]]
           printf 'sha=%s\n' "$source_sha" >> "$GITHUB_OUTPUT"
           # Do not allow a malformed ref to inject another job output.
           [[ -n "$SOURCE_REF" && "$SOURCE_REF" != *$'\n'* && "$SOURCE_REF" != *$'\r'* ]]
           printf 'ref=%s\n' "$SOURCE_REF" >> "$GITHUB_OUTPUT"
 
       - name: Checkout source resolution tools
-        uses: actions/checkout@v4
+        id: tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ github.repository }}
-          ref: ${{ github.sha }}
+          repository: AppFlowy-IO/AppFlowy-CI
+          ref: ${{ job.workflow_sha }}
           path: ci-tools
           persist-credentials: false
       - name: Resolve the source Rust toolchain
@@ -142,6 +148,11 @@ jobs:
           echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
 
   published_images:
+    if: github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
     name: Wait for the private dependency manifest
     needs: image_source
     runs-on: ubuntu-24.04
@@ -153,58 +164,36 @@ jobs:
       request_id: ${{ steps.images.outputs.request_id }}
       builder_sha: ${{ steps.images.outputs.builder_sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          repository: AppFlowy-IO/AppFlowy-CI
+          ref: ${{ job.workflow_sha }}
           persist-credentials: false
       # A failed-only rerun retains this successful job's exact private run and lock.
       - name: Request the private build and select its manifest
         id: images
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           RUST_TOOLCHAIN: ${{ needs.image_source.outputs.rust_toolchain }}
-          CI_TOOLS_SHA: ${{ github.sha }}
+          CI_TOOLS_SHA: ${{ job.workflow_sha }}
           LOCK_PUBLISHED_IMAGES: 'true'
           IMAGE_WORKFLOW_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.image_workflow_ref || 'main' }}
-          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number || '' }}
+          PR_NUMBER: ${{ inputs.pr_number }}
           SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
         run: python3 -B .github/scripts/selected_image_build.py manifest
 
-  stop_after_manifest_failure:
-    name: Stop CI after a failed dependency manifest
-    needs: [image_source, published_images]
+  request_member_tests:
     if: >-
-      !cancelled() && (needs.published_images.result == 'failure' || needs.published_images.result == 'timed_out') &&
-      github.repository == 'AppFlowy-IO/AppFlowy-CI' && github.ref == 'refs/heads/main' &&
-      github.event_name == 'repository_dispatch' && github.event.client_payload.pr_number &&
-      (github.event.client_payload.event_type == 'pr_opened' || github.event.client_payload.event_type == 'pr_sync') &&
-      github.event.client_payload.validation_sha == needs.image_source.outputs.sha
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+      github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private &&
+      ((github.event_name != 'workflow_dispatch' || inputs.image_workflow_ref == 'main') && (vars.CLOUD_SHARED_MEMBER_TESTS == 'true' || (github.event_name == 'workflow_dispatch' && inputs.shared_member_tests)))
     permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Release runners working on this failed validation
-        env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
-        run: >-
-          python3 -B .github/scripts/ci_run_lifecycle.py
-          --failed-manifest "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" --source-sha "$SOURCE_SHA" --apply
-
-  request_member_tests:
+      actions: write
+      pull-requests: read
     name: Request shared library test binaries
     needs: [image_source, published_images]
     # The private compiler accepts tools from CI main. Manual workflow branches and
     # image-builder validation refs keep their original local compilation path.
-    if: >-
-      github.ref == 'refs/heads/main' &&
-      (github.event_name != 'workflow_dispatch' || inputs.image_workflow_ref == 'main') &&
-      (vars.CLOUD_SHARED_MEMBER_TESTS == 'true' || (github.event_name == 'workflow_dispatch' && inputs.shared_member_tests))
     runs-on: ubuntu-latest
     timeout-minutes: 6
     outputs:
@@ -212,21 +201,27 @@ jobs:
       builder_sha: ${{ steps.compiler.outputs.builder_sha }}
       request_id: ${{ steps.compiler.outputs.request_id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          repository: AppFlowy-IO/AppFlowy-CI
+          ref: ${{ job.workflow_sha }}
           persist-credentials: false
       - name: Dispatch the private member compiler
         id: compiler
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
-          CI_TOOLS_SHA: ${{ github.sha }}
+          CI_TOOLS_SHA: ${{ job.workflow_sha }}
           RUST_TOOLCHAIN: ${{ needs.image_source.outputs.rust_toolchain }}
-          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number || '' }}
+          PR_NUMBER: ${{ inputs.pr_number }}
         run: python3 -B .github/scripts/private_member_build.py dispatch
 
   build_self_hosted:
+    if: github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
     name: Wait for self-hosted images and Cloud test binaries
     needs: [image_source, published_images]
     runs-on: ubuntu-latest
@@ -235,14 +230,15 @@ jobs:
       run_id: ${{ steps.images.outputs.run_id }}
     steps:
       - name: Checkout CI tools
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          repository: AppFlowy-IO/AppFlowy-CI
+          ref: ${{ job.workflow_sha }}
           persist-credentials: false
       - name: Verify the selected private build and its artifacts
         id: images
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
           PRIVATE_BUILD_RUN_ID: ${{ needs.published_images.outputs.run_id }}
           PRIVATE_BUILD_REQUEST: ${{ needs.published_images.outputs.request_id }}
@@ -250,7 +246,7 @@ jobs:
           PRIVATE_MANIFEST_NAME: ${{ needs.published_images.outputs.artifact }}
           PRIVATE_MANIFEST_DIGEST: ${{ needs.published_images.outputs.manifest_digest }}
           SOURCE_HAS_AI: ${{ needs.image_source.outputs.ai_available }}
-          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number || '' }}
+          PR_NUMBER: ${{ inputs.pr_number }}
           IMAGE_WORKFLOW_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.image_workflow_ref || 'main' }}
         run: python3 -B .github/scripts/selected_image_build.py wait
 
@@ -259,12 +255,13 @@ jobs:
   # failure mode is silence: a new test nobody adds simply never runs. This
   # job fails naming any test-bearing module or target missing from the matrix.
   verify_test_module_coverage:
+    if: github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private
     name: Verify test module coverage
     needs: [image_source, published_images]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      private_contracts: ${{ github.ref == 'refs/heads/main' && vars.APPFLOWY_PRIVATE_CONTRACTS == 'enabled' && 'true' || 'false' }}
+      private_contracts: ${{ vars.APPFLOWY_PRIVATE_CONTRACTS == 'enabled' && 'true' || 'false' }}
       encoded_cache_available: ${{ steps.encoded_cache.outputs.enabled }}
       run_cache: ${{ steps.plan.outputs.cache }}
       encoded_cache_matrix: ${{ steps.plan.outputs.matrix }}
@@ -274,16 +271,18 @@ jobs:
       presentation_available: ${{ steps.presentation.outputs.enabled }}
     steps:
       - name: Checkout CI Repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          repository: AppFlowy-IO/AppFlowy-CI
+          ref: ${{ job.workflow_sha }}
           path: appflowy-ci
 
       - name: Checkout Private Repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          token: ${{ github.token }}
           ref: ${{ needs.image_source.outputs.sha }}
           path: appflowy-cloud-premium
           persist-credentials: false
@@ -366,11 +365,11 @@ jobs:
         id: plan
         working-directory: appflowy-cloud-premium
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           AVAILABLE_PHASES: ${{ steps.encoded_cache.outputs.phases }}
           PERMISSION_SHARDS: ${{ steps.encoded_cache.outputs.permission_shards }}
-          SOURCE_EVENT: ${{ github.event.client_payload.event_type }}
-          SOURCE_PR: ${{ github.event.client_payload.pr_number }}
+          SOURCE_EVENT: ${{ github.event_name == 'pull_request' && 'pr_sync' || github.event_name }}
+          SOURCE_PR: ${{ inputs.pr_number }}
           SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
         run: python3 -I -B ../appflowy-ci/.github/scripts/native_contract_plan.py
 
@@ -382,11 +381,15 @@ jobs:
             --workflow appflowy-ci/.github/workflows/cloud_commercial_integration_ci.yaml
 
   cache-contracts:
+    if: >-
+      github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private &&
+      (needs.verify_test_module_coverage.outputs.encoded_cache_available == 'true' && needs.verify_test_module_coverage.outputs.run_cache == 'true')
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
     name: ${{ matrix.phase == 'cache' && 'Cache and snapshot recovery' || matrix.shard && format('Permission contracts ({0})', matrix.shard) || matrix.phase == 'permission' && 'Permission contracts' || 'Cache, snapshot and permission contracts (all)' }}
     needs: [verify_test_module_coverage, image_source]
-    if: >-
-      needs.verify_test_module_coverage.outputs.encoded_cache_available == 'true' &&
-      needs.verify_test_module_coverage.outputs.run_cache == 'true'
     runs-on: ubuntu-latest
     # Source-owned phases split cold build cost without changing package feature graphs. A source
     # that declares permission shards gets one job per shard, each building its own owners.
@@ -396,8 +399,8 @@ jobs:
       # push before dispatching its private jobs. The largest supported matrix otherwise has one
       # cache phase and eight permission shards.
       max-parallel: >-
-        ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.event_type == 'push' &&
-        github.event.client_payload.pr_number && needs.verify_test_module_coverage.outputs.private_contracts == 'true' &&
+        ${{ github.event_name == 'push' &&
+        inputs.pr_number && needs.verify_test_module_coverage.outputs.private_contracts == 'true' &&
         2 || 9 }}
       matrix:
         include: ${{ fromJSON(needs.verify_test_module_coverage.outputs.encoded_cache_matrix) }}
@@ -409,8 +412,7 @@ jobs:
       DATABASE_URL: postgres://postgres:password@localhost:5432/postgres
       SQLX_OFFLINE: 'true'
       # No CARGO_BUILD_JOBS in this job or the presentation jobs: they spend their time compiling
-      # workspace crates, which no dependency snapshot covers, so Cargo uses every core. With all
-      # four cores of a 16 GB runner, their builds left more than 7 GB of memory free.
+      # workspace crates, which no dependency snapshot covers, so Cargo uses every core.
       APPFLOWY_CACHE_TEST_THREADS: '4'
       APPFLOWY_CACHE_TEST_PHASE: ${{ matrix.phase }}
       # Empty for unsharded jobs, which the source runner treats as unset.
@@ -434,10 +436,10 @@ jobs:
     steps:
       - name: Checkout Private Repo
         if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          token: ${{ github.token }}
           ref: ${{ needs.image_source.outputs.sha }}
           persist-credentials: false
       - name: Record Cloud test source
@@ -470,35 +472,39 @@ jobs:
 
       - name: Checkout private dispatch helper
         if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          repository: AppFlowy-IO/AppFlowy-CI
+          ref: ${{ job.workflow_sha }}
           path: contract-dispatch
           persist-credentials: false
       - name: Run the contract on the private runner pool
         if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
+          CI_TOOLS_SHA: ${{ job.workflow_sha }}
           PHASE: ${{ matrix.phase }}
         # A cancelled run signals only the step's shell. exec lets the follower receive the signal
         # and cancel the private run it started, instead of leaving it on the runner pool.
         run: exec python3 -B contract-dispatch/.github/scripts/request_native_contract.py
 
   cache-observability:
+    if: >-
+      github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private &&
+      (needs.verify_test_module_coverage.outputs.encoded_cache_available == 'true')
     name: Cache dashboard and CI configuration
     needs: [verify_test_module_coverage, image_source]
-    if: needs.verify_test_module_coverage.outputs.encoded_cache_available == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
       PROMETHEUS_VERSION: '2.55.1'
     steps:
       - name: Checkout Private Repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          token: ${{ github.token }}
           ref: ${{ needs.image_source.outputs.sha }}
           persist-credentials: false
       - name: Record Cloud test source
@@ -527,21 +533,15 @@ jobs:
             python3 -B -m unittest discover -s script/ci -p test_ai_web_search_fixture.py
           fi
 
-  image_build_gate:
-    name: Confirm self-hosted image build completed
-    needs: [image_source, build_self_hosted]
-    if: >-
-      always() && !cancelled() &&
-      needs.image_source.result == 'success' &&
-      needs.build_self_hosted.result == 'success'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Record successful self-hosted image build gate
-        run: echo 'Self-hosted images and shared Cloud test binaries completed successfully.'
-
   test:
+    if: >-
+      github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private &&
+      (always() && !cancelled() && needs.image_source.result == 'success' && needs.build_self_hosted.result == 'success' && needs.published_images.result == 'success')
     name: Integration Tests (${{ matrix.topic }})
+    # Rust test binaries embed the absolute directory used by the shared compiler.
+    defaults:
+      run:
+        working-directory: /home/runner/work/AppFlowy-CI/AppFlowy-CI
     runs-on: ubuntu-24.04
     # The host has one chat slot. Sources that can skip every chat probe let the
     # two embedding-only groups share a separate queue across PRs.
@@ -554,10 +554,6 @@ jobs:
       queue: max
       cancel-in-progress: false
     needs: [image_source, build_self_hosted, published_images, request_member_tests]
-    if: >-
-      always() && !cancelled() &&
-      needs.image_source.result == 'success' &&
-      needs.build_self_hosted.result == 'success' && needs.published_images.result == 'success'
     # Keep each lane's execution deadline separate from its bounded preparation and transfer.
     timeout-minutes: ${{ matrix.member_shard && needs.request_member_tests.result != 'skipped' && 300 || matrix.timeout_minutes || 60 }}
     env:
@@ -568,7 +564,7 @@ jobs:
       # The prebuilt third shard owns only pdf-exporter. Local Cargo runs retain the full fixture.
       CLOUD_NEEDS_SERVICES: ${{ matrix.member_shard != '3/4' || needs.request_member_tests.result != 'success' }}
       SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
-      CI_TOOLS_SHA: ${{ github.sha }}
+      CI_TOOLS_SHA: ${{ needs.image_source.outputs.tools_sha }}
       CLOUD_RUN_ROOT: ${{ (matrix.cache_group || 'root') == 'root' || matrix.test_package_search == true || matrix.test_targets == '*' }}
       # Shared archive consumers only compile doctests and provider tests on shard 1.
       CLOUD_COMPILE_TESTS: >-
@@ -834,6 +830,7 @@ jobs:
             timeout_minutes: 180
     steps:
       - name: Require the shared member compiler request
+        working-directory: .
         if: >-
           env.CLOUD_MEMBER_PREBUILT == 'true' && (needs.request_member_tests.result != 'success' ||
           !needs.request_member_tests.outputs.run_id || !needs.request_member_tests.outputs.builder_sha ||
@@ -842,22 +839,27 @@ jobs:
           echo "::error::The private member compiler request did not supply a verified run. Check the request job."
           exit 1
       - name: Checkout Private Repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          token: ${{ github.token }}
           persist-credentials: false
           ref: ${{ needs.image_source.outputs.sha }}
 
       - name: Record Cloud test source
-        run: printf 'AF_TEST_SOURCE_SHA=%s\n' "$(git rev-parse HEAD)"
+        working-directory: .
+        run: |
+          printf 'AF_TEST_SOURCE_SHA=%s\n' "$(git rev-parse HEAD)"
+          directory=/home/runner/work/AppFlowy-CI/AppFlowy-CI
+          sudo mkdir -p "$directory"
+          sudo mount --bind "$GITHUB_WORKSPACE" "$directory"
 
       - name: Fetch released Cloud revisions for the legacy-client smoke test
         if: >-
           matrix.test_service == 'appflowy_cloud_legacy_client_smoke' &&
           hashFiles('tests/legacy_client_smoke/checkout_legacy.sh') != ''
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           # Read release pins as data. The source-owned smoke script uses these local Git objects.
           commits=()
@@ -890,9 +892,10 @@ jobs:
       # Both prebuilt test archives and crates compiled on the runner use pinned CI scripts.
       - name: Checkout CI tools
         id: integration_ci_tools
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          repository: AppFlowy-IO/AppFlowy-CI
+          ref: ${{ job.workflow_sha }}
           path: ci-tools
           persist-credentials: false
       - name: Check the Ollama chat slot
@@ -987,7 +990,7 @@ jobs:
         if: env.CLOUD_RUN_ROOT == 'true'
         timeout-minutes: 35
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
           PRIVATE_BUILD_RUN_ID: ${{ needs.build_self_hosted.outputs.run_id }}
         run: python3 ci-tools/.github/scripts/download_cloud_test_binaries.py
@@ -1003,7 +1006,7 @@ jobs:
         if: env.CLOUD_NEEDS_SERVICES == 'true'
         timeout-minutes: 21
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           PRIVATE_BUILD_RUN_ID: ${{ needs.build_self_hosted.outputs.run_id }}
         run: python3 ci-tools/.github/scripts/download_cloud_build_artifacts.py images
 
@@ -1039,7 +1042,20 @@ jobs:
 
       - name: Replace values in .env
         if: env.CLOUD_NEEDS_SERVICES == 'true'
+        env:
+          CI_ENV_APPFLOWY_MAILER_SMTP_USERNAME: ${{ secrets.CI_GOTRUE_SMTP_USER }}
+          CI_ENV_APPFLOWY_MAILER_SMTP_PASSWORD: ${{ secrets.CI_GOTRUE_SMTP_PASS }}
+          CI_ENV_AI_OPENAI_API_KEY: ${{ secrets.CI_OPENAI_API_KEY }}
+          CI_ENV_ANTHROPIC_API_KEY: ${{ secrets.CI_AI_ANTHROPIC_API_KEY }}
+          CI_ENV_DEEPSEEK_API_KEY: ${{ secrets.CI_DEEPSEEK_API_KEY }}
+          CI_ENV_DEEPSEEK_API_BASE: ${{ secrets.CI_DEEPSEEK_API_BASE }}
+          CI_ENV_GEMINI_API_KEY: ${{ secrets.CI_GEMINI_API_KEY }}
+          CI_ENV_AZURE_OPENAI_API_KEY: ${{ secrets.CI_AZURE_OPENAI_API_KEY }}
+          CI_ENV_AZURE_OPENAI_ENDPOINT: ${{ secrets.CI_AZURE_OPENAI_ENDPOINT }}
+          CI_ENV_AZURE_OPENAI_API_VERSION: ${{ secrets.CI_AZURE_OPENAI_API_VERSION }}
+          CI_ENV_ASSEMBLYAI_API_KEY: ${{ secrets.CI_ASSEMBLYAI_API_KEY }}
         run: |
+          python3 -IB ci-tools/.github/scripts/cloud_test_env.py
           # log level
           # appflowy_search + search targets included so the search service's
           # startup decisions (S3 bootstrap, worker spawn/skip reasons) appear
@@ -1058,8 +1074,6 @@ jobs:
           sed -i 's|GOTRUE_MAILER_AUTOCONFIRM=.*|GOTRUE_MAILER_AUTOCONFIRM=false|' .env
           sed -i 's|API_EXTERNAL_URL=http://your-host/gotrue|API_EXTERNAL_URL=http://localhost/gotrue|' .env
           sed -i 's|GOTRUE_RATE_LIMIT_EMAIL_SENT=100|GOTRUE_RATE_LIMIT_EMAIL_SENT=1000|' .env
-          sed -i 's|APPFLOWY_MAILER_SMTP_USERNAME=.*|APPFLOWY_MAILER_SMTP_USERNAME=${{ secrets.CI_GOTRUE_SMTP_USER }}|' .env
-          sed -i 's|APPFLOWY_MAILER_SMTP_PASSWORD=.*|APPFLOWY_MAILER_SMTP_PASSWORD=${{ secrets.CI_GOTRUE_SMTP_PASS }}|' .env
           # Route outbound appflowy_cloud mail to the mailpit sidecar so the
           # email_delivery_* tests can assert delivery. The override only
           # activates because the image is built with `--features test-mailer`
@@ -1069,21 +1083,12 @@ jobs:
           echo 'APPFLOWY_MAILER_TEST_SMTP_HOST=mailpit' >> .env
           echo 'APPFLOWY_MAILER_TEST_SMTP_PORT=1025' >> .env
 
-          sed -i 's|AI_OPENAI_API_KEY=.*|AI_OPENAI_API_KEY=${{ secrets.CI_OPENAI_API_KEY }}|' .env
           sed -i 's|AI_OPENAI_API_SUMMARY_MODEL=.*|AI_OPENAI_API_SUMMARY_MODEL="gpt-5-mini"|' .env
           sed -i 's|APPFLOWY_EMBEDDING_CHUNK_SIZE=.*|APPFLOWY_EMBEDDING_CHUNK_SIZE=500|' .env
           sed -i 's|APPFLOWY_EMBEDDING_CHUNK_OVERLAP=.*|APPFLOWY_EMBEDDING_CHUNK_OVERLAP=50|' .env
-          sed -i 's|ANTHROPIC_API_KEY=.*|ANTHROPIC_API_KEY=${{ secrets.CI_AI_ANTHROPIC_API_KEY }}|' .env
           sed -i 's|AI_APPFLOWY_HOST=.*|AI_APPFLOWY_HOST=http://localhost|' .env
           # Provider credentials for the AI service container. A missing secret leaves the
           # variable empty, which the service treats as "provider not configured".
-          sed -i 's|^DEEPSEEK_API_KEY=.*|DEEPSEEK_API_KEY=${{ secrets.CI_DEEPSEEK_API_KEY }}|' .env
-          sed -i 's|^DEEPSEEK_API_BASE=.*|DEEPSEEK_API_BASE=${{ secrets.CI_DEEPSEEK_API_BASE }}|' .env
-          sed -i 's|^GEMINI_API_KEY=.*|GEMINI_API_KEY=${{ secrets.CI_GEMINI_API_KEY }}|' .env
-          sed -i 's|^AZURE_OPENAI_API_KEY=.*|AZURE_OPENAI_API_KEY=${{ secrets.CI_AZURE_OPENAI_API_KEY }}|' .env
-          sed -i 's|^AZURE_OPENAI_ENDPOINT=.*|AZURE_OPENAI_ENDPOINT=${{ secrets.CI_AZURE_OPENAI_ENDPOINT }}|' .env
-          sed -i 's|^AZURE_OPENAI_API_VERSION=.*|AZURE_OPENAI_API_VERSION=${{ secrets.CI_AZURE_OPENAI_API_VERSION }}|' .env
-          sed -i 's|^#* *ASSEMBLYAI_API_KEY=.*|ASSEMBLYAI_API_KEY=${{ secrets.CI_ASSEMBLYAI_API_KEY }}|' .env
 
           sed -i 's|APPFLOWY_WEB_URL=.*|APPFLOWY_WEB_URL=http://localhost:3000|' .env
           sed -i 's|.*APPFLOWY_S3_PRESIGNED_URL_ENDPOINT=.*|APPFLOWY_S3_PRESIGNED_URL_ENDPOINT=http://localhost/minio-api|' .env
@@ -1191,7 +1196,7 @@ jobs:
         if: env.CLOUD_NEEDS_SERVICES == 'true'
         timeout-minutes: 21
         env: &cloud_published_image_inputs
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           PRIVATE_BUILD_RUN_ID: ${{ needs.published_images.outputs.run_id }}
           PRIVATE_MANIFEST_NAME: ${{ needs.published_images.outputs.artifact }}
           PRIVATE_MANIFEST_DIGEST: ${{ needs.published_images.outputs.manifest_digest }}
@@ -1380,8 +1385,8 @@ jobs:
         if: env.CLOUD_MEMBER_PREBUILT == 'true'
         timeout-minutes: 182
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number || '' }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
           RUST_TOOLCHAIN: ${{ needs.image_source.outputs.rust_toolchain }}
           MEMBER_REQUEST_ID: ${{ needs.request_member_tests.outputs.request_id }}
           MEMBER_RUN_ID: ${{ needs.request_member_tests.outputs.run_id }}
@@ -1738,9 +1743,11 @@ jobs:
         run: python3 -IB ci-tools/.github/scripts/ollama_chat_slot.py
 
   presentation-contracts:
+    if: >-
+      github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private &&
+      (needs.verify_test_module_coverage.outputs.presentation_available == 'true')
     name: Presentation contracts (${{ matrix.package }})
     needs: [verify_test_module_coverage, image_source]
-    if: needs.verify_test_module_coverage.outputs.presentation_available == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     strategy:
@@ -1772,16 +1779,17 @@ jobs:
       TEST_REDIS_URL: ''
     steps:
       - name: Checkout exact Cloud source
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          token: ${{ github.token }}
           ref: ${{ needs.image_source.outputs.sha }}
           persist-credentials: false
       - name: Checkout pinned CI tools
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          repository: AppFlowy-IO/AppFlowy-CI
+          ref: ${{ job.workflow_sha }}
           path: ci-tools
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.98.1
@@ -1812,11 +1820,15 @@ jobs:
         run: python3 -B ci-tools/.github/scripts/presentation_test_runner.py --source "$GITHUB_WORKSPACE" --package "$PACKAGE"
 
   presentation-acceptance:
+    if: >-
+      github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private &&
+      (needs.verify_test_module_coverage.outputs.presentation_available == 'true' && needs.verify_test_module_coverage.outputs.run_presentation == 'true')
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
     name: Presentation acceptance (native stack and Gateway)
     needs: [verify_test_module_coverage, image_source, published_images]
-    if: >-
-      needs.verify_test_module_coverage.outputs.presentation_available == 'true' &&
-      needs.verify_test_module_coverage.outputs.run_presentation == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ needs.verify_test_module_coverage.outputs.private_contracts == 'true' && 360 || 180 }}
     # This target is intentionally excluded from the generic standalone wildcard. Missing
@@ -1851,17 +1863,18 @@ jobs:
           fi
       - name: Checkout exact Cloud source
         if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          token: ${{ github.token }}
           ref: ${{ needs.image_source.outputs.sha }}
           persist-credentials: false
       - name: Checkout pinned CI tools
         if: needs.verify_test_module_coverage.outputs.private_contracts != 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          repository: AppFlowy-IO/AppFlowy-CI
+          ref: ${{ job.workflow_sha }}
           path: ci-tools
           persist-credentials: false
       - name: Resolve the Service revision for this Cloud bridge protocol
@@ -1871,10 +1884,10 @@ jobs:
           --source "$GITHUB_WORKSPACE" --github-env "$GITHUB_ENV"
       - name: Checkout pinned Billing and Gateway source
         if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images != 'true')
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.PRESENTATION_SERVICE_REPOSITORY }}
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          token: ${{ secrets.SERVICE_READ_TOKEN }}
           ref: ${{ env.PRESENTATION_SERVICE_SHA }}
           path: presentation-service
           persist-credentials: false
@@ -1917,7 +1930,7 @@ jobs:
         if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images != 'true')
         working-directory: ${{ runner.temp }}
         env:
-          PRESENTATION_CARGO_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          PRESENTATION_CARGO_TOKEN: ${{ secrets.SERVICE_READ_TOKEN }}
         run: |
           for manifest in Cargo.toml presentation-service/appflowy-cloud-gateway/Cargo.toml presentation-service/appflowy-cloud-billing/Cargo.toml; do
             python3 -I -B "$GITHUB_WORKSPACE/ci-tools/.github/scripts/with_private_cargo_auth.py" \
@@ -1933,16 +1946,18 @@ jobs:
 
       - name: Checkout private dispatch helper
         if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          repository: AppFlowy-IO/AppFlowy-CI
+          ref: ${{ job.workflow_sha }}
           path: contract-dispatch
           persist-credentials: false
       - name: Run the contract on the private runner pool
         if: needs.verify_test_module_coverage.outputs.private_contracts == 'true'
         env:
-          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ needs.image_source.outputs.sha }}
+          CI_TOOLS_SHA: ${{ job.workflow_sha }}
           PHASE: presentation
           PRESENTATION_IMAGES: ${{ needs.verify_test_module_coverage.outputs.presentation_images }}
           MANIFEST_RUN_ID: ${{ needs.published_images.outputs.run_id }}
@@ -1951,13 +1966,13 @@ jobs:
         # and cancel the private run it started, instead of leaving it on the runner pool.
         run: exec python3 -B contract-dispatch/.github/scripts/request_native_contract.py
 
-  notify-webhook:
-    name: Notify Webhook
-    runs-on: ubuntu-latest
-    needs: [image_source, build_self_hosted, published_images, request_member_tests, verify_test_module_coverage, image_build_gate, test, cache-contracts, cache-observability, presentation-contracts, presentation-acceptance]
-    # Report failures and skipped dependencies, but let cancelled runs release
-    # their PR concurrency slot without waiting for a notification runner.
-    if: ${{ !cancelled() }}
+  results:
+    if: >-
+      github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private &&
+      (!cancelled())
+    name: Check all integration results
+    runs-on: ubuntu-slim
+    needs: [image_source, build_self_hosted, published_images, request_member_tests, verify_test_module_coverage, test, cache-contracts, cache-observability, presentation-contracts, presentation-acceptance]
     steps:
       - name: Aggregate integration results
         id: result
@@ -1978,6 +1993,9 @@ jobs:
               status = 'failure'
           elif 'cancelled' in results:
               status = 'cancelled'
+          elif any(needs[job]['result'] != 'success' for job in
+                   ('image_source', 'published_images', 'build_self_hosted', 'verify_test_module_coverage')):
+              status = 'failure'
           elif missing:
               print('::error::Selected native jobs were skipped: ' + ', '.join(missing))
               status = 'failure'
@@ -1986,16 +2004,7 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write(f'status={status}\n')
           PY
-      - name: Send webhook notification
-        uses: peter-evans/repository-dispatch@v3
-        with:
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          repository: AppFlowy-IO/AppFlowy-Cloud-Premium
-          event-type: ci-result
-          client-payload: |
-            {
-              "execution_id": "${{ github.event.client_payload.execution_id || inputs.execution_id || github.run_id }}",
-              "workflow_type": "integration",
-              "status": "${{ steps.result.outputs.status }}",
-              "run_url": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-            }
+      - name: Require all selected tests to pass
+        env:
+          RESULT: ${{ steps.result.outputs.status }}
+        run: '[[ "$RESULT" == success ]]'

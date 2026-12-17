@@ -19,7 +19,7 @@ import sys
 import urllib.error
 import urllib.request
 
-from ci_run_lifecycle import CLOUD_REPO, CI_REPO, identity
+from ci_run_lifecycle import CLOUD_REPO
 
 SHA = re.compile(r"[a-f0-9]{40}")
 RAW = re.compile(r'(?:br|cr|r)(#{0,255})"')
@@ -28,7 +28,6 @@ ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 GIT_HUNK = re.compile(rb"^@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,([0-9]+))? @@", re.M)
 FUNCTION = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+((?:r#)?[A-Za-z_][A-Za-z_0-9]*)\s*\(")
 CONTEXT = "CI test execution audit"
-WORKFLOWS = {"cloud_integration_ci.yaml", "cloud_commercial_integration_ci.yaml"}
 
 
 def mask_literals(source):
@@ -192,6 +191,8 @@ def git_lines(source, base, head):
 
 
 def inventory(source, touched, all_tests=False):
+    if not all_tests and not touched:
+        return []
     files = subprocess.check_output(["git", "ls-files", "-z", "--", "*.rs"], cwd=source)
     declared = []
     for filename in files.decode().split("\0"):
@@ -261,6 +262,9 @@ def audit(source, touched, logs, sha, *, all_tests=False):
     if not SHA.fullmatch(sha):
         raise ValueError("An immutable source SHA is required")
     cases = inventory(source, touched, all_tests)
+    # GitHub logs are lazy. An empty test diff needs no log downloads.
+    if not cases:
+        logs = ()
     evidence = {}
     issues = []
     for label, log in (logs.items() if isinstance(logs, dict) else logs):
@@ -324,7 +328,7 @@ def api(path):
     return json.loads(result.stdout)
 
 
-def job_log(job_id, repository=CI_REPO):
+def job_log(job_id, repository=CLOUD_REPO):
     # GitHub returns a signed download URL. Never forward the repository token to that host.
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, request, *args, **kwargs):
@@ -348,22 +352,6 @@ def job_log(job_id, repository=CI_REPO):
     if len(data) > 32 * 1024 * 1024:
         raise ValueError("Job log exceeded the 32 MiB audit bound")
     return data.decode("utf-8", errors="replace")
-
-
-def related_runs(pr_number):
-    runs = []
-    for workflow in sorted(WORKFLOWS):
-        found = None
-        for page in range(1, 4):
-            batch = api(f"repos/{CI_REPO}/actions/workflows/{workflow}/runs?per_page=100&page={page}")["workflow_runs"]
-            found = next((run for run in batch if (info := identity(run))
-                          and info[:2] == (CLOUD_REPO, pr_number)), None)
-            if found or len(batch) < 100:
-                break
-        if found is None:
-            raise ValueError("No related CI run found within the bounded history: " + workflow)
-        runs.append(found)
-    return runs
 
 
 def attest_private_log(text, run, sha, merges):
@@ -404,7 +392,7 @@ def publish(pr_number, sha, state, description):
         print("PR closed or advanced; leaving its current status untouched")
         return
     payload = {"state": state, "context": CONTEXT, "description": description[:140],
-               "target_url": f"https://github.com/{CI_REPO}/actions/runs/{os.environ['GITHUB_RUN_ID']}"}
+               "target_url": f"https://github.com/{CLOUD_REPO}/actions/runs/{os.environ['GITHUB_RUN_ID']}"}
     subprocess.run(["gh", "api", "--method", "POST", f"repos/{CLOUD_REPO}/statuses/{sha}",
                     "--input", "-"], input=json.dumps(payload), text=True, check=True,
                    stdout=subprocess.DEVNULL, timeout=60)
@@ -420,12 +408,23 @@ def github_report(source, pr_number, sha, output, publish_status=False):
     comparison = api(f"repos/{CLOUD_REPO}/compare/{pr['base']['sha']}...{sha}?per_page=1")
     merge_base = comparison["merge_base_commit"]["sha"]
     touched = git_lines(source, merge_base, sha)
-    runs = [dict(run, audit_repository=CI_REPO) for run in related_runs(pr_number)]
     private = api(f"repos/{CLOUD_REPO}/actions/runs?head_sha={sha}&per_page=100")
     if private["total_count"] > 100:
         raise ValueError("Private same-source run inventory exceeded the 100-run bound")
-    runs.extend(dict(run, audit_repository=CLOUD_REPO) for run in private["workflow_runs"]
-                if run["head_sha"] == sha)
+    # Both suites now appear as jobs in the same pull_request run. Skip unrelated
+    # branch pushes and never let the completion audit wait for itself.
+    def same_pull_request(run):
+        linked = run.get("pull_requests") or []
+        if linked:
+            return len(linked) == 1 and linked[0]["number"] == pr_number
+        # GitHub can omit the PR link. Require the same branch in the same repository.
+        return ((run.get("head_repository") or {}).get("full_name") == CLOUD_REPO
+                and run.get("head_branch") and run["head_branch"] == pr["head"]["ref"])
+
+    runs = [r for r in private["workflow_runs"] if r["head_sha"] == sha and r["event"] == "pull_request"
+            and same_pull_request(r)]
+    if not any(r["path"] == ".github/workflows/trigger_public_ci.yml" for r in runs):
+        raise ValueError("No private Cloud CI run found for this PR revision")
     checkout_proofs, merges = [], {}
     cancelled_before_start = []
 
@@ -433,7 +432,7 @@ def github_report(source, pr_number, sha, output, publish_status=False):
         total = 0
         for run in runs:
             for page in range(1, 4):
-                batch = api(f"repos/{run['audit_repository']}/actions/runs/{run['id']}/jobs?per_page=100&page={page}")
+                batch = api(f"repos/{CLOUD_REPO}/actions/runs/{run['id']}/jobs?per_page=100&page={page}")
                 if batch["total_count"] > 300:
                     raise ValueError("CI job inventory exceeded the 300-job bound")
                 for job in batch["jobs"]:
@@ -445,7 +444,7 @@ def github_report(source, pr_number, sha, output, publish_status=False):
                         continue
                     if job["status"] == "completed" and job["conclusion"] != "skipped":
                         try:
-                            text = job_log(job["id"], run["audit_repository"])
+                            text = job_log(job["id"], CLOUD_REPO)
                         except (OSError, ValueError) as error:
                             # Signed URLs can contain tokens. Report stable job IDs only.
                             raise ValueError(f"Cannot read audit input for job {job['id']}: {type(error).__name__}") from None
@@ -477,19 +476,29 @@ def github_report(source, pr_number, sha, output, publish_status=False):
 
 
 def resolve(event):
-    if "client_payload" in event:
-        payload = event["client_payload"]
-        if (payload.get("event_type") not in {"pr_opened", "pr_sync"}
-                or not re.fullmatch(r"[1-9][0-9]*", str(payload.get("pr_number", "")))
-                or not SHA.fullmatch(payload.get("source_sha", ""))):
-            raise ValueError("Audit dispatch requires a private PR and immutable source SHA")
-        pr = api(f"repos/{CLOUD_REPO}/pulls/{payload['pr_number']}")
-        return pr if pr["state"] == "open" and pr["head"]["sha"] == payload["source_sha"] else None
-    info = identity(event["workflow_run"])
-    if not info or info[0] != CLOUD_REPO or not info[1]:
+    run = event["workflow_run"]
+    prs = run.get("pull_requests") or []
+    if (run.get("event") != "pull_request" or len(prs) > 1
+            or (run.get("head_repository") or {}).get("full_name") != CLOUD_REPO):
         return None
-    pr = api(f"repos/{CLOUD_REPO}/pulls/{info[1]}")
-    return pr if pr["state"] == "open" else None
+    sha = run["head_sha"]
+    if not SHA.fullmatch(sha):
+        raise ValueError("Invalid workflow revision")
+    if not prs:
+        candidates = api(f"repos/{CLOUD_REPO}/commits/{sha}/pulls?per_page=100")
+        prs = [pr for pr in candidates if pr["state"] == "open" and pr["head"]["sha"] == sha
+               and pr["head"]["ref"] == run["head_branch"]
+               and (pr["head"]["repo"] or {}).get("full_name") == CLOUD_REPO]
+        if len(prs) != 1 or len(candidates) == 100:
+            return None
+    number = prs[0]["number"]
+    if type(number) is not int or number < 1:
+        raise ValueError("Invalid workflow PR identity")
+    pr = api(f"repos/{CLOUD_REPO}/pulls/{number}")
+    if (pr["state"] == "open" and not pr.get("draft") and pr["head"]["sha"] == sha
+            and (pr["head"]["repo"] or {}).get("full_name") == CLOUD_REPO):
+        return pr
+    return None
 
 
 def main():

@@ -66,5 +66,5 @@ class CloudProtocTests(unittest.TestCase):
         checkout = next(step for step in matrix_steps if step.get("name") == "Checkout CI tools")
         self.assertNotIn("if", checkout, "package-only compilers also need the CI helper")
         self.assertLess(matrix_steps.index(checkout), matrix_steps.index(steps[0]))
-        self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+        self.assertEqual(checkout["with"]["ref"], "${{ job.workflow_sha }}")
         self.assertEqual(checkout["with"]["path"], "ci-tools")
