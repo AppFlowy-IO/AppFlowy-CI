@@ -89,6 +89,24 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual((self.root / "output").read_text(), "run_id=42\n")
         self.assertEqual(self.writes, [])
 
+    def test_native_service_bundle_is_pinned_and_does_not_require_images(self):
+        from download_cloud_build_artifacts import payloads
+        self.artifacts = [a for a in self.artifacts if not a["name"].startswith("docker-image-")]
+        service = dict(self.artifacts[0], name=f"cloud-services-{SOURCE}", id=90)
+        self.artifacts.append(service)
+        self.verify()
+        self.assertEqual((self.root / "output").read_text(), f"run_id=42\nservice_digest={DIGEST}\n")
+        self.assertEqual(payloads("services", 42, self.artifacts, source=SOURCE, digest=DIGEST),
+                         [(service, "cloud-services.tar.gz")])
+        with self.assertRaisesRegex(ValueError, "archive changed"):
+            payloads("services", 42, self.artifacts, source=SOURCE, digest="sha256:" + "8" * 64)
+        for key, value in [("expired", True), ("name", "cloud-services-other"), ("digest", ""),
+                           ("workflow_run", {"id": 41})]:
+            with self.subTest(key=key):
+                self.artifacts[-1] = {**service, key: value}
+                with self.assertRaises(ValueError):
+                    self.verify()
+
     def test_legacy_source_does_not_require_ai(self):
         self.artifacts = [a for a in self.artifacts if a["name"] != "docker-image-ai"]
         with self.assertRaisesRegex(ValueError, "docker-image-ai.*Re-run all jobs"):

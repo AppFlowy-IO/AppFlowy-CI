@@ -222,7 +222,7 @@ class PublishedImageTests(unittest.TestCase):
         source = "a" * 40
         run = {"id": 42, "status": "in_progress", "display_title": f"CI images 123-1 ({source})"}
         for name, responses in (
-            ("Wait for self-hosted images and Cloud test binaries", [{"workflow_runs": []}]),
+            ("Wait for standard services and Cloud test binaries", [{"workflow_runs": []}]),
             ("Pin published dependencies for integration tests", [{"workflow_runs": [run]}, {"artifacts": []}]),
         ):
             with self.subTest(name=name):

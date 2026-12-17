@@ -822,7 +822,15 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
           needs_services = lane.get("member_shard") != "3/4" or compiler != "success"
           self.assertEqual(evaluate_expression(condition[3:-2], context), needs_services)
           context["env"] = {"CLOUD_NEEDS_SERVICES": str(needs_services).lower()}
-          for name in ("Download Docker Images", "Load Docker Images", "Run Docker-Compose",
+          for digest in ("", "sha256:" + "1" * 64):
+            context["env"]["CLOUD_SERVICE_DIGEST"] = digest
+            for name in ("Download Docker Images", "Load Docker Images"):
+              self.assertEqual(evaluate_expression(steps[name]["if"], context), needs_services and not digest, name)
+            for name in ("Checkout the private producer's runtime helper", "Download native standard services",
+                         "Stage the native service executables"):
+              self.assertEqual(evaluate_expression(steps[name]["if"], context),
+                               needs_services and bool(digest), name)
+          for name in ("Run Docker-Compose",
                        "Download the dependency manifest from the private build",
                        "Pull published dependencies with temporary registry credentials",
                        "Wait for Gateway admission", "Wait for MinIO to be ready"):
@@ -1386,8 +1394,8 @@ class PublishedGatewayWorkflowTests(unittest.TestCase):
     self.assertEqual(prepare["env"]["PRIVATE_MANIFEST_NAME"], "${{ needs.published_images.outputs.artifact }}")
     script = step["run"].replace("${{ matrix.test_service }}", "core")
     script = script.replace("${{ matrix.fake_vision == true }}", "false")
-    for status in (0, 24):
-      with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+    for status, native in ((0, False), (24, False), (0, True), (24, True)):
+      with self.subTest(status=status, native=native), tempfile.TemporaryDirectory() as directory:
         lock = '{"services":{"appflowy_billing":{"image":"billing@sha256:' + "a" * 64 + '"}}}'
         private = Path(directory, "private-dependencies")
         private.mkdir()
@@ -1397,7 +1405,7 @@ class PublishedGatewayWorkflowTests(unittest.TestCase):
           sudo() { :; }
           docker() {
             if [[ "$*" == *" up "* ]]; then
-              [[ "$*" == "compose -f docker-compose-ci.yml -f $RUNNER_TEMP/private-dependencies/published-images.json up -d --no-build --quiet-pull" ]] || return 80
+              [[ "$*" == "compose -f docker-compose-ci.yml -f $RUNNER_TEMP/private-dependencies/published-images.json$OVERLAY up -d --no-build --quiet-pull" ]] || return 80
               [[ "$(cat "$RUNNER_TEMP/private-dependencies/published-images.json")" == "$PUBLISHED_IMAGES" ]] || return 81
               touch "$RUNNER_TEMP/started"
               echo "$PUBLISHED_IMAGES" >&2
@@ -1409,6 +1417,8 @@ class PublishedGatewayWorkflowTests(unittest.TestCase):
         result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", mocks + script],
                                 cwd=directory, capture_output=True, text=True,
                                 env={**os.environ, "PUBLISHED_IMAGES": lock, "RUNNER_TEMP": directory,
+                                     "CLOUD_SERVICE_DIGEST": "sha256:" + "1" * 64 if native else "",
+                                     "OVERLAY": f" -f {directory}/native-services.json" if native else "",
                                      "PULL_EXIT": str(status), "AI_ON_OLLAMA": "false"})
         self.assertTrue(Path(directory, "started").is_file())
         self.assertNotIn(lock, result.stdout + result.stderr)

@@ -4,7 +4,11 @@ run_cloud_compose() (
   local log status reason
   log=$(mktemp "${RUNNER_TEMP:?}/compose.XXXXXXXX") || exit 1
   trap 'rm -f "$log"' EXIT
-  if docker compose -f docker-compose-ci.yml -f "$RUNNER_TEMP/private-dependencies/published-images.json" "$@" >"$log" 2>&1; then
+  local -a services=()
+  if [[ -n "${CLOUD_SERVICE_DIGEST:-}" ]]; then
+    services=(-f "$RUNNER_TEMP/native-services.json")
+  fi
+  if docker compose -f docker-compose-ci.yml -f "$RUNNER_TEMP/private-dependencies/published-images.json" "${services[@]}" "$@" >"$log" 2>&1; then
     exit 0
   else
     status=$?

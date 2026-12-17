@@ -143,16 +143,20 @@ the wait states available. The step retains its 45-minute timeout.
 
 ## Cloud integration builds and retries
 
-The private caller requests standard and commercial builds independently. Both produce
-AMD64 service images. The standard build also compiles one shared Cloud test archive.
+The private caller requests standard and commercial builds independently. The standard
+producer compiles the service executables in one Cargo build alongside the shared Rust
+test archive. Every service-dependent job checks the private archive's run ID, source and
+digest. A helper from that same producer revision adds the binaries to the isolated Compose
+stack. During rollout, an older producer can still supply its complete image set.
+Only the commercial request builds application images.
 Commercial shards download individual service artifacts directly. The outage test only
 needs the Cloud image. Each request carries the parent run ID and attempt, selected SHA
 and optional PR number. Distinct variant names keep both builds independent. The
 private caller grants the jobs that manage child runs Actions write access.
 
-Each suite waits up to 330 minutes for its build. For the first three minutes, the image and contract observers
-check GitHub every 15 and 30 seconds respectively. After that, each polls every 90 seconds so
-concurrent revisions leave API capacity for downloading private artifacts. Each image job links its build in
+Each suite waits up to 330 minutes for its build. The build observer uses shorter polling
+intervals at first and backs off to leave capacity for artifact downloads. Contracts run
+directly on their assigned runners. Each build request links its run in
 its job summary. Status/discovery/artifact reads receive at most four attempts within that original
 wait budget. Rate limits honor `Retry-After` and primary-limit reset headers; secondary limits without
 a hint wait at least a minute, while transient network/5xx failures use bounded exponential backoff.
@@ -162,15 +166,14 @@ The delays follow [GitHub rate-limit guidance](https://docs.github.com/en/rest/u
 
 The dependency manifest job dispatches the private build and records its run ID, builder
 commit and manifest digest. Presentation tests can use the manifest as soon as it appears.
-**Re-run failed jobs** keeps that successful selection. The image waiter reuses the recorded run
-after verifying the source-specific test archive, images (including AI when built from source)
-and original manifest. If the selected producer also failed, a retry of a failed
+**Re-run failed jobs** keeps that successful selection. The caller reuses the recorded run
+after verifying the source-specific tests, service artifacts and original manifest. If the selected producer also failed, a retry of a failed
 attempt requests only the failed private jobs once. A private retry already in progress is observed
 in place. Prior successful private jobs and their artifacts remain available under the same run ID.
 
 The caller verifies the current PR revision before requesting tests. Shared compilation
 and native contracts can start as soon as the dependency manifest is available, while
-application images continue building. Source lint runs independently.
+the service binaries compile. Source lint runs independently.
 
 Use **Re-run all jobs** on Cloud CI to select a fresh build and manifest after expiration
 or cancellation. A failed API observation preserves the selected build for recovery.
@@ -196,17 +199,9 @@ self-host lane runs the exact disabled-route HTTP test once against a server sta
 `APPFLOWY_DATABASE_AUTOMATIONS_ENABLED=false`. Older Cloud checkouts skip the corresponding tests
 when their sources are absent.
 
-Release and integration builds have separate workflow queues and image caches.
-Cloud's CI image enables test features, and CI images use the `latest-amd64` artifact tags.
-Versioned Docker Hub release images are a separate build with different settings, even for the same
-source commit. Artifact retention is one day.
-
-Gateway uses the published image declared by the selected Cloud source's `docker-compose-ci.yml`
-(`latest-amd64` by default). Each integration lane explicitly pulls `appflowy_gateway` before
-starting the stack; Gateway applies its own migrations at startup. Existing sources may retain
-`ci/gateway-fixture.json`, but it no longer selects or requires a companion image archive. MCP and
-AI keep their existing source-image artifacts and fallback behavior. Merge this consumer update
-before removing the shared Gateway image build so older Source revisions remain usable.
+Release builds have separate queues and caches. Integration artifacts stay private for
+one day. Gateway uses the published image declared by the source's `docker-compose-ci.yml`.
+The native service overlay preserves the source networks, health checks and test fixtures.
 
 Cloud manages cancellation, review and audit in its private repository. Desktop's draft
 cleanup also runs in its own repository and handles its Web interop children.
@@ -319,13 +314,13 @@ separately compiled provider tests. Checks that use local compilation retain the
 inventories and the original Cargo shard runner.
 Older Cloud revisions still run their full package suites without guards for missing features.
 The SQL fixtures use the job's PostgreSQL; MCP token fixtures use the isolated test Redis above.
-These native package tests use the same resolved Cloud SHA as that run's images and root tests.
+These native package tests use the same resolved Cloud SHA as that run's service binaries and root tests.
 
 With shared member compilation enabled, the integration workflow dispatches one private member compiler alongside the
 image build. The request waits up to three minutes for GitHub to identify the compiler run by
 its request title, workflow, branch and commit. If verification fails, the four member shards
 stop before fixture setup. Each member shard downloads the SHA-specific artifact from the verified
-run and checks its digest. Other integration lanes can start as soon as their images are ready.
+run and checks its digest. Other integration lanes can start as soon as their services are ready.
 Failed-job reruns reuse the original compiler run ID. If the compiler itself failed, rerun that
 run before retrying the shards, or rerun all Cloud CI jobs for a fresh compiler.
 The private caller controls shared compilation with `CLOUD_SHARED_MEMBER_TESTS`.

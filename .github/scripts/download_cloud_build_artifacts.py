@@ -11,18 +11,25 @@ from download_cloud_test_binaries import download_artifact, named_artifact, run_
 from request_image_build import ARTIFACTS, read_with_retry
 
 
-def payloads(mode, run_id, items, manifest=None):
+def payloads(mode, run_id, items, manifest=None, *, source=None, digest=None):
     if mode == "manifest":
         if not re.fullmatch(r"private-image-lock-[1-9][0-9]*-[1-9][0-9]*", manifest or ""):
             raise ValueError("Expected the private producer's correlated manifest name")
         names = {manifest: "published-images.json"}
+    elif mode == "services":
+        if not re.fullmatch(r"[0-9a-f]{40}", source or ""):
+            raise ValueError("Expected an immutable Cloud source commit")
+        service = named_artifact(items, f"cloud-services-{source}", run_id, require_digest=True)
+        if service["digest"] != digest:
+            raise ValueError("The selected private service archive changed")
+        return [(service, "cloud-services.tar.gz")]
     elif mode == "images":
         names = {name: f"appflowy_{name.removeprefix('docker-image-')}.tar.gz"
                  for name in ARTIFACTS}
         if any(item["name"] == "docker-image-ai" for item in items):
             names["docker-image-ai"] = "appflowy_ai.tar.gz"
     else:
-        raise ValueError("Expected images or manifest")
+        raise ValueError("Expected services, images or manifest")
     return [(named_artifact(items, name, run_id, require_digest=True), filename)
             for name, filename in sorted(names.items())]
 
@@ -34,12 +41,13 @@ def main(mode):
     def request(_method, path):
         return read_with_retry(None, path, deadline, time.sleep, time.monotonic, time.time)
     items = run_artifacts(run_id, request)
-    files = payloads(mode, run_id, items, os.environ.get("PRIVATE_MANIFEST_NAME"))
+    files = payloads(mode, run_id, items, os.environ.get("PRIVATE_MANIFEST_NAME"),
+                     source=os.environ.get("SOURCE_SHA"), digest=os.environ.get("CLOUD_SERVICE_DIGEST"))
     manifest_digest = os.environ.get("PRIVATE_MANIFEST_DIGEST")
     if mode == "manifest" and manifest_digest and files[0][0]["digest"] != manifest_digest:
         raise ValueError("The selected private dependency manifest changed")
     destination = Path(os.environ["RUNNER_TEMP"]) / (
-        "private-cloud-images" if mode == "images" else "private-dependencies")
+        "private-dependencies" if mode == "manifest" else "private-cloud-images")
 
     def fetch(file):
         artifact, filename = file

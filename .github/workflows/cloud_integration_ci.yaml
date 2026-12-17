@@ -222,11 +222,12 @@ jobs:
       contents: read
       actions: write
       pull-requests: read
-    name: Wait for self-hosted images and Cloud test binaries
+    name: Wait for standard services and Cloud test binaries
     needs: [image_source, published_images]
     runs-on: ubuntu-latest
     timeout-minutes: 360
     outputs:
+      service_digest: ${{ steps.images.outputs.service_digest }}
       run_id: ${{ steps.images.outputs.run_id }}
     steps:
       - name: Checkout CI tools
@@ -586,6 +587,7 @@ jobs:
     timeout-minutes: ${{ matrix.member_shard && needs.request_member_tests.result != 'skipped' && 300 || matrix.timeout_minutes || 60 }}
     env:
       MINIO_DATA_DIR: /tmp/minio-data
+      CLOUD_SERVICE_DIGEST: ${{ needs.build_self_hosted.outputs.service_digest }}
       CLOUD_CACHE_GROUP: ${{ matrix.cache_group || 'root' }}
       CLOUD_CACHE_WRITER: ${{ matrix.cache_writer == true }}
       CLOUD_MEMBER_PREBUILT: ${{ matrix.member_shard && needs.request_member_tests.result != 'skipped' && 'true' || 'false' }}
@@ -1030,8 +1032,32 @@ jobs:
             --archive "$RUNNER_TEMP/cloud-test-binaries/cloud-tests.tar.gz"
           rm "$RUNNER_TEMP/cloud-test-binaries/cloud-tests.tar.gz"
 
+      - name: Checkout the private producer's runtime helper
+        if: env.CLOUD_NEEDS_SERVICES == 'true' && env.CLOUD_SERVICE_DIGEST != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: AppFlowy-IO/AppFlowy-Cloud-Premium
+          ref: ${{ needs.published_images.outputs.builder_sha }}
+          path: runtime-tools
+          sparse-checkout: script/ci/native_services.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Download native standard services
+        if: env.CLOUD_NEEDS_SERVICES == 'true' && env.CLOUD_SERVICE_DIGEST != ''
+        timeout-minutes: 21
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIVATE_BUILD_RUN_ID: ${{ needs.build_self_hosted.outputs.run_id }}
+        run: python3 ci-tools/.github/scripts/download_cloud_build_artifacts.py services
+      - name: Stage the native service executables
+        if: env.CLOUD_NEEDS_SERVICES == 'true' && env.CLOUD_SERVICE_DIGEST != ''
+        run: |
+          python3 -IB runtime-tools/script/ci/native_services.py "$SOURCE_SHA" stage \
+            "$RUNNER_TEMP/private-cloud-images/cloud-services.tar.gz" "$RUNNER_TEMP/native-services.json"
+          echo 'AI_IMAGE_FROM_SOURCE=true' >> "$GITHUB_ENV"
+      # Only runs produced by the old private main branch supply individual images.
       - name: Download Docker Images
-        if: env.CLOUD_NEEDS_SERVICES == 'true'
+        if: env.CLOUD_NEEDS_SERVICES == 'true' && env.CLOUD_SERVICE_DIGEST == ''
         timeout-minutes: 21
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1039,7 +1065,7 @@ jobs:
         run: python3 ci-tools/.github/scripts/download_cloud_build_artifacts.py images
 
       - name: Load Docker Images
-        if: env.CLOUD_NEEDS_SERVICES == 'true'
+        if: env.CLOUD_NEEDS_SERVICES == 'true' && env.CLOUD_SERVICE_DIGEST == ''
         working-directory: ${{ runner.temp }}/private-cloud-images
         run: |
           set -euo pipefail

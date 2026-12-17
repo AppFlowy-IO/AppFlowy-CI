@@ -118,22 +118,33 @@ def wait_for_selected(env, *, request=api_once, now=time.monotonic, wait=time.sl
     if run["conclusion"] != "success":
         hint = " " + REFRESH if run["conclusion"] == "cancelled" else ""
         raise RuntimeError(f"Private build {run_id} concluded {run['conclusion']}: {run['html_url']}.{hint}")
-    required = ARTIFACTS | {f"cloud-test-binaries-{source}"}
-    if env["SOURCE_HAS_AI"] == "true":
-        required.add("docker-image-ai")
+    required = {f"cloud-test-binaries-{source}"}
     try:
         items = artifacts()
         verify_manifest(items)
+        service_digest = ""
+        if any(item["name"].startswith("cloud-services-") for item in items):
+            # One exact-source archive replaces the image set. A malformed archive
+            # must never silently downgrade to cached images from another attempt.
+            service_digest = named_artifact(
+                items, f"cloud-services-{source}", run_id, require_digest=True)["digest"]
+        else:
+            # A ready PR or failed-only retry may still have the pre-migration producer.
+            required.update(ARTIFACTS)
+            if env["SOURCE_HAS_AI"] == "true":
+                required.add("docker-image-ai")
         for name in sorted(required):
             named_artifact(items, name, run_id, require_digest=True)
     except ValueError as error:
         raise ValueError(f"{error}. {REFRESH}") from error
     url = f"https://github.com/{REPOSITORY}/actions/runs/{run_id}"
-    print(f"Verified {len(required) + 1} artifacts from private producer {run_id}, request {request_id}", flush=True)
+    print(f"Verified {len(required) + 1 + bool(service_digest)} artifacts from private producer {run_id}, request {request_id}", flush=True)
     with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:
         print(f"Using [private build {run_id}]({url}) from request `{request_id}`.", file=summary)
     with open(env["GITHUB_OUTPUT"], "a") as output:
         print(f"run_id={run_id}", file=output)
+        if service_digest:
+            print(f"service_digest={service_digest}", file=output)
 
 
 if __name__ == "__main__":
