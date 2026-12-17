@@ -174,8 +174,9 @@ For Cloud PR validations, the receiver pins the PR head before starting its work
 The shared library compiler and native test suites wait for the dependency manifest.
 Once it is published, those jobs can start while the application images are still building.
 If the manifest job fails, its integration workflow reports the original failure. CI cancels
-the remaining validation work for that PR revision, including its commercial and Rust lint
-jobs and their private build requests. The cleanup checks ownership and attempt numbers
+the remaining public validation work for that PR revision, including its commercial jobs
+and their private build requests. Private source lint continues independently.
+The cleanup checks ownership and attempt numbers
 before cancelling jobs. The webhook and execution audit can finish reporting the result.
 
 Use **Re-run all jobs** on the public workflow if the selected artifacts expired, or if a cancelled
@@ -231,7 +232,9 @@ When a newer push cancels an integration run, each of its contract jobs cancels 
 contract run it started. The cleanup leaves contract runs alone until their PR merges.
 
 When a queued PR-open or PR-sync webhook obtains a runner, it checks the private source PR before
-dispatching any suites. If the PR has already merged, it skips the suites and PR notifications.
+dispatching any suites. It skips merged PRs and rejects superseded revisions from pinned Cloud
+senders. Cloud runs Rust lint privately in parallel with this dispatch. Older requests that
+include `rustlint` only launch their remaining public suites.
 Post-merge pushes continue to dispatch their own suites. Cloud integration and commercial runs
 for merges to one branch run one at a time: a newer merge replaces a run that is still waiting, and
 each run tests the branch head when it starts. A replaced merge's PR comment links a cancelled run.
@@ -241,7 +244,10 @@ Cloud integration also records the specific parent dispatch attempt. Missing or 
 prevent approval. On a Cloud push attributed to a merged PR, the suites still run and the webhook
 skips the PR approval monitor. For PR requests the monitor uses the CI repository's read-only
 workflow token, polls unfinished children once a minute, and rechecks every latest attempt before
-reviewing the PR. API rate limits pause the whole monitor.
+reviewing the PR. A confirmed failure ends monitoring while other suites keep running.
+Approval requires both public suites and a successful private Cloud lint job on the current
+PR revision. Requests without the private run identity cannot approve a PR.
+API rate limits pause the whole monitor.
 
 Integration result notifications use `!cancelled()`: successful and failed runs report results,
 while cancelled runs release their PR concurrency slot without waiting for a notification runner.
@@ -384,13 +390,14 @@ automatic runs. Manual canaries can still opt in independently.
 
 Automatic repository dispatch uses this repository's default-branch workflow. A CI pull request
 must merge before its coverage changes apply to ordinary Cloud PR runs; it may merge before the
-managed-user server changes because the new count guards are source-gated. Cloud dispatches a
-branch name, which this workflow resolves once: verify the resolved source SHA matches the Cloud
-PR head when reviewing results. The CI workflow/tools SHA is the public run's `github.sha`.
+managed-user server changes because the new count guards are source-gated. Cloud dispatches
+an immutable PR head SHA. The CI workflow/tools SHA is the public run's `github.sha`.
 
 The integration matrix allows up to 21 parallel jobs. When the pinned Cloud source and repository
-configuration support Ollama, its five consumers share one GitHub Actions concurrency group across
-PRs and runs. Each waits before runner allocation until the previous consumer finishes. GitHub
+configuration support Ollama, AI and authentication, AI service, and Search share a chat queue
+across PRs. Core APIs and Realtime collaboration share a second queue for embeddings when the
+source supports `--embedding-warmup-only`. Older revisions use the chat queue for all five jobs.
+Each waits before runner allocation until the previous consumer in its queue finishes. GitHub
 holds up to 100 waiting jobs in the group. Other topics and runs using provider keys get
 independent groups. [GitHub Actions concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
 
@@ -431,7 +438,7 @@ five slow failing tests and their reruns had used 46 of the 50 minutes when the 
 Each topic has its own stack, runner and execution deadline. Time in the Ollama queue comes
 before that deadline.
 
-Each Ollama lane probes the configured chat model before setup, periodically during tests and
+Each job in the chat queue probes the configured chat model before setup, periodically during tests and
 before releasing the runner.
 Two consecutive chat timeouts on a resident model trigger a native Ollama request to unload
 that model when its active requests finish. The check reports recovery after a new chat

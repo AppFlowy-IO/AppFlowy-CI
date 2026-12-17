@@ -336,9 +336,9 @@ jobs:
           if [ "${{ matrix.test_service }}" = "appflowy_cloud_commercial" ]; then
             export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}authentik"
           fi
-          compose=(docker compose -f docker-compose-ci.yml -f "$RUNNER_TEMP/private-dependencies/published-images.json")
-          "${compose[@]}" down >/dev/null 2>&1
-          "${compose[@]}" up --no-build -d >/dev/null 2>&1
+          source ci-tools/.github/scripts/cloud_compose.sh
+          run_cloud_compose down
+          run_cloud_compose up --no-build -d
 
       - name: Wait for services to be ready
         if: matrix.test_service != 'appflowy_cloud_license_outage'

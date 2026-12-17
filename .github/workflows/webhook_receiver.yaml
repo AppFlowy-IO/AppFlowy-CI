@@ -27,7 +27,7 @@ on:
         required: true
         type: string
       workflows:
-        description: "Comma-separated Cloud suites (backend,frontend,e2e,cloud_docker,rustlint,integration,commercial)"
+        description: "Comma-separated Cloud suites (backend,frontend,e2e,cloud_docker,integration,commercial)"
         required: true
         type: string
         default: "backend,frontend"
@@ -59,7 +59,6 @@ jobs:
       frontend_run_url: ${{ steps.get_run_urls.outputs.frontend_run_url }}
       e2e_run_url: ${{ steps.get_run_urls.outputs.e2e_run_url }}
       cloud_docker_run_url: ${{ steps.get_run_urls.outputs.cloud_docker_run_url }}
-      rustlint_run_url: ${{ steps.get_run_urls.outputs.rustlint_run_url }}
       integration_run_url: ${{ steps.get_run_urls.outputs.integration_run_url }}
       commercial_run_url: ${{ steps.get_run_urls.outputs.commercial_run_url }}
     steps:
@@ -79,6 +78,7 @@ jobs:
           SOURCE_REPO: AppFlowy-IO/AppFlowy-Cloud-Premium
           PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
           PR_REF: ${{ github.event.client_payload.pr_ref || inputs.pr_ref }}
+          PRIVATE_RUN_ID: ${{ github.event.client_payload.private_run_id }}
           EVENT_TYPE: ${{ github.event.client_payload.event_type || inputs.event_type }}
         run: python3 -B .github/scripts/webhook_monitor.py --check-source-pr
 
@@ -94,6 +94,12 @@ jobs:
           WORKFLOWS: ${{ github.event.client_payload.workflows || inputs.workflows }}
           RECEIVER_RUN_ID: ${{ github.run_id }}
         run: |
+          # Older Cloud branches still request rustlint. Never dispatch or wait for it here.
+          WORKFLOWS=$(jq -ern --arg suites "$WORKFLOWS" '
+            $suites | split(",") | map(select(. != "rustlint"))
+            | select(length > 0 and length == (unique | length))
+            | select(all(.[]; test("^(backend|frontend|e2e|cloud_docker|integration|commercial)$")))
+            | join(",")')
           {
             echo "source_repo=AppFlowy-Cloud-Premium"
             echo "event_type=$EVENT_TYPE"
@@ -107,11 +113,13 @@ jobs:
 
       - name: Display event information
         if: steps.parse.outcome == 'success'
+        env:
+          PR_REF: ${{ steps.parse.outputs.pr_ref }}
         run: |
           echo "Source Repository: ${{ steps.parse.outputs.source_repo }}"
           echo "Event Type: ${{ steps.parse.outputs.event_type }}"
           echo "PR Number: ${{ steps.parse.outputs.pr_number }}"
-          echo "Git Ref: ${{ steps.parse.outputs.pr_ref }}"
+          echo "Git Ref: $PR_REF"
           echo "Workflows: ${{ steps.parse.outputs.workflows }}"
           echo "Execution ID: ${{ steps.parse.outputs.execution_id }}"
 
@@ -187,24 +195,6 @@ jobs:
               "workflow_type": "cloud_docker"
             }
 
-      - name: Trigger Rustlint CI
-        if: contains(steps.parse.outputs.workflows, 'rustlint') && steps.parse.outputs.source_repo == 'AppFlowy-Cloud-Premium'
-        uses: peter-evans/repository-dispatch@v3
-        with:
-          token: ${{ secrets.ADMIN_GITHUB_TOKEN }}
-          event-type: cloud-premium-rustlint-ci
-          client-payload: |
-            {
-              "pr_number": "${{ steps.parse.outputs.pr_number }}",
-              "pr_ref": "${{ steps.parse.outputs.pr_ref }}",
-              "event_type": "${{ steps.parse.outputs.event_type }}",
-              "execution_id": "${{ steps.parse.outputs.execution_id }}",
-              "parent_run_id": "${{ steps.source_pr.outputs.validation_sha && github.run_id || '' }}",
-              "parent_run_attempt": "${{ steps.source_pr.outputs.validation_sha && github.run_attempt || '' }}",
-              "validation_sha": "${{ steps.source_pr.outputs.validation_sha }}",
-              "workflow_type": "rustlint"
-            }
-
       - name: Trigger Integration CI
         if: contains(steps.parse.outputs.workflows, 'integration') && steps.parse.outputs.source_repo == 'AppFlowy-Cloud-Premium'
         uses: peter-evans/repository-dispatch@v3
@@ -262,19 +252,15 @@ jobs:
     steps:
       - name: Parse event data
         id: parse
+        env:
+          PR_NUMBER: ${{ needs.dispatch-workflows.outputs.pr_number }}
+          WORKFLOWS: ${{ needs.dispatch-workflows.outputs.workflows }}
+          PR_REF: ${{ github.event.client_payload.pr_ref || inputs.pr_ref }}
         run: |
-
           echo "source_repo=AppFlowy-Cloud-Premium" >> "$GITHUB_OUTPUT"
-          if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
-            echo "pr_number=${{ github.event.client_payload.pr_number }}" >> $GITHUB_OUTPUT
-            echo "workflows=${{ github.event.client_payload.workflows }}" >> $GITHUB_OUTPUT
-            echo "pr_ref=${{ github.event.client_payload.pr_ref }}" >> $GITHUB_OUTPUT
-          else
-            echo "pr_number=${{ github.event.inputs.pr_number }}" >> $GITHUB_OUTPUT
-            echo "workflows=${{ github.event.inputs.workflows }}" >> $GITHUB_OUTPUT
-            echo "pr_ref=${{ github.event.inputs.pr_ref }}" >> $GITHUB_OUTPUT
-          fi
-
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "workflows=$WORKFLOWS" >> "$GITHUB_OUTPUT"
+          echo "pr_ref=$PR_REF" >> "$GITHUB_OUTPUT"
           echo "timestamp=$(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> $GITHUB_OUTPUT
 
       - name: Generate workflow links
@@ -287,7 +273,6 @@ jobs:
           frontend_run_url="${{ needs.dispatch-workflows.outputs.frontend_run_url }}"
           e2e_run_url="${{ needs.dispatch-workflows.outputs.e2e_run_url }}"
           cloud_docker_run_url="${{ needs.dispatch-workflows.outputs.cloud_docker_run_url }}"
-          rustlint_run_url="${{ needs.dispatch-workflows.outputs.rustlint_run_url }}"
           integration_run_url="${{ needs.dispatch-workflows.outputs.integration_run_url }}"
           commercial_run_url="${{ needs.dispatch-workflows.outputs.commercial_run_url }}"
 
@@ -295,7 +280,6 @@ jobs:
           frontend_link=""
           e2e_link=""
           cloud_docker_link=""
-          rustlint_link=""
           integration_link=""
           commercial_link=""
 
@@ -331,14 +315,6 @@ jobs:
             fi
           fi
 
-          if [[ ",$workflows," == *",rustlint,"* ]]; then
-            if [ -n "$rustlint_run_url" ]; then
-              rustlint_link="- **Rust Lint (fmt & clippy)**: [$rustlint_run_url]($rustlint_run_url) (PR #${pr_number})"
-            else
-              rustlint_link="- **Rust Lint (fmt & clippy)**: [View Workflow](https://github.com/AppFlowy-IO/AppFlowy-CI/actions/workflows/cloud_rustlint_ci.yaml) (PR #${pr_number}) - Starting up..."
-            fi
-          fi
-
           if [[ ",$workflows," == *",integration,"* ]]; then
             if [ -n "$integration_run_url" ]; then
               integration_link="- **Integration Tests**: [$integration_run_url]($integration_run_url) (PR #${pr_number})"
@@ -359,7 +335,6 @@ jobs:
           echo "frontend_link=$frontend_link" >> $GITHUB_OUTPUT
           echo "e2e_link=$e2e_link" >> $GITHUB_OUTPUT
           echo "cloud_docker_link=$cloud_docker_link" >> $GITHUB_OUTPUT
-          echo "rustlint_link=$rustlint_link" >> $GITHUB_OUTPUT
           echo "integration_link=$integration_link" >> $GITHUB_OUTPUT
           echo "commercial_link=$commercial_link" >> $GITHUB_OUTPUT
 
@@ -383,7 +358,6 @@ jobs:
           ${{ steps.links.outputs.frontend_link }}
           ${{ steps.links.outputs.e2e_link }}
           ${{ steps.links.outputs.cloud_docker_link }}
-          ${{ steps.links.outputs.rustlint_link }}
           ${{ steps.links.outputs.integration_link }}
           ${{ steps.links.outputs.commercial_link }}
 
@@ -431,24 +405,20 @@ jobs:
           VALIDATION_SHA: ${{ needs.dispatch-workflows.outputs.validation_sha }}
         run: python3 -B .github/scripts/webhook_monitor.py
 
-      - name: Auto-approve PR if all tests pass
-        if: env.all_workflows_passed == 'true'
+      - name: Verify private lint and approve the tested PR revision
+        if: >-
+          env.all_workflows_passed == 'true' && github.event.client_payload.private_run_id &&
+          needs.dispatch-workflows.outputs.workflows == 'integration,commercial'
         env:
-          ADMIN_GITHUB_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.ADMIN_GITHUB_TOKEN }}
+          PRIVATE_RUN_ID: ${{ github.event.client_payload.private_run_id }}
+          EVENT_TYPE: ${{ needs.dispatch-workflows.outputs.event_type }}
+          VALIDATION_SHA: ${{ needs.dispatch-workflows.outputs.validation_sha }}
         run: |
-          echo "🎉 All CI tests passed! Auto-approving PR $PR_NUMBER..."
-
-          curl -X POST \
-            -H "Authorization: token $ADMIN_GITHUB_TOKEN" \
-            -H "Accept: application/vnd.github.v3+json" \
-            -H "Content-Type: application/json" \
-            "https://api.github.com/repos/$SOURCE_REPO/pulls/$PR_NUMBER/reviews" \
-            -d '{
-              "event": "APPROVE",
-              "body": "✅ **All CI tests passed!** PR '"$PR_NUMBER"' has been automatically approved and is ready for merge."
-            }'
-
-          echo "✅ PR $PR_NUMBER auto-approved successfully!"
+          python3 -B .github/scripts/webhook_monitor.py --verify-private-lint
+          gh api --method POST "repos/$SOURCE_REPO/pulls/$PR_NUMBER/reviews" \
+            -f event=APPROVE -f commit_id="$VALIDATION_SHA" \
+            -f body="Private Rust lint and both Cloud integration suites passed." --silent
 
       - name: Report observation timeout
         if: failure() && env.webhook_observation_timed_out == 'true'

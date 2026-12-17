@@ -18,7 +18,7 @@ CONCLUSIONS = {"success", "failure", "cancelled", "timed_out", "action_required"
                "skipped", "stale", "startup_failure"}
 
 
-def source_pr(source, number, event, ref, request=api):
+def source_pr(source, number, event, ref, request=api, *, pinned=False):
     if event not in {"pr_opened", "pr_sync"}:
         return "", ""
     if source not in {CLIENT_REPO, CLOUD_REPO} or not re.fullmatch(r"[1-9][0-9]*", number):
@@ -26,8 +26,10 @@ def source_pr(source, number, event, ref, request=api):
     pr = request("GET", f"repos/{source}/pulls/{number}")
     if is_merged(pr):
         return "merged", ""
-    if source == CLIENT_REPO and is_open_draft(pr):
+    if (source == CLIENT_REPO or pinned) and is_open_draft(pr):
         return "draft", ""
+    if pinned and (pr.get("state") != "open" or ref != pr["head"]["sha"]):
+        return "superseded", ""
     if source == CLOUD_REPO and pr.get("state") == "open" and ref:
         head = pr["head"]
         sha, branch = head["sha"], head["ref"]
@@ -38,6 +40,27 @@ def source_pr(source, number, event, ref, request=api):
         if ref in {sha, branch, f"refs/heads/{branch}", f"refs/pull/{number}/head"}:
             return "", sha
     return "", ""
+
+
+def verify_private_lint(number, revision, run_id, request=api):
+    """A successful public matrix alone cannot authorize a Cloud review."""
+    if not (re.fullmatch(r"[1-9][0-9]*", number) and re.fullmatch(r"[1-9][0-9]*", run_id)
+            and re.fullmatch(r"[0-9a-f]{40}", revision) and revision != "0" * 40):
+        raise ValueError("Missing private Cloud run or PR revision")
+    path = f"repos/{CLOUD_REPO}/actions/runs/{run_id}"
+    run = request("GET", path)
+    if (run.get("id") != int(run_id) or run.get("path") != ".github/workflows/trigger_public_ci.yml"
+            or run.get("event") != "pull_request" or run.get("head_sha") != revision
+            or run.get("status") != "completed" or run.get("conclusion") != "success"
+            or run.get("repository", {}).get("private") is not True):
+        raise ValueError("Cloud CI has not passed for this revision")
+    # A skipped job can still yield a successful workflow. Check the lint job itself.
+    jobs = request("GET", f"{path}/attempts/{run['run_attempt']}/jobs")["jobs"]
+    if [job.get("conclusion") for job in jobs if job["name"] == "Cloud Rust lint"] != ["success"]:
+        raise ValueError("Private Cloud lint did not pass")
+    reason, current = source_pr(CLOUD_REPO, number, "pr_sync", revision, request, pinned=True)
+    if reason or current != revision:
+        raise ValueError("The Cloud PR is no longer awaiting review at this revision")
 
 
 def matches_request(run, name, source, pr, event, parent, revision=""):
@@ -118,7 +141,10 @@ def observe_children(runs, source, pr, event, parent, *, revision="", request=ap
     while True:
         # A rerun keeps its ID. Recheck the latest attempt for every sibling together
         # before publishing a result, even if it finished hours ago.
-        verifying = len(completed) == len(runs)
+        # An unsuccessful child blocks approval even while its siblings continue
+        # testing. Recheck it immediately in case a retry has already started.
+        failed = {name for name, result in completed.items() if result != "success"}
+        verifying = len(completed) == len(runs) or bool(failed)
         targets = runs if verifying else [name for name in runs if name not in completed]
         delay = 60
         try:
@@ -142,6 +168,10 @@ def observe_children(runs, source, pr, event, parent, *, revision="", request=ap
                     raise ValueError(f"Missing or unknown status/conclusion for {name} run {run_id}")
             remaining()
             backoff_attempt = 0
+            if any(name in completed and completed[name] != "success" for name in failed):
+                return False
+            if any(result != "success" for result in completed.values()) and not verifying:
+                continue
             if len(completed) == len(runs):
                 if verifying:
                     return all(result == "success" for result in completed.values())
@@ -158,8 +188,13 @@ def observe_children(runs, source, pr, event, parent, *, revision="", request=ap
 
 def main():
     source, pr, event = os.environ["SOURCE_REPO"], os.environ["PR_NUMBER"], os.environ["EVENT_TYPE"]
+    private_run_id = os.environ.get("PRIVATE_RUN_ID", "")
+    if sys.argv[1:] == ["--verify-private-lint"]:
+        verify_private_lint(pr, os.environ["VALIDATION_SHA"], private_run_id)
+        return
     if sys.argv[1:] == ["--check-source-pr"]:
-        reason, sha = source_pr(source, pr, event, os.environ.get("PR_REF", ""))
+        reason, sha = source_pr(source, pr, event, os.environ.get("PR_REF", ""),
+                                pinned=bool(private_run_id))
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             skip = "true" if reason else "false"
             print(f"skip={skip}", file=output)

@@ -1074,13 +1074,16 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     check = steps[names.index("Check that Ollama answers over the tailnet")]
     point = steps[names.index("Point the AI at Ollama")]
     recover = steps[names.index("Check the Ollama chat slot")]
-    for step in (join, check, recover, point):
+    for step in (join, check, point):
       self.assertEqual(step["if"], "env.AI_ON_OLLAMA == 'true'")
+    self.assertEqual(recover["if"], "env.AI_ON_OLLAMA == 'true' && env.OLLAMA_EMBEDDINGS_ONLY != 'true'")
+    self.assertIn("warmup+=(--embedding-warmup-only)", point["run"])
+    self.assertIn('"${warmup[@]}"', point["run"])
     self.assertTrue(recover["continue-on-error"])
     self.assertIn("ci-tools/.github/scripts/ollama_chat_slot.py", recover["run"])
     release = steps[names.index("Check the Ollama chat slot before releasing the runner")]
     self.assertEqual(release["run"], recover["run"])
-    self.assertEqual(release["if"], "always() && env.AI_ON_OLLAMA == 'true' && steps.integration_ci_tools.outcome == 'success'")
+    self.assertEqual(release["if"], f"always() && {recover['if']} && steps.integration_ci_tools.outcome == 'success'")
     self.assertEqual(steps[names.index("Checkout CI tools")]["id"], "integration_ci_tools")
     self.assertTrue(join["uses"].startswith("tailscale/github-action@"))
     self.assertEqual(join["with"], {
@@ -1107,11 +1110,11 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     compose = steps[names.index("Run Docker-Compose")]
     self.assertIn('[ "$AI_ON_OLLAMA" = "true" ]', compose["run"])
 
-    def decide_with(base_url, client_id, secret, has_script):
+    def decide_with(base_url, client_id, secret, has_script, content=""):
       with tempfile.TemporaryDirectory() as directory:
         if has_script:
           Path(directory, "script/ci").mkdir(parents=True)
-          Path(directory, "script/ci/configure_ollama_ai.py").write_text("")
+          Path(directory, "script/ci/configure_ollama_ai.py").write_text(content)
         output = Path(directory, "github-output")
         configured = render_expression(decide["env"]["CONFIGURED"], {
           "vars": {"CI_OLLAMA_BASE_URL": base_url},
@@ -1127,6 +1130,8 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
 
     url = "http://100.64.0.7:11434/v1"
     self.assertEqual(decide_with(url, "id", "secret", True)[0], "enabled=true")
+    self.assertEqual(decide_with(url, "id", "secret", True, "--embedding-warmup-only")[0],
+                     "separate_embeddings=true\nenabled=true")
     unconfigured, output = decide_with("", "id", "secret", True)
     self.assertEqual(unconfigured, "enabled=false")
     self.assertIn("::warning::", output)
@@ -1220,6 +1225,27 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
             self.assertEqual(independent_groups.setdefault(group, owner), owner)
     self.assertEqual(len(ollama_groups), 1)
     self.assertTrue(ollama_groups.isdisjoint(independent_groups))
+
+  def test_embedding_only_suites_share_a_queue_separate_from_chat_on_capable_sources(self):
+    groups = {}
+    for lane in self.lanes:
+      if not lane.get("ollama"):
+        continue
+      for run in (1, 2):
+        context = {
+          "matrix": lane, "github": {"run_id": run, "run_attempt": 1},
+          "needs": {"image_source": {"outputs": {
+            "ollama_available": "true", "separate_embeddings": "true",
+          }}},
+        }
+        group = render_expression(self.job["concurrency"]["group"], context)
+        groups.setdefault(group, set()).add(lane["test_service"])
+        mode = render_expression(self.job["env"]["OLLAMA_EMBEDDINGS_ONLY"], context)
+        self.assertEqual(mode, "true" if group.endswith("-embeddings") else "false")
+    self.assertEqual(groups, {
+      "cloud-integration-ollama-embeddings": {"appflowy_cloud_core", "appflowy_cloud_collab"},
+      "cloud-integration-ollama": {"appflowy_cloud_api", "appflowy_cloud_ai_service", "appflowy_cloud_search"},
+    })
 
   def test_ollama_lanes_that_grade_no_answers_do_not_rerun_failed_tests(self):
     # The collab lane only embeds with Ollama, so a flaky test fails it as on hosted providers.
@@ -1400,6 +1426,7 @@ class PublishedGatewayWorkflowTests(unittest.TestCase):
         private = Path(directory, "private-dependencies")
         private.mkdir()
         (private / "published-images.json").write_text(lock)
+        Path(directory, "ci-tools").symlink_to(REPO, target_is_directory=True)
         mocks = """
           sudo() { :; }
           docker() {
@@ -1408,6 +1435,7 @@ class PublishedGatewayWorkflowTests(unittest.TestCase):
               [[ "$(cat "$RUNNER_TEMP/private-dependencies/published-images.json")" == "$PUBLISHED_IMAGES" ]] || return 81
               touch "$RUNNER_TEMP/started"
               echo "$PUBLISHED_IMAGES" >&2
+              echo "no space left on device" >&2
               return "$PULL_EXIT"
             fi
           }
@@ -1418,6 +1446,9 @@ class PublishedGatewayWorkflowTests(unittest.TestCase):
                                      "PULL_EXIT": str(status), "AI_ON_OLLAMA": "false"})
         self.assertTrue(Path(directory, "started").is_file())
         self.assertNotIn(lock, result.stdout + result.stderr)
+        self.assertNotIn("no space left on device", result.stdout + result.stderr)
+        self.assertEqual("insufficient disk space" in result.stdout, status != 0)
+        self.assertFalse(list(Path(directory).glob("compose.*")))
         self.assertEqual(result.returncode, status, result.stderr)
 
 

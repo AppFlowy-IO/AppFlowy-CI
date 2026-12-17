@@ -89,6 +89,15 @@ class OllamaChatSlotTests(unittest.TestCase):
                   patch.object(self.slot, "check_and_report", marker.touch)):
                 self.assertEqual(guard.run_tests(self.slot, ["bash", str(script)]), 23)
 
+    def test_embedding_only_lane_runs_without_any_chat_probe_or_monitor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory, "tests.sh")
+            script.write_text("exit 23\n")
+            result = subprocess.run([sys.executable, "-IB", guard.__file__, str(script)],
+                                    env={"PATH": os.environ["PATH"], "AI_ON_OLLAMA": "true",
+                                         "OLLAMA_EMBEDDINGS_ONLY": "true"})
+            self.assertEqual(result.returncode, 23)
+
     def test_provider_key_lane_runs_bash_without_ollama_configuration(self):
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory, "tests.sh")

@@ -2,8 +2,11 @@
 
 import ast
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -17,7 +20,7 @@ SOURCE_WORKFLOWS = {
     "mobile_ci.yml": DESKTOP_REPO,
     **dict.fromkeys(("cloud_backend_ci.yaml", "cloud_frontend_ci.yaml",
                      "cloud_docker_ci.yaml", "cloud_e2e_ci.yaml",
-                     "cloud_rustlint_ci.yaml", "cloud_integration_ci.yaml",
+                     "cloud_integration_ci.yaml",
                      "cloud_commercial_integration_ci.yaml", "cloud_test_execution_audit.yaml"), CLOUD_REPO),
 }
 
@@ -173,6 +176,27 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
         self.assertNotIn("private-repo-", str(receiver))
         self.assertNotIn("AppFlowy-Premium", str(receiver))
 
+    def test_legacy_senders_cannot_dispatch_lint_or_wait_for_it(self):
+        self.assertNotIn("cloud_rustlint_ci.yaml", self.workflows)
+        for name, workflow in self.workflows.items():
+            if name.startswith("cloud_"):
+                self.assertNotRegex(str(workflow), r"cargo (fmt|clippy)\b|\bcat \.env\b")
+        receiver = self.workflows["webhook_receiver.yaml"]
+        self.assertNotIn("cloud-premium-rustlint-ci", str(receiver))
+        parser = next(step for step in receiver["jobs"]["dispatch-workflows"]["steps"]
+                      if step.get("id") == "parse")
+        for suites in ("rustlint,integration,commercial", "integration,commercial", "rustlint", "unknown"):
+            with self.subTest(suites=suites), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "output"
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", parser["run"]],
+                                        env={**os.environ, "WORKFLOWS": suites, "GITHUB_OUTPUT": str(output)})
+                if suites.endswith("commercial"):
+                    self.assertEqual(result.returncode, 0)
+                    self.assertIn("workflows=integration,commercial", output.read_text().splitlines())
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(output.exists())
+
     def test_integration_title_retains_the_exact_parent_attempt(self):
         title = self.assert_identity("cloud_integration_ci.yaml", CLOUD_REPO, 41, payload={
             "event_type": "pr_sync", "pr_number": "41",
@@ -185,9 +209,9 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
         receiver = self.workflows["webhook_receiver.yaml"]["jobs"]["dispatch-workflows"]
         parser = next(step for step in receiver["steps"] if step.get("id") == "parse")
         self.assertIn("steps.source_pr.outputs.validation_sha ||", parser["env"]["PR_REF"])
-        names = ("backend", "frontend", "e2e", "cloud_docker", "rustlint", "integration", "commercial")
+        names = ("backend", "frontend", "e2e", "cloud_docker", "integration", "commercial")
         paths = ("cloud_backend_ci.yaml", "cloud_frontend_ci.yaml", "cloud_e2e_ci.yaml",
-                 "cloud_docker_ci.yaml", "cloud_rustlint_ci.yaml", "cloud_integration_ci.yaml",
+                 "cloud_docker_ci.yaml", "cloud_integration_ci.yaml",
                  "cloud_commercial_integration_ci.yaml")
         for name, workflow in zip(names, paths):
             trigger = next(step for step in receiver["steps"] if f'"workflow_type": "{name}"'
