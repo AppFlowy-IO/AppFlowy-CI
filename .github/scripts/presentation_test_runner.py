@@ -145,6 +145,18 @@ def policy_for_source(package, binaries):
                                   if name not in update.get("remove_database", [])]
             policy["database"].extend(update.get("database", []))
             policy["external"].extend(update.get("external", []))
+    # A private package may require additional exact database tests. It cannot
+    # weaken the shared baseline or exempt any discovered test from execution.
+    if binaries:
+        extra = binaries[0].cwd / "ci/presentation_database_tests.txt"
+        if extra.is_file():
+            names = extra.read_text(encoding="utf-8").splitlines()
+            known = {name for group in ("database", "media", "acceptance", "external")
+                     for name in policy[group]}
+            if (not names or len(set(names)) != len(names) or known.intersection(names)
+                    or not all(re.fullmatch(r"\w+(?:::\w+)+", name) for name in names)):
+                raise RuntimeError("Invalid additional presentation database inventory")
+            policy["database"].extend(names)
     return policy
 
 

@@ -165,6 +165,23 @@ class CoverageGuardsTest(unittest.TestCase):
                     runner.require_tests("retired map pointer", set(current["database"]) - {name},
                                          len(current["database"]), required=current["database"])
 
+    def test_private_package_can_add_required_database_tests_only(self):
+        package = "appflowy-cloud-ai"
+        with tempfile.TemporaryDirectory() as directory:
+            owner = Path(directory)
+            binaries = [runner.Binary(owner / "libtest", owner)]
+            baseline = runner.policy_for_source(package, binaries)
+            inventory = owner / "ci/presentation_database_tests.txt"
+            inventory.parent.mkdir()
+            name = "suite::fixture::extra"
+            inventory.write_text(name + "\n")
+            policy = runner.policy_for_source(package, binaries)
+            self.assertEqual(policy, {**baseline, "database": [*baseline["database"], name]})
+            for invalid in ("", "--ignored", "a::b\na::b", baseline["database"][0]):
+                inventory.write_text(invalid)
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(RuntimeError, "inventory"):
+                    runner.policy_for_source(package, binaries)
+
     def test_content_markers_reject_package_binaries_from_inconsistent_sources(self):
         with tempfile.TemporaryDirectory() as directory:
             binaries = []
@@ -524,8 +541,9 @@ class PresentationWorkflowTest(unittest.TestCase):
     def test_ai_instruction_contracts_have_owned_bounded_redis_and_explicit_loopback_dsn(self):
         job = WORKFLOW["jobs"]["presentation-contracts"]
         redis = job["services"]["redis"]
+        hosted = "needs.verify_test_module_coverage.outputs.private_packages != 'true'"
         self.assertEqual(redis["image"],
-                         "${{ matrix.package == 'appflowy-ai' && 'redis:7-alpine' || '' }}")
+                         "${{ " + hosted + " && matrix.package == 'appflowy-ai' && 'redis:7-alpine' || '' }}")
         self.assertEqual(redis["ports"], ["6379/tcp"])
         for option in ("--memory 256m", "--memory-swap 256m", '--health-cmd "redis-cli ping"',
                        "--health-interval 2s", "--health-timeout 2s", "--health-retries 20"):
@@ -538,7 +556,7 @@ class PresentationWorkflowTest(unittest.TestCase):
         execute = next(i for i, step in enumerate(steps)
                        if step.get("name") == "Run ordinary and explicitly owned ignored package contracts")
         self.assertLess(setup, execute)
-        self.assertEqual(steps[setup]["if"], "matrix.package == 'appflowy-ai'")
+        self.assertEqual(steps[setup]["if"], hosted + " && matrix.package == 'appflowy-ai'")
         self.assertEqual(steps[setup]["env"]["TEST_REDIS_URL"],
                          "${{ format('redis://127.0.0.1:{0}', job.services.redis.ports['6379']) }}")
         self.assertIn('redis-cli -u "$TEST_REDIS_URL" CONFIG SET maxmemory 134217728 '
