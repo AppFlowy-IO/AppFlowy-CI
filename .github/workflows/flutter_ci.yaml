@@ -9,7 +9,7 @@ on:
         type: string
         required: true
       self_hosted_unit:
-        description: Run Flutter unit shard 1 on the private Linux runner for a trusted Desktop branch
+        description: Run Flutter unit shard 1 on the private Linux runner for a trusted Desktop revision
         type: boolean
         required: false
         default: false
@@ -597,9 +597,14 @@ jobs:
     runs-on: >-
       ${{ inputs.self_hosted_unit && matrix.shard == 1 && github.run_attempt == '1' &&
       !inputs.cloud_source_sha && !inputs.cloud_image_run_id && !inputs.timeline_cloud_image &&
-      !inputs.automation_editor_only && !inputs.require_workspace_webhook_policy && inputs.pr_ref == github.sha &&
+      !inputs.automation_editor_only && !inputs.require_workspace_webhook_policy &&
+      ((inputs.pr_ref == github.sha &&
       ((github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected) ||
-      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch')) &&
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch'))) ||
+      (github.event_name == 'pull_request' && github.event.pull_request.state == 'open' &&
+      github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.author_association == 'MEMBER' && github.actor == github.event.pull_request.user.login &&
+      inputs.pr_ref == github.event.pull_request.head.sha)) &&
       'desktop-flutter-linux-x64' || matrix.os }}
     timeout-minutes: 60
 
