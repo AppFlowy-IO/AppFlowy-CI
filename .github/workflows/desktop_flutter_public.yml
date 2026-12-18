@@ -115,7 +115,9 @@ jobs:
           channel: stable
           cache: false
 
+      # The generated fixture only loads two small, self-contained libraries.
       - name: Install Linux dependencies
+        if: github.ref_type == 'tag'
         timeout-minutes: 12
         working-directory: .
         run: |

@@ -103,6 +103,7 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         return run.returncode
 
     def test_only_synthetic_dependencies_can_resolve_without_a_lockfile(self):
+        self.assertEqual(STEPS["Install Linux dependencies"]["if"], "github.ref_type == 'tag'")
         for ref in (SMOKE, FULL, SYNTHETIC):
             self.assertEqual(self.step("Resolve Flutter dependencies", tag=ref), 0)
             args = (self.root / "args").read_text().split("\0")[:-1]
