@@ -352,8 +352,7 @@ independent groups. [GitHub Actions concurrency](https://docs.github.com/en/acti
 | --- | --- |
 | Core APIs and utilities | Root unit tests, files/Yrs, Redis/server-info, cache, folders, MCP, mentions and notifications |
 | Workspace management | Workspace lifecycle, membership, invitations and workspace APIs |
-| Permissions and spaces | Private-space migration, space ACLs, permission enforcement and sharing |
-| Permissions and spaces 2 | Structured-space lifecycle, custom/PRD spaces, group permissions and supporting access suites |
+| Permissions and spaces | Space migration, lifecycle, custom/PRD spaces, ACLs, group permissions, enforcement and sharing on one stack |
 | Import and publishing | Document/Notion imports, page views and publishing |
 | Databases | Database tests and automation user cases, excluding the index test |
 | Realtime collaboration | Collab integration tests |

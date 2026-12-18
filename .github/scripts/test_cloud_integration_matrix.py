@@ -844,20 +844,15 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     for name in ("Download the shared member test archive", "Restore the shared member test binaries"):
       self.assertEqual(steps[name]["if"], "env.CLOUD_MEMBER_PREBUILT == 'true'")
 
-  def test_permission_and_space_suites_are_partitioned_without_drops(self):
-    lanes = [
-      lane for lane in self.lanes
-      if lane["test_service"] in {
-        "appflowy_cloud_workspace_permissions",
-        "appflowy_cloud_workspace_permissions_2",
-      }
-    ]
-    self.assertEqual(
-      {lane["topic"] for lane in lanes},
-      {"Permissions and spaces", "Permissions and spaces 2"},
-    )
-    modules = " ".join(lane.get("test_modules", "") for lane in lanes).split()
+  def test_permission_and_space_suites_share_one_stack_without_drops(self):
+    lane, = [lane for lane in self.lanes
+             if lane["test_service"].startswith("appflowy_cloud_workspace_permissions")]
+    self.assertEqual(lane["topic"], "Permissions and spaces")
+    self.assertEqual(lane["timeout_minutes"], 90)
+    self.assertEqual(lane.get("test_timeout_minutes", 50), 50)
+    modules = lane["test_modules"].split()
     self.assertEqual(len(modules), len(set(modules)))
+    self.assertGreaterEqual(len(modules), 18)
     self.assertIn("workspace::permissions::realtime_enforcement_test", modules)
     self.assertIn("workspace::permissions::share_management", modules)
     self.assertIn("workspace::permissions::page_access", modules)
