@@ -9,7 +9,7 @@ on:
         type: string
         required: true
       self_hosted:
-        description: Use the private Linux runner for a trusted Desktop branch
+        description: Use the private Linux runner for a trusted Desktop revision
         type: boolean
         required: false
         default: false
@@ -55,13 +55,31 @@ jobs:
     if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private
     name: Lint
     # Re-running a failed or cancelled job always uses a fresh hosted runner.
+    # PRs check out the head commit. github.sha identifies the synthetic merge.
+    # The private caller authorizes the PR author and pusher by account ID.
     runs-on: &desktop_rust_runner >-
       ${{ inputs.self_hosted && github.run_attempt == '1' &&
-      !inputs.cloud_source_sha && !inputs.cloud_image_run_id && inputs.pr_ref == github.sha &&
+      !inputs.cloud_source_sha && !inputs.cloud_image_run_id &&
+      ((inputs.pr_ref == github.sha &&
       ((github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected) ||
-      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch')) &&
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch'))) ||
+      (github.event_name == 'pull_request' &&
+      (github.event.action == 'opened' || github.event.action == 'synchronize' ||
+      github.event.action == 'reopened' || github.event.action == 'ready_for_review') &&
+      github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository &&
+      inputs.pr_ref && inputs.pr_ref == github.event.pull_request.head.sha)) &&
       'desktop-rust-linux-x64' || 'ubuntu-latest' }}
     steps:
+      - &restore_full_checkout
+        name: Restore full checkout after a sparse job
+        if: runner.environment == 'self-hosted'
+        # checkout v4 disables sparse mode in config.worktree, then stops
+        # reading that file. Clear the leftover flag in this CI checkout only.
+        run: |
+          if [[ -d .git && ! -L .git ]] && git config --local --get core.sparseCheckout >/dev/null; then
+            git config --local --unset-all core.sparseCheckout
+          fi
+
       - name: Checkout private repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -180,6 +198,7 @@ jobs:
           sudo rm -rf "$AGENT_TOOLSDIRECTORY"
           sudo docker image prune --all --force
 
+      - *restore_full_checkout
       - name: Checkout private repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
