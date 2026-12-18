@@ -52,6 +52,8 @@ env:
   CARGO_NET_GIT_FETCH_WITH_CLI: true
   # Disable incremental compilation in CI (faster clean builds)
   CARGO_INCREMENTAL: "0"
+  # Only a push compiling its own main revision can warm the caller's shared caches.
+  CLOUD_CACHE_WRITE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.pr_ref == github.sha }}
   # Native contracts share runner disk with the full Docker stack.
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
@@ -135,6 +137,8 @@ jobs:
     # The outage shard runs the Cloud binary copied from its Ubuntu 24.04 image.
     runs-on: ${{ format('af-cloud-test-{0}-{1}', github.run_id, github.run_attempt) }}
     needs: setup
+    env:
+      RUSTC_WRAPPER: ""
     # The commercial shard compiles its presentation contracts and its suite on the runner.
     # From a cold Cargo cache that took 56 minutes, so it gets the outage shard's bound.
     timeout-minutes: ${{ matrix.test_service == 'appflowy_cloud_whitelist' && 60 || 90 }}
@@ -174,42 +178,22 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
-      - name: Setup sccache
-        id: sccache
-        uses: mozilla-actions/sccache-action@v0.0.6
-        continue-on-error: true
-
-      - name: Configure sccache
-        id: sccache-config
-        if: steps.sccache.outcome == 'success'
-        run: |
-          # Unset RUSTC_WRAPPER first (sccache-action sets it automatically)
-          echo "RUSTC_WRAPPER=" >> $GITHUB_ENV
-          # Stop any existing sccache server
-          sccache --stop-server 2>/dev/null || true
-          # Test if sccache can actually connect to GitHub cache
-          export SCCACHE_GHA_ENABLED=true
-          export RUSTC_WRAPPER=
-          if timeout 10 sccache --start-server 2>&1; then
-            if timeout 5 sccache --show-stats 2>&1; then
-              echo "SCCACHE_GHA_ENABLED=true" >> $GITHUB_ENV
-              echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
-              echo "sccache_enabled=true" >> $GITHUB_OUTPUT
-              echo "✓ sccache is available and configured"
-            else
-              sccache --stop-server 2>/dev/null || true
-              echo "sccache_enabled=false" >> $GITHUB_OUTPUT
-              echo "⚠ sccache stats failed, proceeding without it"
-            fi
-          else
-            echo "sccache_enabled=false" >> $GITHUB_OUTPUT
-            echo "⚠ sccache server startup failed, proceeding without it"
-          fi
-
-      - uses: Swatinem/rust-cache@v2
+      # Preserve registry downloads. The compiler cache owns reusable build outputs.
+      - name: Restore Cargo dependencies
+        id: cargo_cache
+        uses: Swatinem/rust-cache@v2
         with:
           workspaces: "."
-          shared-key: cloud-commercial-${{ matrix.test_service }}
+          shared-key: cloud-deps-commercial-${{ matrix.test_service }}
+          save-if: ${{ env.CLOUD_CACHE_WRITE == 'true' }}
+          cache-targets: false
+          cache-bin: false
+          cache-all-crates: false
+      - name: Configure sccache
+        id: sccache_config
+        uses: ./ci-tools/.github/actions/cloud-compiler-cache
+        timeout-minutes: 2
+        continue-on-error: true
 
       - name: Download private images for this shard
         uses: actions/download-artifact@v4
@@ -447,9 +431,15 @@ jobs:
 
           echo "✓ Server info test passed: self_hosted is true"
 
-      - name: Show sccache stats
-        if: always() && steps.sccache-config.outputs.sccache_enabled == 'true'
-        run: sccache --show-stats || true
+      - name: Report Rust cache usage
+        if: ${{ !cancelled() && steps.sccache_config.outcome != 'skipped' }}
+        continue-on-error: true
+        env:
+          CACHE_GROUP: commercial-${{ matrix.test_service }}
+          CACHE_WRITER: ${{ env.CLOUD_CACHE_WRITE == 'true' }}
+          CARGO_CACHE_HIT: ${{ steps.cargo_cache.outputs.cache-hit || 'false' }}
+          CACHE_BACKEND: ${{ steps.sccache_config.outputs.backend || 'disabled' }}
+        run: python3 -IB ci-tools/.github/scripts/cloud_cache_stats.py
 
       - name: Report commercial container status
         if: failure() && matrix.test_service != 'appflowy_cloud_license_outage'

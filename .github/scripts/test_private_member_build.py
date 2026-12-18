@@ -126,7 +126,7 @@ class PrivateMemberBuildTest(unittest.TestCase):
         toolchain = next(s for s in job["steps"] if s.get("uses", "").startswith("dtolnay/rust-toolchain"))
         self.assertIn("env.CLOUD_MEMBER_PREBUILT == 'true'", toolchain["if"])
         self.assertIn("needs.image_source.outputs.rust_toolchain", toolchain["with"]["toolchain"])
-        for step_id in ("cargo_cache", "sccache", "sccache_config"):
+        for step_id in ("cargo_cache", "sccache_config"):
             step = next(s for s in job["steps"] if s.get("id") == step_id)
             self.assertEqual(step["if"], "env.CLOUD_COMPILE_TESTS == 'true'")
         download = next(s for s in job["steps"] if "private_member_build.py download" in s.get("run", ""))

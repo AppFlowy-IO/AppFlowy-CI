@@ -122,17 +122,27 @@ class DirectContractTests(unittest.TestCase):
         job = workflow["jobs"]["presentation-contracts"]
         self.assertEqual(workflow["jobs"]["verify_test_module_coverage"]["outputs"]["private_packages"],
                          "${{ steps.guest.outputs.packages }}")
+        probe = next(step for step in workflow["jobs"]["verify_test_module_coverage"]["steps"]
+                     if step.get("id") == "guest")
+        self.assertIn('"run_presentation_packages.sh"', probe["run"])
         for flag in ("true", "false", ""):
-            for package in job["strategy"]["matrix"]["package"]:
+            context = event_context(workflow)
+            context["needs"] = {"verify_test_module_coverage": {"outputs": {"private_packages": flag}}}
+            packages = evaluate_expression(job["strategy"]["matrix"]["package"].strip()[3:-2], context)
+            self.assertEqual(packages, ["all"] if flag == "true" else
+                             ["appflowy-cloud-ai", "appflowy-presentation", "appflowy-ai", "gotrue"])
+            for package in packages:
                 with self.subTest(flag=flag, package=package):
-                    context = event_context(workflow)
                     context["matrix"] = {"package": package}
-                    context["needs"] = {"verify_test_module_coverage": {"outputs": {"private_packages": flag}}}
                     def evaluate(field):
                         return evaluate_expression(field.strip()[3:-2], context)
                     private = flag == "true"
-                    expected = ["self-hosted", "Linux", "X64", "appflowy-docker-amd64"] if private else ["af-cloud-test-900-2"]
+                    expected = (["self-hosted", "Linux", "ARM64", "appflowy-docker", "appflowy-docker-host"]
+                                if private else ["af-cloud-test-900-2"])
                     self.assertEqual(evaluate(job["runs-on"]), expected)
+                    install = next(step for step in job["steps"]
+                                   if step.get("name") == "Install presentation test prerequisites")
+                    self.assertEqual(evaluate_expression(install["if"], context), not private)
                     self.assertEqual(job["strategy"]["max-parallel"], 2)
                     self.assertEqual(evaluate(job["services"]["postgres"]["image"]),
                                      "" if private else "pgvector/pgvector:pg16")

@@ -249,8 +249,8 @@ exists; older Cloud revisions remain supported, while present fixture failures f
 AI service lane reads the fixture's opaque source URL and passes it to the strict citation assertions, so
 an answer containing a guessed public URL cannot stand in for a successful tool response.
 
-Presentation contracts have separate package builds and an explicit ignored-test inventory, with
-owned PostgreSQL and installed media tools. The root `presentation_acceptance` target belongs to
+On a private ARM64 guest, one presentation job shares a Cargo target across four separate
+package builds. Each gets a fresh PostgreSQL instance and an explicit ignored-test inventory. The root `presentation_acceptance` target belongs to
 the required native/Gateway acceptance job rather than the generic standalone wildcard. That job
 uses a published Service commit by default and rejects invalid overrides or missing prerequisites;
 ordinary package tests do not establish hosted Gateway or Billing coverage.
@@ -352,8 +352,7 @@ independent groups. [GitHub Actions concurrency](https://docs.github.com/en/acti
 | --- | --- |
 | Core APIs and utilities | Root unit tests, files/Yrs, Redis/server-info, cache, folders, MCP, mentions and notifications |
 | Workspace management | Workspace lifecycle, membership, invitations and workspace APIs |
-| Permissions and spaces | Private-space migration, space ACLs, permission enforcement and sharing |
-| Permissions and spaces 2 | Structured-space lifecycle, custom/PRD spaces, group permissions and supporting access suites |
+| Permissions and spaces | Space migration, lifecycle, custom/PRD spaces, ACLs, group permissions, enforcement and sharing on one stack |
 | Import and publishing | Document/Notion imports, page views and publishing |
 | Databases | Database tests and automation user cases, excluding the index test |
 | Realtime collaboration | Collab integration tests |
@@ -417,28 +416,27 @@ October 2026) outnumbered what the slot could clear (6–10), so the public wait
 5 h 45 min, failed the integration result, and left its private request queued.
 Backup qualification has its own schedule and evidence in Cloud.
 
-Cloud runs cache recovery, permission shards and presentation acceptance inside disposable
+Cloud runs cache recovery, permission contracts and presentation acceptance inside disposable
 guests on its private runners. The matrix jobs check out the trusted private runner action
 from the default branch. The jobs run directly, so no hosted runner polls for completion.
-Two shared concurrency groups limit ARM guest work across runs. Published presentation images use one AMD64 guest at
-a time. The standard and commercial matrices use the private caller's one-use test guests.
+Two shared queues cover cache, permission and source-based acceptance checks. The grouped
+package checks can use a third ARM64 guest. Acceptance with published images uses one AMD64
+guest at a time. The standard and commercial matrices use the private caller's one-use test guests.
 
 Set `APPFLOWY_PRIVATE_CONTRACTS=disabled` in the private caller to use the one-use guests
 during native runner maintenance. This path also runs if the default branch predates
 the guest action. **Cache and snapshot recovery** and **Permission contracts** compile
 on all available guest cores. These jobs and the presentation jobs leave
 `CARGO_BUILD_JOBS` unset. Older Cloud refs use one **Cache, snapshot and permission contracts (all)**
-job. Each phase retains its own Cargo dependency snapshot, preserving the source runner's separate
-package feature graphs and existing test selections. The cache action can save completed dependency
-builds after an ordinary test failure, so a failed contract does not automatically discard that
-compilation work. It does not guarantee a save after cancellation, an abrupt timeout or runner loss,
-and no wall-clock speedup has been measured for this change.
+job. Each phase keeps a distinct Cargo dependency snapshot and its original feature selection.
+Only a push building its exact `main` revision can save snapshots. An eligible writer can
+retain completed dependency builds after an ordinary contract failure.
 
 A Cloud ref can split the permission phase into owner shards (manifest schema 2, below). CI then
 runs **Permission contracts (1/N)** to **(N/N)** in place of one **Permission contracts** job. Each
 shard builds and runs only the owner packages the source assigns to it, with their own feature
 graphs, and receives its shard as `APPFLOWY_PERMISSION_OWNER_SHARD`. All shards restore the
-permission phase's one Cargo snapshot, and only the first shard saves it, so sharding does not
+permission phase's one Cargo snapshot, and only the first shard can save it, so sharding does not
 multiply cache storage; the other shards still compile the dependencies that snapshot lacks.
 
 These phase caches keep the action's dependency-only cleanup: workspace crates and incremental
@@ -449,20 +447,22 @@ Dependency snapshots still consume GitHub cache storage and runner disk during r
 the private build host does not clean these hosted-runner caches; review Actions cache usage
 separately and retain useful dependency snapshots when reclaiming disk space.
 
-The four package lanes use Cargo dependency snapshots and `sccache` with GitHub's cache v2 API.
-Each owns a snapshot and is its only writer.
+The standard and commercial integration jobs use the same
+[compiler cache action](.github/actions/cloud-compiler-cache/action.yml). Prebuilt-only
+standard jobs skip it. A seeded private test guest uses its disposable local disk.
+Other guests use the private caller's GitHub cache v2 with sccache 0.20.1. The fallback
+is read-only except on a push building the exact `main` revision. Setup retries once
+and lets Cargo compile normally if caching is unavailable.
+
 Cloud compilation uses Cargo's locked protobuf compiler when both protobuf-generating
 crates provide it. For older sources CI checks an installed `protoc` and installs
 the Ubuntu package when needed.
-Snapshots exclude installed Cargo tools and crates outside the workspace dependency graph. The
-workflow disables dev/test debug symbols and does not persist the root compiler's `target/`
-snapshot; `sccache` retains reusable compiler outputs instead. Keep the pinned Rust toolchain and
-`CARGO_INCREMENTAL=0`; compiler caching requires incremental builds off.
-The workflow pins the sccache action and binary, retries startup once, and falls back to ordinary
-compilation if compiler-cache setup fails. Each GitHub compiling job's summary shows the Cargo cache hit,
-writer role, and compiler cache hits/misses. GitHub cache storage is shared with other workflows;
-check repository Actions cache usage if snapshots are repeatedly evicted. A new cache group or
-dependency/toolchain change needs a successful writer run before later runs can reuse its snapshot.
+The integration matrices exclude `target/` and installed binaries from Cargo snapshots to
+avoid uploading compiler outputs twice. Keep the pinned toolchain and `CARGO_INCREMENTAL=0`.
+**Rust build cache** in the job summary reports the selected backend, Cargo snapshot hit
+and writer role, compiler hits and misses, errors and cumulative compiler time. Parallel
+compilations overlap, so compare job durations separately. An idle server reporting zero
+requests has no measurable hit rate.
 
 Commercial integration jobs also disable dev/test debug symbols. After loading and tagging each
 downloaded Docker image, they remove that image's compressed archive before compiling the native

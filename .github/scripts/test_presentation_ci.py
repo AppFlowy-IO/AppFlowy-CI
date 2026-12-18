@@ -15,6 +15,7 @@ import presentation_acceptance_runner as acceptance
 import presentation_gateway_protocol as protocol
 import presentation_test_runner as runner
 import cloud_test_binaries as archive
+from test_pr_cleanup_workflows import evaluate_expression, event_context
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -531,6 +532,7 @@ class PresentationWorkflowTest(unittest.TestCase):
                 script = tools["with"]["path"] + '/.github/scripts/configure_flutter_apt.py" --network-only'
                 self.assertLess(install["run"].index(script), install["run"].index("apt-get update"))
                 self.assertLess(install["run"].index("apt-get update"), install["run"].index("apt-get install"))
+                self.assertIn("apt-get install -o DPkg::Lock::Timeout=180 -y", install["run"])
                 self.assertGreater(install["timeout-minutes"], 0)
                 limit = WORKFLOW["jobs"][name]["timeout-minutes"]
                 if name == "presentation-acceptance":
@@ -570,7 +572,10 @@ class PresentationWorkflowTest(unittest.TestCase):
         job = WORKFLOW["jobs"]["presentation-contracts"]
         self.assertEqual(set(job["needs"]), {"image_source", "verify_test_module_coverage"})
         self.assertIn("needs.verify_test_module_coverage.outputs.presentation_available == 'true'", job["if"])
-        self.assertEqual(set(job["strategy"]["matrix"]["package"]), set(runner.POLICIES))
+        context = event_context(WORKFLOW)
+        context["needs"] = {"verify_test_module_coverage": {"outputs": {"private_packages": "false"}}}
+        packages = evaluate_expression(job["strategy"]["matrix"]["package"].strip()[3:-2], context)
+        self.assertCountEqual(packages, runner.POLICIES)
         self.assertFalse(job["strategy"]["fail-fast"])
         self.assertIn("presentation-contracts", WORKFLOW["jobs"]["results"]["needs"])
         self.assertEqual(job["services"]["postgres"]["ports"], ["5432:5432"])
@@ -582,7 +587,7 @@ class PresentationWorkflowTest(unittest.TestCase):
         self.assertEqual(checkout["with"]["ref"], "${{ needs.image_source.outputs.sha }}")
         cache = next(step for step in WORKFLOW["jobs"]["test"]["steps"]
                      if step.get("id") == "cargo_cache")
-        self.assertEqual(cache["with"]["cache-targets"], "${{ env.CLOUD_CACHE_GROUP != 'root' }}")
+        self.assertIs(cache["with"]["cache-targets"], False)
 
     def test_standalone_loop_routes_presentation_to_the_required_owner(self):
         job = WORKFLOW["jobs"]["test"]
