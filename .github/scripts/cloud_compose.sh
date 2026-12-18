@@ -5,8 +5,11 @@ run_cloud_compose() (
   log=$(mktemp "${RUNNER_TEMP:?}/compose.XXXXXXXX") || exit 1
   trap 'rm -f "$log"' EXIT
   local -a services=()
+  if [[ -f "$RUNNER_TEMP/hub-fixtures.json" ]]; then
+    services+=(-f "$RUNNER_TEMP/hub-fixtures.json")
+  fi
   if [[ -n "${CLOUD_SERVICE_DIGEST:-}" ]]; then
-    services=(-f "$RUNNER_TEMP/native-services.json")
+    services+=(-f "$RUNNER_TEMP/native-services.json")
   fi
   if docker compose -f docker-compose-ci.yml -f "$RUNNER_TEMP/private-dependencies/published-images.json" "${services[@]}" "$@" >"$log" 2>&1; then
     exit 0

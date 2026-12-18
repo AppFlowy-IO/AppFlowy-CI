@@ -139,6 +139,54 @@ class PublishedImageTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             images.references(lock(pinned), ["missing"])
 
+    def test_compose_fixtures_cannot_redirect_credentials_or_replace_locked_services(self):
+        services = {name: {"image": image} for name, image in {
+            "a": "redis", "b": "docker.io/library/postgres:16-alpine", "c": "pgvector/pgvector:pg15",
+            "d": "nginx:latest", "locked": "redis", "other": "somebody/redis:latest",
+            "redirect": "example.org/postgres:16", "nested": "docker.io/other/redis", "option": "--all",
+            "malformed": "redis:tag\nbad", "data": "python:latest --secret", "unknown": "scratch",
+        }.items()}
+        services["local"] = {"build": ".", "image": "nginx"}
+        fixtures = images.compose_fixtures(services, {"locked"})
+        self.assertEqual(set(fixtures), {"a", "b", "c", "d"})
+        for name, spec in fixtures.items():
+            self.assertEqual(spec, dict(services[name], pull_policy="never"))
+
+    def test_preload_uses_one_login_and_keeps_the_original_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp, "lock.json")
+            ref = "appflowyinc/fixture@sha256:" + "c" * 64
+            original = json.dumps({"services": {"locked": {"image": ref, "pull_policy": "never"}}})
+            lock.write_text(original)
+            def compose(cmd, **kwargs):
+                self.assertNotIn("REGISTRY_TOKEN", os.environ)
+                self.assertNotIn("REGISTRY_USER", os.environ)
+                self.assertIn("--no-env-resolution", cmd)
+                return json.dumps({"services": {"db": {"image": "redis", "environment": {"TEST": "private"}},
+                                                "other": {"image": "redis"}, "locked": {"image": "nginx"}}})
+            with (patch.dict(os.environ, RUNNER_TEMP=tmp, REGISTRY_TOKEN="token", REGISTRY_USER="example"),
+                  patch("sys.argv", ["prepare", "--lock", str(lock), "--compose-fixtures"]),
+                  patch.object(subprocess, "check_output", side_effect=compose),
+                  patch.object(images, "pull_images") as pull):
+                images.main()
+                pull.assert_called_once_with([ref, "redis"], "example", "token")
+            self.assertEqual(lock.read_text(), original)
+            service = {"image": "redis", "pull_policy": "never"}
+            self.assertEqual(json.loads(Path(tmp, "hub-fixtures.json").read_text()),
+                             {"services": {"db": service, "other": service}})
+
+    def test_standalone_fixture_has_a_fixed_image_and_requires_credentials(self):
+        with (patch.dict(os.environ, REGISTRY_USER="example", REGISTRY_TOKEN="token"),
+              patch("sys.argv", ["prepare", "--fixture", "redis:7-alpine"]),
+              patch.object(images, "pull_images") as pull):
+            images.main()
+            pull.assert_called_once_with(["redis:7-alpine"], "example", "token")
+        with (patch.dict(os.environ, RUNNER_TEMP="unused"), patch.object(subprocess, "run") as run):
+            for user, token in (("", "token"), ("example", "")):
+                with self.assertRaises(ValueError):
+                    images.pull_images(["redis:7-alpine"], user, token)
+            run.assert_not_called()
+
     def test_credentials_logs_and_config_are_isolated_on_success_and_failure(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, RUNNER_TEMP=tmp, REGISTRY_TOKEN="private"):
             for failure in (False, True):

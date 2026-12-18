@@ -1041,7 +1041,7 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
       "${{ matrix.fake_vision == true && '2' || '15' }}",
     )
     steps = self.job["steps"]
-    compose = next(step for step in steps if step.get("name") == "Run Docker-Compose")
+    compose = next(step for step in steps if step.get("name") == "Select Docker Compose profiles")
     self.assertIn('export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}fake-ai"',
                   compose["run"])
     wait = next(step for step in steps if step.get("name") == "Wait for the fake AI provider")
@@ -1123,7 +1123,7 @@ class CloudIntegrationMatrixTest(unittest.TestCase):
     env_step = steps[names.index("Replace values in .env")]
     self.assertIn('if [[ "$AI_ON_OLLAMA" == true ]]; then', env_step["run"])
     self.assertIn("AI_OPENAI_API_KEY ANTHROPIC_API_KEY", env_step["run"])
-    compose = steps[names.index("Run Docker-Compose")]
+    compose = steps[names.index("Select Docker Compose profiles")]
     self.assertIn('[ "$AI_ON_OLLAMA" = "true" ]', compose["run"])
 
     def decide_with(base_url, client_id, secret, has_script, content="", connected=False, fails=False):
@@ -1408,6 +1408,21 @@ class PublishedGatewayWorkflowTests(unittest.TestCase):
                      "${{ github.event_name == 'workflow_dispatch' && inputs.image_workflow_ref || 'main' }}")
     self.assertNotIn("concurrency", workflow)  # Private caller owns the run.
 
+  def test_registry_inputs_are_scoped_to_preparation(self):
+    credentials = {"REGISTRY_USER": "${{ secrets.DOCKER_HUB_USERNAME }}",
+                   "REGISTRY_TOKEN": "${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}"}
+    for name in ("Stage the native service executables", "Pull the isolated Redis fixture"):
+      self.assertEqual(self.step(name)["env"], credentials)
+    redis = self.step("Start Search admission test Redis")
+    self.assertEqual(redis["if"], self.step("Pull the isolated Redis fixture")["if"])
+    self.assertIn("--pull=never", redis["run"])
+    self.assertNotIn("REGISTRY_TOKEN", str(redis))
+    prepare = self.step("Pull published dependencies with temporary registry credentials")
+    compose = self.step("Run Docker-Compose")
+    self.assertIn("--compose-fixtures", prepare["run"])
+    self.assertEqual(prepare["env"], dict(credentials, **compose["env"]))
+    self.assertEqual(compose["env"], {"COMPOSE_PROFILES": "${{ steps.profiles.outputs.active }}"})
+
   def test_compose_starts_with_the_run_lock_and_propagates_registry_failures(self):
     step = self.step("Run Docker-Compose")
     prepare = self.step("Download the dependency manifest from the private build")
@@ -1423,6 +1438,8 @@ class PublishedGatewayWorkflowTests(unittest.TestCase):
         private.mkdir()
         (private / "published-images.json").write_text(lock)
         Path(directory, "ci-tools").symlink_to(REPO, target_is_directory=True)
+        if native:
+          Path(directory, "hub-fixtures.json").write_text('{"services":{}}')
         mocks = """
           sudo() { :; }
           docker() {
@@ -1440,7 +1457,7 @@ class PublishedGatewayWorkflowTests(unittest.TestCase):
                                 cwd=directory, capture_output=True, text=True,
                                 env={**os.environ, "PUBLISHED_IMAGES": lock, "RUNNER_TEMP": directory,
                                      "CLOUD_SERVICE_DIGEST": "sha256:" + "1" * 64 if native else "",
-                                     "OVERLAY": f" -f {directory}/native-services.json" if native else "",
+                                     "OVERLAY": f" -f {directory}/hub-fixtures.json -f {directory}/native-services.json" if native else "",
                                      "PULL_EXIT": str(status), "AI_ON_OLLAMA": "false"})
         self.assertTrue(Path(directory, "started").is_file())
         self.assertNotIn(lock, result.stdout + result.stderr)
