@@ -329,6 +329,7 @@ jobs:
         env:
           REGISTRY_USER: ${{ secrets.DOCKER_HUB_USERNAME }}
           REGISTRY_TOKEN: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+          COMPOSE_PROFILES: &commercial_profiles ${{ matrix.test_service == 'appflowy_cloud_commercial' && 'authentik' || '' }}
           TEST_SERVICE: ${{ matrix.test_service }}
         run: |
           services=()
@@ -339,10 +340,12 @@ jobs:
             fi
           fi
           python3 -I -B ci-tools/.github/scripts/published_cloud_images.py \
-            --lock "$RUNNER_TEMP/private-dependencies/published-images.json" "${services[@]}"
+            --compose-fixtures --lock "$RUNNER_TEMP/private-dependencies/published-images.json" "${services[@]}"
 
       - name: Run Docker-Compose
         if: matrix.test_service != 'appflowy_cloud_license_outage'
+        env:
+          COMPOSE_PROFILES: *commercial_profiles
         run: |
           export APPFLOWY_CLOUD_VERSION=${{ env.CLOUD_VERSION }}
           export APPFLOWY_WORKER_VERSION=${{ env.CLOUD_VERSION }}
@@ -350,9 +353,6 @@ jobs:
           export APPFLOWY_MCP_VERSION=${{ env.CLOUD_VERSION }}
           export APPFLOWY_ADMIN_FRONTEND_VERSION=${{ env.CLOUD_VERSION }}
           export APPFLOWY_AI_VERSION=${{ env.CLOUD_VERSION }}
-          if [ "${{ matrix.test_service }}" = "appflowy_cloud_commercial" ]; then
-            export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}authentik"
-          fi
           source ci-tools/.github/scripts/cloud_compose.sh
           run_cloud_compose down
           run_cloud_compose up --no-build -d
@@ -381,6 +381,7 @@ jobs:
           APPFLOWY_CLOUD_VERSION: ${{ env.CLOUD_VERSION }}
           COMMERCIAL_LICENSE_OUTAGE_SHARD: "1"
           APPFLOWY_CI_DEPENDENCY_LOCK: ${{ runner.temp }}/private-dependencies/published-images.json
+          APPFLOWY_CI_HUB_FIXTURES: ${{ runner.temp }}/hub-fixtures.json
           COMPOSE_PROGRESS: quiet
         run: python3 -B script/ci/run_license_outage_ci.py
 

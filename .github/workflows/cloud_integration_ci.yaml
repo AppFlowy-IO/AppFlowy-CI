@@ -463,6 +463,9 @@ jobs:
       postgres:
         # SQLx creates disposable databases. Redis and S3 fixtures run private local servers.
         image: ${{ needs.verify_test_module_coverage.outputs.private_contracts != 'true' && 'pgvector/pgvector:pg15' || '' }}
+        credentials:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
         env:
           POSTGRES_PASSWORD: password
         ports:
@@ -532,6 +535,8 @@ jobs:
           phase: ${{ matrix.phase }}
           shard: ${{ matrix.shard || '' }}
           share_permission_owners: ${{ needs.verify_test_module_coverage.outputs.share_permission_owners }}
+          registry_user: ${{ secrets.DOCKER_HUB_USERNAME }}
+          registry_token: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
 
   cache-observability:
     if: >-
@@ -1064,6 +1069,9 @@ jobs:
         run: python3 ci-tools/.github/scripts/download_cloud_build_artifacts.py services
       - name: Stage the native service executables
         if: env.CLOUD_NEEDS_SERVICES == 'true' && env.CLOUD_SERVICE_DIGEST != ''
+        env: &hub_credentials
+          REGISTRY_USER: ${{ secrets.DOCKER_HUB_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
         run: |
           python3 -IB runtime-tools/script/ci/native_services.py "$SOURCE_SHA" stage \
             "$RUNNER_TEMP/private-cloud-images/cloud-services.tar.gz" "$RUNNER_TEMP/native-services.json"
@@ -1234,17 +1242,21 @@ jobs:
           # instance before Compose claims the host's standard Redis port.
           sudo systemctl stop redis-server || true
 
-      - name: Start Search admission test Redis
-        if: >-
+      - name: Pull the isolated Redis fixture
+        if: &needs_search_redis >-
           matrix.test_service == 'appflowy_worker' ||
           (matrix.test_service == 'appflowy_cloud_member_packages' && env.CLOUD_NEEDS_SERVICES == 'true') ||
           matrix.test_service == 'appflowy_cloud_directory_self_host' ||
           matrix.test_package_search == true
+        env: *hub_credentials
+        run: python3 -IB ci-tools/.github/scripts/published_cloud_images.py --fixture redis:7-alpine
+      - name: Start Search admission test Redis
+        if: *needs_search_redis
         run: |
           set -euo pipefail
           # No application process receives this endpoint. Tests lease its empty logical DBs.
           fixture_name="search-admission-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${{ strategy.job-index }}"
-          docker run --detach --name "$fixture_name" --publish 127.0.0.1::6379 \
+          docker run --pull=never --detach --name "$fixture_name" --publish 127.0.0.1::6379 \
             redis:7-alpine redis-server --save '' --appendonly no \
             --maxmemory 512mb --maxmemory-policy noeviction
           echo "SEARCH_ADMISSION_REDIS_CONTAINER=$fixture_name" >> "$GITHUB_ENV"
@@ -1268,15 +1280,32 @@ jobs:
           PRIVATE_MANIFEST_NAME: ${{ needs.published_images.outputs.artifact }}
           PRIVATE_MANIFEST_DIGEST: ${{ needs.published_images.outputs.manifest_digest }}
         run: &cloud_download_manifest python3 ci-tools/.github/scripts/download_cloud_build_artifacts.py manifest
+      - name: Select Docker Compose profiles
+        if: env.CLOUD_NEEDS_SERVICES == 'true'
+        id: profiles
+        run: |
+          if [ "${{ matrix.test_service }}" = "appflowy_cloud_auth" ]; then
+            export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}authentik"
+            export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}ldap"
+          fi
+          # The fake provider is the Search lane's vision model, and generates images for lanes
+          # whose AI runs on Ollama, which cannot.
+          if [ "${{ matrix.fake_vision == true }}" = "true" ] || [ "$AI_ON_OLLAMA" = "true" ]; then
+            export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}fake-ai"
+          fi
+          echo "active=${COMPOSE_PROFILES:-}" >> "$GITHUB_OUTPUT"
       - name: Pull published dependencies with temporary registry credentials
         if: env.CLOUD_NEEDS_SERVICES == 'true'
         env:
+          COMPOSE_PROFILES: &active_profiles ${{ steps.profiles.outputs.active }}
           REGISTRY_USER: ${{ secrets.DOCKER_HUB_USERNAME }}
           REGISTRY_TOKEN: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
-        run: python3 -I -B ci-tools/.github/scripts/published_cloud_images.py --lock "$RUNNER_TEMP/private-dependencies/published-images.json"
+        run: python3 -I -B ci-tools/.github/scripts/published_cloud_images.py --compose-fixtures --lock "$RUNNER_TEMP/private-dependencies/published-images.json"
 
       - name: Run Docker-Compose
         if: env.CLOUD_NEEDS_SERVICES == 'true'
+        env:
+          COMPOSE_PROFILES: *active_profiles
         timeout-minutes: 15
         run: |
           export APPFLOWY_WORKER_VERSION=latest-amd64
@@ -1291,16 +1320,6 @@ jobs:
             # produced no AI archive.
             export APPFLOWY_AI_VERSION=0.13.2-amd64
           fi
-          if [ "${{ matrix.test_service }}" = "appflowy_cloud_auth" ]; then
-            export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}authentik"
-            export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}ldap"
-          fi
-          # The fake provider is the Search lane's vision model, and generates images for lanes
-          # whose AI runs on Ollama, which cannot.
-          if [ "${{ matrix.fake_vision == true }}" = "true" ] || [ "$AI_ON_OLLAMA" = "true" ]; then
-            export COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}fake-ai"
-          fi
-
           sudo rm -rf /tmp/minio-data || true
           source ci-tools/.github/scripts/cloud_compose.sh
           run_cloud_compose up -d --no-build --quiet-pull
@@ -1831,6 +1850,9 @@ jobs:
     services:
       postgres:
         image: ${{ needs.verify_test_module_coverage.outputs.private_packages != 'true' && 'pgvector/pgvector:pg16' || '' }}
+        credentials:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
         env:
           POSTGRES_PASSWORD: password
           POSTGRES_DB: presentation_ci
@@ -1840,6 +1862,9 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 12
       redis:
         image: ${{ needs.verify_test_module_coverage.outputs.private_packages != 'true' && matrix.package == 'appflowy-ai' && 'redis:7-alpine' || '' }}
+        credentials:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
         ports: ['6379/tcp']
         options: >-
           --memory 256m --memory-swap 256m
@@ -1919,6 +1944,8 @@ jobs:
           ci_sha: ${{ job.workflow_sha }}
           request_id: ${{ github.run_id }}-${{ github.run_attempt }}
           phase: package
+          registry_user: ${{ secrets.DOCKER_HUB_USERNAME }}
+          registry_token: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
           package: ${{ matrix.package }}
 
   presentation-acceptance:
@@ -1949,6 +1976,9 @@ jobs:
     services:
       postgres:
         image: ${{ needs.verify_test_module_coverage.outputs.private_contracts != 'true' && 'pgvector/pgvector:pg16' || '' }}
+        credentials:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
         env:
           POSTGRES_PASSWORD: password
           POSTGRES_DB: presentation_ci
@@ -2038,6 +2068,7 @@ jobs:
         run: >-
           python3 -I -B ci-tools/.github/scripts/published_cloud_images.py
           --lock "$RUNNER_TEMP/private-dependencies/published-images.json"
+          --fixture redis:7.2.15
           appflowy_billing appflowy_gateway gotrue minio gateway_clickhouse
       - name: Fetch private Cargo dependencies for historical source fixtures
         if: needs.verify_test_module_coverage.outputs.private_contracts != 'true' && (needs.verify_test_module_coverage.outputs.presentation_images != 'true')
@@ -2084,8 +2115,8 @@ jobs:
           service_sha: ${{ env.PRESENTATION_SERVICE_SHA }}
           service_repo: ${{ env.PRESENTATION_SERVICE_REPOSITORY }}
           service_read_token: ${{ needs.verify_test_module_coverage.outputs.presentation_images != 'true' && secrets.SERVICE_READ_TOKEN || '' }}
-          registry_user: ${{ needs.verify_test_module_coverage.outputs.presentation_images == 'true' && secrets.DOCKER_HUB_USERNAME || '' }}
-          registry_token: ${{ needs.verify_test_module_coverage.outputs.presentation_images == 'true' && secrets.DOCKER_HUB_ACCESS_TOKEN || '' }}
+          registry_user: ${{ secrets.DOCKER_HUB_USERNAME }}
+          registry_token: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
 
   results:
     if: >-

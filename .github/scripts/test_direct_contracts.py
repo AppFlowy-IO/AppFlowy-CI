@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -96,13 +97,21 @@ class DirectContractTests(unittest.TestCase):
                 self.assertEqual(guest["uses"], "./runner-tools/.github/actions/native-contract")
                 self.assertEqual(guest["with"]["ci_sha"], "${{ job.workflow_sha }}")
                 self.assertEqual(guest["with"]["source_sha"], "${{ needs.image_source.outputs.sha }}")
+                username = "${{ secrets.DOCKER_HUB_USERNAME }}"
+                token = "${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}"
+                for service in job["services"].values():
+                    self.assertEqual(service["credentials"], {"username": username, "password": token})
+                self.assertEqual(guest["with"]["registry_user"], username)
+                self.assertEqual(guest["with"]["registry_token"], token)
+                allowed = ["DOCKER_HUB_USERNAME", "DOCKER_HUB_ACCESS_TOKEN"]
+                if name == "presentation-acceptance":
+                    allowed.append("SERVICE_READ_TOKEN")
+                self.assertCountEqual(re.findall(r"secrets\.(\w+)", str(guest)), allowed)
                 if name == "presentation-contracts":
-                    self.assertNotIn("secrets.", str(guest))
                     self.assertEqual(guest["with"]["phase"], "package")
                     self.assertEqual(guest["with"]["package"], "${{ matrix.package }}")
                     self.assertIn(guard + " != 'true'", job["services"]["redis"]["image"])
                 elif name == "cache-contracts":
-                    self.assertNotIn("secrets.", str(guest))
                     self.assertEqual(guest["with"]["phase"], "${{ matrix.phase }}")
                 else:
                     self.assertEqual(guest["with"]["manifest_run_id"], "${{ needs.published_images.outputs.run_id }}")
