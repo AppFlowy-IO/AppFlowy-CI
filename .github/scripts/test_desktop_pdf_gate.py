@@ -610,6 +610,14 @@ class PdfWorkflowTest(unittest.TestCase):
         artifact = next(step for step in steps if step.get("name") == "Upload PDF regression evidence")
         self.assertIn("always()", artifact["if"])
         self.assertEqual(artifact["with"]["retention-days"], 7)
+        publications = [step for step in steps if "desktop_pdf_status.py" in step.get("run", "")]
+        for environment in ("github-hosted", "self-hosted"):
+            for row in workflow["jobs"]["test"]["strategy"]["matrix"]["include"]:
+                context = {"matrix": row, "runner": {"environment": environment}}
+                for step in [artifact, *publications]:
+                    with self.subTest(runner=environment, group=row["test_group"], step=step["name"]):
+                        self.assertEqual(evaluate_expression(step["if"], context),
+                                         row["test_group"] == "integration_group2")
 
     def test_compile_budget_precedes_the_unchanged_execution_budget(self):
         steps = yaml.safe_load((WORKFLOWS / "rust_ci.yaml").read_text())["jobs"]["test"]["steps"]
@@ -712,6 +720,12 @@ class PdfWorkflowTest(unittest.TestCase):
             # Inspect the running stack, before the publish that it could capture.
             self.assertLess(steps.index(ready), steps.index(guard))
             self.assertLess(steps.index(guard), steps.index(final))
+            list_containers = "ps --quiet"
+            if name == "rust_ci.yaml":
+                self.assertEqual(guard["working-directory"], "AppFlowy-Cloud-Premium")
+                list_containers = "compose -f docker-compose-ci.yml ps --quiet"
+            mock = (f'docker() {{ case "$*" in "{list_containers}") printf "%s" "$CONTAINERS";; '
+                    '"inspect "*) printf "%s" "$BINDINGS";; *) return 2;; esac; }\n')
             for containers, bindings, allowed in (("nginx", "0.0.0.0:80 :::80 127.0.0.1:443 ", True),
                                                   ("nginx", "0.0.0.0:443 :::443 ", False),
                                                   ("nginx", ":::443 ", False),
@@ -719,10 +733,8 @@ class PdfWorkflowTest(unittest.TestCase):
                                                   ("minio", "0.0.0.0:8443 ", True),
                                                   ("", "", True)):
                 with self.subTest(workflow=name, bindings=bindings):
-                    script = ('docker() { if [ "$1" = ps ]; then printf "%s" "$CONTAINERS"; '
-                              'else printf "%s" "$BINDINGS"; fi; }\n' + guard["run"])
                     result = subprocess.run(
-                        ["bash", "-e", "-o", "pipefail", "-c", script], capture_output=True, text=True,
+                        ["bash", "-e", "-o", "pipefail", "-c", mock + guard["run"]], capture_output=True, text=True,
                         env={**os.environ, "CONTAINERS": containers, "BINDINGS": bindings}, timeout=5)
                     self.assertEqual(result.returncode == 0, allowed, result.stdout + result.stderr)
                     self.assertEqual("::error::" in result.stdout, not allowed, result.stdout)

@@ -8,6 +8,11 @@ on:
         description: Immutable Desktop commit selected by the private caller
         type: string
         required: true
+      self_hosted:
+        description: Use the private Linux runner for a trusted Desktop branch
+        type: boolean
+        required: false
+        default: false
       cloud_source_sha:
         description: "Optional exact Cloud source SHA; requires cloud_image_run_id and immutable pr_ref"
         required: false
@@ -49,7 +54,13 @@ jobs:
   lint:
     if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private
     name: Lint
-    runs-on: ubuntu-latest
+    # Re-running a failed or cancelled job always uses a fresh hosted runner.
+    runs-on: &desktop_rust_runner >-
+      ${{ inputs.self_hosted && github.run_attempt == '1' &&
+      !inputs.cloud_source_sha && !inputs.cloud_image_run_id && inputs.pr_ref == github.sha &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected) ||
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch')) &&
+      'desktop-rust-linux-x64' || 'ubuntu-latest' }}
     steps:
       - name: Checkout private repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -65,28 +76,38 @@ jobs:
           path: .desktop-ci-tools
           persist-credentials: false
 
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - if: runner.environment == 'github-hosted'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
 
       - name: Select SDK pins from the tested Desktop source
         run: python3 .desktop-ci-tools/.github/scripts/select_desktop_toolchain.py --source frontend --fallback-rust "$RUST_TOOLCHAIN"
 
+      - name: Prepare the self-hosted Rust runner
+        id: host
+        if: runner.environment == 'self-hosted'
+        run: bash .desktop-ci-tools/.github/scripts/desktop_rust_host.sh setup lint
+
       - name: Install Rust toolchain
+        if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
 
       - name: Install Dart SDK
+        if: runner.environment == 'github-hosted'
         uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1
 
       - name: Install protoc-gen-dart
+        if: runner.environment == 'github-hosted'
         run: |
           dart pub global activate protoc_plugin 21.1.2
           echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: ${{ runner.os }}
           shared-key: "rust-ci"
@@ -114,6 +135,10 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
         working-directory: frontend/rust-lib
 
+      - name: Clean up the self-hosted Rust job
+        if: always() && runner.environment == 'self-hosted' && steps.host.outcome != 'skipped'
+        run: bash .desktop-ci-tools/.github/scripts/desktop_rust_host.sh cleanup
+
   test:
     if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private
     permissions:
@@ -122,8 +147,9 @@ jobs:
       pull-requests: read
       statuses: write
     name: Tests (${{ matrix.test_group }})
-    runs-on: ubuntu-latest
+    runs-on: *desktop_rust_runner
     env:
+      TZ: America/Los_Angeles
       # Matches the disposable Compose PostgreSQL exposed to this host runner.
       APPFLOWY_TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/postgres
       # Tests use http://localhost only, so nginx's TLS port gets an ephemeral
@@ -145,12 +171,8 @@ jobs:
           - test_group: "other_crates"
             test_modules: ""
     steps:
-      - name: Set timezone for action
-        uses: szenius/set-timezone@1f9716b0f7120e344f0c62bb7b1ee98819aefd42 # v2.0
-        with:
-          timezoneLinux: "US/Pacific"
-
       - name: Maximize build space
+        if: runner.environment == 'github-hosted'
         run: |
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /opt/ghc
@@ -172,7 +194,8 @@ jobs:
           path: .desktop-ci-tools
           persist-credentials: false
 
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - if: runner.environment == 'github-hosted'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
 
@@ -188,28 +211,37 @@ jobs:
             --workspace frontend/rust-lib --state pending \
             --gate-result "$RUNNER_TEMP/pdf-regression/gate-result.json"
 
+      - name: Prepare the self-hosted Rust runner
+        id: host
+        if: runner.environment == 'self-hosted'
+        run: bash .desktop-ci-tools/.github/scripts/desktop_rust_host.sh setup "${{ matrix.test_group }}"
+
       - name: Install Rust toolchain
+        if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
 
       - name: Install Dart SDK
+        if: runner.environment == 'github-hosted'
         uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1
 
       - name: Install protoc-gen-dart
+        if: runner.environment == 'github-hosted'
         run: |
           dart pub global activate protoc_plugin 21.1.2
           echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
 
       - name: Setup sccache
+        if: runner.environment == 'github-hosted'
         id: sccache
         uses: mozilla-actions/sccache-action@9e326ebed976843c9932b3aa0e021c6f50310eb4 # v0.0.6
         continue-on-error: true
 
       - name: Configure sccache
         id: sccache-config
-        if: steps.sccache.outcome == 'success'
+        if: runner.environment == 'github-hosted' && steps.sccache.outcome == 'success'
         run: |
           # Unset RUSTC_WRAPPER first (sccache-action sets it automatically)
           echo "RUSTC_WRAPPER=" >> $GITHUB_ENV
@@ -234,7 +266,8 @@ jobs:
             echo "⚠ sccache server startup failed, proceeding without it"
           fi
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: ${{ runner.os }}
           shared-key: "rust-ci"
@@ -251,6 +284,7 @@ jobs:
           cloud-token: ${{ secrets.CLOUD_READ_TOKEN }}
 
       - name: Clean and Run Docker-Compose
+        if: runner.environment == 'github-hosted'
         working-directory: AppFlowy-Cloud-Premium
         run: |
           echo "Stopping existing compose services..."
@@ -286,11 +320,18 @@ jobs:
           echo 'APPFLOWY_INVITE_RATE_LIMIT_PER_HOUR=0' >> .env
           echo 'APPFLOWY_INVITE_RATE_LIMIT_PER_DAY=0' >> .env
 
+      - name: Isolate the self-hosted Cloud fixture
+        id: fixture
+        if: runner.environment == 'self-hosted'
+        run: python3 -I -B .desktop-ci-tools/.github/scripts/desktop_rust_fixture.py AppFlowy-Cloud-Premium
+
       - name: Log in to Docker Hub
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+          # The self-hosted job removes its own DOCKER_CONFIG before post actions run.
+          logout: ${{ runner.environment == 'github-hosted' }}
 
       - name: Start the verified exact Cloud runtime
         id: exact-cloud
@@ -319,11 +360,12 @@ jobs:
         run: |
           docker compose -f docker-compose-ci.yml pull
           docker compose -f docker-compose-ci.yml up -d --no-build --pull never
-          docker ps -a
+          docker compose -f docker-compose-ci.yml ps -a
           docker compose -f docker-compose-ci.yml logs appflowy_cloud
 
-          echo "Cleaning up unused Docker images..."
-          docker image prune -f
+      - name: Reclaim hosted runner space after pulling the Cloud images
+        if: runner.environment == 'github-hosted' && steps.exact-cloud.outputs.enabled == 'false'
+        run: docker image prune -f
 
       - name: Wait for appflowy cloud to be ready
         working-directory: AppFlowy-Cloud-Premium
@@ -340,10 +382,11 @@ jobs:
           echo "Health check timeout after 300 seconds - proceeding anyway"
 
       - name: Keep the Cloud TLS port off non-loopback addresses
+        working-directory: AppFlowy-Cloud-Premium
         run: |
           # The PDF status publish calls api.github.com from this runner. Only a
           # loopback binding (NGINX_TLS_PORT) may publish host port 443.
-          containers=$(docker ps --quiet)
+          containers=$(docker compose -f docker-compose-ci.yml ps --quiet)
           [ -n "$containers" ] || exit 0
           bindings=$(docker inspect --format '{{range $p, $b := .NetworkSettings.Ports}}{{range $b}}{{.HostIp}}:{{.HostPort}} {{end}}{{end}}' $containers)
           leaks=$(tr ' ' '\n' <<< "$bindings" | grep ':443$' | grep -vxE '127\.0\.0\.1:443|::1:443' || true)
@@ -374,6 +417,7 @@ jobs:
         run: cargo check --workspace --no-default-features --features="dart"
 
       - name: Install workspace plan fixture client
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y postgresql-client
@@ -457,23 +501,23 @@ jobs:
           fi
 
       - name: Show sccache stats
-        if: always() && steps.sccache-config.outputs.sccache_enabled == 'true'
+        if: always() && runner.environment == 'github-hosted' && steps.sccache-config.outputs.sccache_enabled == 'true'
         run: sccache --show-stats || true
 
       - name: "Appflowy-Cloud container logs"
-        if: always()
+        if: always() && (runner.environment == 'github-hosted' || steps.fixture.outcome == 'success')
         working-directory: AppFlowy-Cloud-Premium
         run: |
           docker compose -f docker-compose-ci.yml logs appflowy_cloud > appflowy_cloud.log 2>&1
 
       - name: "Appflowy-Worker container logs"
-        if: always()
+        if: always() && (runner.environment == 'github-hosted' || steps.fixture.outcome == 'success')
         working-directory: AppFlowy-Cloud-Premium
         run: |
           docker compose -f docker-compose-ci.yml logs appflowy_worker > appflowy_worker.log 2>&1
 
       - name: "Minio container logs"
-        if: always()
+        if: always() && (runner.environment == 'github-hosted' || steps.fixture.outcome == 'success')
         working-directory: AppFlowy-Cloud-Premium
         run: |
           docker compose -f docker-compose-ci.yml logs minio > minio.log 2>&1
@@ -499,6 +543,11 @@ jobs:
           retention-days: 1
 
       - name: Clean up Docker images
+        if: runner.environment == 'github-hosted'
         run: |
           docker image prune -af
           docker volume prune -f
+
+      - name: Clean up the self-hosted Rust job
+        if: always() && runner.environment == 'self-hosted' && steps.host.outcome != 'skipped'
+        run: bash .desktop-ci-tools/.github/scripts/desktop_rust_host.sh cleanup
