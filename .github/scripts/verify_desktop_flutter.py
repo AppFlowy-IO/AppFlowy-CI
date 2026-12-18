@@ -21,6 +21,13 @@ APP = "frontend/appflowy_flutter/"
 FFI = APP + "linux/flutter/dart_ffi/libdart_ffi.so"
 PLUGIN = APP + "packages/super_native_extensions/linux/libsuper_native_extensions.so"
 CONTRACT = "frontend/rust-lib/integration-test/pdf_export_contract.json"
+# The workspace import tests load ZIPs through rootBundle. Accept only the two
+# normalized Markdown/CSV fixtures, independently of the outer bundle digest.
+NOTION = APP + "assets/test/workspaces/notion_import/"
+IMPORT_FIXTURES = {
+    NOTION + "Workspace_document_databases.zip": "791e3938c956049fb7f09d9a4be5c329736a4a6d4d402d89dbc8365f6aca349d",
+    NOTION + "metion_all_db_case.zip": "077c5a299bbd9c111a533e171e0d326a0b78c915a834c9deeea4e26525cf7523",
+}
 MAX_DOWNLOAD = 512 << 20
 MAX_EXPANDED = 2 << 30
 
@@ -35,7 +42,7 @@ def allowed(name):
         return True
     if not name.startswith((APP, "frontend/resources/")):
         return False
-    if name in (FFI, PLUGIN):
+    if name in (FFI, PLUGIN) or name in IMPORT_FIXTURES:
         return True
     return (not any(p.startswith(".") and p != ".fvmrc" for p in path.parts)
             and not {"rust", "cargokit", "target", "rust-lib", "build"}.intersection(path.parts)
@@ -69,8 +76,14 @@ def unpack(archive, destination, digest):
                 target.parent.mkdir(exist_ok=True, parents=True)
                 with bundle.extractfile(member) as source, target.open("xb") as output:
                     shutil.copyfileobj(source, output)
+                if member.name in IMPORT_FIXTURES:
+                    expected = IMPORT_FIXTURES[member.name]
+                    if member.size > 16384 or hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+                        raise ValueError("Unreviewed workspace import fixture")
         if not {FFI, PLUGIN, APP + "pubspec.yaml", APP + ".fvmrc", "private-tests.json"} <= seen:
             raise ValueError("Incomplete project")
+        if os.environ.get("CLOUD_TEST_SUITE") == "workspace" and not IMPORT_FIXTURES.keys() <= seen:
+            raise ValueError("Missing workspace import fixture")
         for name in (FFI, PLUGIN):
             with (root / name).open("rb") as library:
                 header = library.read(64)

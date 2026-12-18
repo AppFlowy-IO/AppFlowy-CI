@@ -52,6 +52,9 @@ the reviewed snapshot. Only the pinned seed layer and test environment
 template are accepted. The final Cloud receipt closes the snapshot even
 if other workers are still queued. A replacement receipt covers both files.
 New fixture digests, templates or suite inventory changes require review.
+The workspace import tests also require two small Notion exports. Only their
+reviewed, metadata-free Markdown and CSV archives pass extraction. The worker
+rejects other ZIPs and checks both file digests before claiming its snapshot.
 
 Use a separate Tailscale trust for full runs. Limit it to GitHub-hosted
 push jobs in this repository, the exact workflow file and SHA,

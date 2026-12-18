@@ -138,6 +138,28 @@ class VerifyDesktopFlutterTest(unittest.TestCase):
         self.assertFalse(self.destination.exists())
         self.openssl.assert_not_called()
 
+    def test_workspace_zips_require_exact_paths_and_reviewed_content(self):
+        self.enterContext(patch.dict(os.environ, CLOUD_TEST_SUITE="workspace"))
+        with self.assertRaisesRegex(ValueError, "Missing workspace import fixture"):
+            verify.unpack(self.archive, self.destination, self.bundle())
+        for name in ("other.zip", "workspace_document_databases.zip", "../metion_all_db_case.zip"):
+            self.assertFalse(verify.allowed(verify.NOTION + name))
+        self.assertEqual(set(verify.IMPORT_FIXTURES), {
+            verify.NOTION + "Workspace_document_databases.zip", verify.NOTION + "metion_all_db_case.zip",
+        })
+        for path in verify.IMPORT_FIXTURES:
+            self.files[path] = b"temporary test fixture"
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "import fixture"):
+                verify.unpack(self.archive, self.destination, self.bundle())
+            self.assertFalse(self.destination.exists())
+            del self.files[path]
+        approved = {p: hashlib.sha256(p.encode()).hexdigest() for p in verify.IMPORT_FIXTURES}
+        with patch.dict(verify.IMPORT_FIXTURES, approved):
+            self.files.update({p: p.encode() for p in approved})
+            verify.unpack(self.archive, self.destination, self.bundle())
+            for name in approved:
+                self.assertEqual((self.destination / name).read_bytes(), name.encode())
+
     def test_rejects_missing_or_invalid_shared_libraries(self):
         for name in (verify.FFI, verify.PLUGIN):
             for data in (None, ELF[:20], bytes(64), ELF[:16] + b"\x02" + ELF[17:],
