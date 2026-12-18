@@ -1,8 +1,10 @@
-"""Exercise the bundle and FFI on a public runner using only generated test data."""
+"""Build a synthetic Linux smoke bundle or exercise it on a public runner."""
 
+import argparse
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tarfile
@@ -12,9 +14,10 @@ from urllib.error import HTTPError
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from desktop_bundle_oidc import GitHubIdentity
-from desktop_bundle_server import Bundle, consume, serving
 from verify_desktop_flutter import APP, FFI, PLUGIN, Client
+
+
+FLUTTER_VERSION = "3.44.9"
 
 
 class Probe(Client):
@@ -35,6 +38,9 @@ class Probe(Client):
 
 
 def transfer(archive, destination):
+    from desktop_bundle_oidc import GitHubIdentity
+    from desktop_bundle_server import Bundle, consume, serving
+
     ref = os.environ["GITHUB_REF"]
     if ref != "refs/heads/ci/desktop-synthetic":
         raise ValueError("Expected the synthetic branch")
@@ -57,13 +63,52 @@ def transfer(archive, destination):
             print("Archive deleted after verification, before Flutter tests.")
 
 
-def fixture(destination):
-    with tempfile.TemporaryDirectory() as temp:
-        root = Path(temp) / "input"
+def pack(root, files, archive):
+    # Pub also creates machine-specific files. Keep only explicitly selected regular files.
+    staged = root.parent / "desktop.tar.gz"
+    with tarfile.open(staged, "x:gz") as bundle:
+        for name in sorted(files):
+            path = root / name
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or path.resolve() != path or not info.st_size):
+                raise ValueError(f"Invalid fixture file {name}")
+            member = tarfile.TarInfo(name)
+            member.size = info.st_size
+            with path.open("rb") as source:
+                if name in (FFI, PLUGIN):
+                    header = source.read(64)
+                    if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
+                            or header[16:20] != b"\x03\x00\x3e\x00"):
+                        raise ValueError("Build the fixture with Linux x64 rustc")
+                    source.seek(0)
+                bundle.addfile(member, source)
+    staged.chmod(0o600)
+    # Publish atomically and fail if a concurrent builder already won the name.
+    os.link(staged, archive)
+
+
+def build_archive(archive, *, locked=True):
+    parent = archive.parent.lstat()
+    if (archive.name != "desktop.tar.gz" or not stat.S_ISDIR(parent.st_mode)
+            or parent.st_uid != os.geteuid() or parent.st_mode & 0o077):
+        raise ValueError("Expected desktop.tar.gz in an owner-only directory")
+    if os.path.lexists(archive):
+        raise FileExistsError(archive)
+
+    with tempfile.TemporaryDirectory(dir=archive.parent) as temp:
+        work = Path(temp).resolve()
+        root = work / "input"
+        # Keep package caches, credentials and Actions OIDC variables out of the fixture.
+        env = {
+            "PATH": os.environ["PATH"], "HOME": str(work), "PUB_CACHE": str(work / "pub"),
+            "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
+            "CI": "true", "FLUTTER_SUPPRESS_ANALYTICS": "true",
+        }
         app = root / APP
         (app / "lib").mkdir(parents=True)
         (app / "test").mkdir()
-        (app / ".fvmrc").write_text('{"flutter": "3.44.9"}')
+        (app / ".fvmrc").write_text(json.dumps({"flutter": FLUTTER_VERSION}))
         (app / "pubspec.yaml").write_text("""name: desktop_fixture
 environment:
   sdk: ^3.6.0
@@ -94,20 +139,45 @@ void main() {
   });
 }
 """)
+        files = ["private-tests.json", APP + ".fvmrc", APP + "pubspec.yaml", APP + "lib/probe.dart",
+                 APP + "test/b_test.dart", FFI, PLUGIN]
+        # Tag runs enforce the lockfile. The loopback job installs Flutter after this step.
+        if locked:
+            version = subprocess.run(["flutter", "--version", "--machine"], cwd=app, env=env,
+                                     check=True, capture_output=True, text=True)
+            if json.loads(version.stdout)["frameworkVersion"] != FLUTTER_VERSION:
+                raise ValueError(f"Expected Flutter {FLUTTER_VERSION}")
+            subprocess.run(["flutter", "pub", "get"], cwd=app, env=env, check=True)
+            files.append(APP + "pubspec.lock")
+
         for name, value in ((FFI, 42), (PLUGIN, 17)):
             target = root / name
             target.parent.mkdir(parents=True)
             source = '#[no_mangle] pub extern "C" fn fixture_value() -> i32 { %d }' % value
             subprocess.run(["rustc", "--crate-type=cdylib", "-C", "strip=symbols", "-o", target, "-"],
-                           input=source, text=True, check=True)
-        archive = root.parent / "desktop.tar.gz"
-        with tarfile.open(archive, "w:gz") as bundle:
-            for file in sorted(root.rglob("*")):
-                if file.is_file():
-                    bundle.add(file, arcname=file.relative_to(root), recursive=False)
-        archive.chmod(0o600)
+                           input=source, text=True, cwd=work, env=env, check=True)
+
+        pack(root, files, archive)
+
+
+def fixture(destination):
+    with tempfile.TemporaryDirectory() as temp:
+        archive = Path(temp) / "desktop.tar.gz"
+        build_archive(archive, locked=False)
         transfer(archive, destination)
 
 
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("destination", nargs="?", type=Path, help="Install the loopback fixture on a public runner")
+    target.add_argument("--archive", type=Path, help="Build a standalone desktop.tar.gz for a Linux smoke run")
+    args = parser.parse_args(argv)
+    if args.archive:
+        build_archive(args.archive)
+    else:
+        fixture(args.destination)
+
+
 if __name__ == "__main__":
-    fixture(Path(sys.argv[1]))
+    main()

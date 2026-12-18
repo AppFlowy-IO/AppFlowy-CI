@@ -39,6 +39,21 @@ ordinary filesystem deletion and does not guarantee secure physical erasure.
 
 ## Optional tag run
 
+For a first external smoke test, generate a synthetic project on Linux
+x86-64. Use Flutter 3.44.9 and rustc on PATH. The builder resolves a test
+lockfile in a disposable home directory and packages only the fixture and
+two test libraries. Keep the archive on the private controller.
+
+```sh
+PRIVATE_TMP=$(mktemp -d)
+python3 -I -B .github/scripts/desktop_flutter_fixture.py --archive "$PRIVATE_TMP/desktop.tar.gz"
+sha256sum "$PRIVATE_TMP/desktop.tar.gz"
+```
+
+Use the smoke tag below for this fixture. It exercises the same discovery,
+verification, single-use download and Flutter unit shard as an approved
+project. It has no desktop integration runners.
+
 Use a single isolated controller and a reviewed AppFlowy-CI commit. The
 controller needs Python 3.11+, a read-only GitHub token with Actions read
 access to this repository in `GH_TOKEN`, and the pinned dependencies. Keep
