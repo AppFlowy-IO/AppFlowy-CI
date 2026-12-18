@@ -204,6 +204,7 @@ class Client:
             receipt = self._download(archive)
             project = Path(temp) / "verified"
             unpack(archive, project, self.digest)
+            archive.unlink()
             if destination.exists() or destination.is_symlink():
                 raise FileExistsError("Project already exists")
             # The last receipt deletes the shared copy. Confirm only after full validation.

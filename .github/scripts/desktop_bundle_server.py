@@ -10,17 +10,17 @@ from pathlib import Path
 import re
 import secrets
 import stat
-import subprocess
 import sys
 import tarfile
 import threading
 import time
+import urllib.request
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from desktop_bundle_oidc import GitHubIdentity, REPOSITORY
-from verify_desktop_flutter import APP, Client, MAX_DOWNLOAD, MAX_EXPANDED
+from verify_desktop_flutter import APP, Client, MAX_DOWNLOAD, MAX_EXPANDED, NoRedirect
 
 
 TTL = 30 * 60
@@ -227,12 +227,15 @@ def serving(bundle, port, identity_for_port):
 
 
 def run_active(run_id, attempt, sha):
-    # A read-only credential stays on the controller. No worker receives repository access.
-    data = subprocess.check_output(
-        ["gh", "api", "--hostname", "github.com", f"repos/{REPOSITORY}/actions/runs/{run_id}"],
-        timeout=8, stderr=subprocess.DEVNULL,
+    # A read-only credential stays on the controller. Never follow a redirect with it.
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", run_id):
+        raise ValueError("Invalid run ID")
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{REPOSITORY}/actions/runs/{run_id}",
+        headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Cache-Control": "no-cache"},
     )
-    run = json.loads(data)
+    with urllib.request.build_opener(NoRedirect).open(request, timeout=5) as response:
+        run = json.loads(response.read(512 << 10))
     return (str(run["id"]) == run_id and str(run["run_attempt"]) == attempt
             and run["head_sha"] == sha and run["event"] == "push"
             and run["path"] == ".github/workflows/desktop_flutter_public.yml"
