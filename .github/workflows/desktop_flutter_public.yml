@@ -55,7 +55,7 @@ jobs:
           oauth-client-id: ${{ vars.DESKTOP_TS_CLIENT_ID }}
           audience: ${{ vars.DESKTOP_TS_AUDIENCE }}
           tags: tag:desktop-ci
-          args: --accept-routes=false --shields-up
+          args: --shields-up
           use-cache: false
           log-mode: quiet
 
@@ -67,6 +67,8 @@ jobs:
         env: &bundle_origin
           DESKTOP_BUNDLE_ORIGIN: ${{ vars.DESKTOP_BUNDLE_ORIGIN }}
         run: |
+          # The pinned action passes --accept-routes to up. Duplicate flags fail.
+          sudo tailscale set --accept-routes=false
           [[ "$DESKTOP_BUNDLE_ORIGIN" =~ ^https://[a-z0-9.-]+\.ts\.net$ ]] || exit 1
           for attempt in {1..15}; do
             if status=$(curl --silent --noproxy '*' --proto '=https' --max-time 5 \

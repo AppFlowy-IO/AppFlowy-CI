@@ -99,12 +99,15 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
                              "endsWith(vars.DESKTOP_BUNDLE_ORIGIN, '.ts.net')")
             self.assertEqual(join["uses"], "tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c")
             self.assertEqual(join["with"]["tags"], "tag:desktop-ci")
+            self.assertEqual(join["with"]["args"], "--shields-up")
             self.assertEqual(join["with"]["oauth-client-id"], "${{ vars.DESKTOP_TS_CLIENT_ID }}")
             self.assertEqual(join["with"]["audience"], "${{ vars.DESKTOP_TS_AUDIENCE }}")
             self.assertEqual(ready["working-directory"], ".")
 
     def test_private_probe_requires_401_without_authentication_or_claiming_the_file(self):
-        self.stub("curl", 'printf "%s\\n" "$@" > "$RUNNER_TEMP/curl-args"; echo "$RESPONSE"')
+        self.stub("sudo", '[[ "$*" == "tailscale set --accept-routes=false" ]] && echo yes > "$RUNNER_TEMP/routes-off"')
+        self.stub("curl", '[[ -f "$RUNNER_TEMP/routes-off" ]] || exit 1\n'
+                          'printf "%s\\n" "$@" > "$RUNNER_TEMP/curl-args"; echo "$RESPONSE"')
         self.stub("sleep", "exit 0")
         origin = "https://ci.example.ts.net"
         for code in ("401", "200", "503"):
