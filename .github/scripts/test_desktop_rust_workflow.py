@@ -99,6 +99,17 @@ class DesktopRustRunnerTest(unittest.TestCase):
                             self.assertEqual(evaluate_expression(cleanup["if"], context),
                                              active and outcome != "skipped")
 
+    def test_document_fixture_dependencies_are_fetched_before_tests_without_passing_credentials(self):
+        steps = self.jobs["test"]["steps"]
+        fixture = "frontend/rust-lib/integration-test/tools/legacy_row_fixture"
+        fetch, = [step for step in steps if step.get("working-directory") == fixture]
+        self.assertEqual(fetch["if"], f"matrix.test_group == 'integration_group2' && hashFiles('{fixture}/Cargo.toml') != ''")
+        self.assertEqual(fetch["env"], {"CARGO_GIT_TOKEN": "${{ secrets.CLIENT_READ_TOKEN }}"})
+        self.assertTrue(fetch["run"].strip().endswith('with_private_cargo_auth.py" cargo fetch --locked'))
+        run = next(step for step in steps if step.get("name") == "Run Tests")
+        self.assertLess(steps.index(fetch), steps.index(run))
+        self.assertNotIn("CARGO_GIT_TOKEN", run["env"])
+
     def test_disposable_runner_steps_are_never_used_on_persistent_hosts(self):
         hosted_actions = {
             "actions/setup-python", "dtolnay/rust-toolchain", "dart-lang/setup-dart",

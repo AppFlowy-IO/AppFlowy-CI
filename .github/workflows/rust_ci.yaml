@@ -405,6 +405,16 @@ jobs:
         run: |
           docker compose -f docker-compose-ci.yml logs ai
 
+      # Document tests build a separate locked workspace with historical
+      # Client revisions. Fetch those before the tests lose Git access.
+      - name: Fetch locked dependencies for the historical row fixture
+        if: matrix.test_group == 'integration_group2' && hashFiles('frontend/rust-lib/integration-test/tools/legacy_row_fixture/Cargo.toml') != ''
+        working-directory: frontend/rust-lib/integration-test/tools/legacy_row_fixture
+        env:
+          CARGO_GIT_TOKEN: ${{ secrets.CLIENT_READ_TOKEN }}
+        run: |
+          python3 -I -B "$GITHUB_WORKSPACE/.desktop-ci-tools/.github/scripts/with_private_cargo_auth.py" cargo fetch --locked
+
       - name: Fetch private Cargo dependencies
         working-directory: frontend/rust-lib
         env:
