@@ -249,8 +249,8 @@ exists; older Cloud revisions remain supported, while present fixture failures f
 AI service lane reads the fixture's opaque source URL and passes it to the strict citation assertions, so
 an answer containing a guessed public URL cannot stand in for a successful tool response.
 
-Presentation contracts have separate package builds and an explicit ignored-test inventory, with
-owned PostgreSQL and installed media tools. The root `presentation_acceptance` target belongs to
+On supported private guests, one presentation job shares a Cargo target across four separate
+package builds. Each gets a fresh PostgreSQL instance and an explicit ignored-test inventory. The root `presentation_acceptance` target belongs to
 the required native/Gateway acceptance job rather than the generic standalone wildcard. That job
 uses a published Service commit by default and rejects invalid overrides or missing prerequisites;
 ordinary package tests do not establish hosted Gateway or Billing coverage.
@@ -416,7 +416,7 @@ October 2026) outnumbered what the slot could clear (6–10), so the public wait
 5 h 45 min, failed the integration result, and left its private request queued.
 Backup qualification has its own schedule and evidence in Cloud.
 
-Cloud runs cache recovery, permission shards and presentation acceptance inside disposable
+Cloud runs cache recovery, permission contracts and presentation acceptance inside disposable
 guests on its private runners. The matrix jobs check out the trusted private runner action
 from the default branch. The jobs run directly, so no hosted runner polls for completion.
 Two shared concurrency groups limit ARM guest work across runs. Published presentation images use one AMD64 guest at

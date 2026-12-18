@@ -393,9 +393,9 @@ jobs:
           if [[ "$enabled" == false ]]; then
             echo "::notice::The default branch predates the guest action. Using single-use runners for contracts."
           else
-            # The original guest action supports acceptance but not the four packages.
+            # Only a trusted default-branch guest with the grouped runner accepts all four packages.
             packages=$(gh api "repos/$GITHUB_REPOSITORY/contents/script/ci?ref=$sha" \
-              --jq 'any(.[]; .name == "run_presentation_package.sh" and .type == "file")')
+              --jq 'any(.[]; .name == "run_presentation_packages.sh" and .type == "file")')
             [[ "$packages" == true || "$packages" == false ]]
             echo "packages=$packages" >> "$GITHUB_OUTPUT"
           fi
@@ -1828,7 +1828,7 @@ jobs:
     if: >-
       github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium' && github.event.repository.private &&
       (needs.verify_test_module_coverage.outputs.presentation_available == 'true')
-    name: Presentation contracts (${{ matrix.package }})
+    name: ${{ matrix.package == 'all' && 'Presentation contracts' || format('Presentation contracts ({0})', matrix.package) }}
     needs: [verify_test_module_coverage, image_source]
     permissions:
       contents: read
@@ -1838,11 +1838,13 @@ jobs:
       '["self-hosted","Linux","X64","appflowy-docker-amd64"]' || format('["af-cloud-test-{0}-{1}"]', github.run_id, github.run_attempt)) }}
     timeout-minutes: 180
     strategy:
-      # Two package guests leave room for acceptance and the two standard compilers.
+      # One native guest shares the Cargo target. Older tools retain the isolated fallback.
       max-parallel: 2
       fail-fast: false
       matrix:
-        package: [appflowy-cloud-ai, appflowy-presentation, appflowy-ai, gotrue]
+        package: >-
+          ${{ fromJSON(needs.verify_test_module_coverage.outputs.private_packages == 'true' &&
+          '["all"]' || '["appflowy-cloud-ai","appflowy-presentation","appflowy-ai","gotrue"]') }}
     services:
       postgres:
         image: ${{ needs.verify_test_module_coverage.outputs.private_packages != 'true' && 'pgvector/pgvector:pg16' || '' }}

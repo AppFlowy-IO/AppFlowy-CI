@@ -15,6 +15,7 @@ import presentation_acceptance_runner as acceptance
 import presentation_gateway_protocol as protocol
 import presentation_test_runner as runner
 import cloud_test_binaries as archive
+from test_pr_cleanup_workflows import evaluate_expression, event_context
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -570,7 +571,10 @@ class PresentationWorkflowTest(unittest.TestCase):
         job = WORKFLOW["jobs"]["presentation-contracts"]
         self.assertEqual(set(job["needs"]), {"image_source", "verify_test_module_coverage"})
         self.assertIn("needs.verify_test_module_coverage.outputs.presentation_available == 'true'", job["if"])
-        self.assertEqual(set(job["strategy"]["matrix"]["package"]), set(runner.POLICIES))
+        context = event_context(WORKFLOW)
+        context["needs"] = {"verify_test_module_coverage": {"outputs": {"private_packages": "false"}}}
+        packages = evaluate_expression(job["strategy"]["matrix"]["package"].strip()[3:-2], context)
+        self.assertCountEqual(packages, runner.POLICIES)
         self.assertFalse(job["strategy"]["fail-fast"])
         self.assertIn("presentation-contracts", WORKFLOW["jobs"]["results"]["needs"])
         self.assertEqual(job["services"]["postgres"]["ports"], ["5432:5432"])

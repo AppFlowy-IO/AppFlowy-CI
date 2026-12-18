@@ -1,13 +1,16 @@
 # Presentation CI coverage
 
-The implementation is in `cloud_integration_ci.yaml`. It adds four **Presentation contracts**
-jobs and the required **Presentation acceptance (native stack and Gateway)** job. All use the
-same immutable Cloud SHA as the image build and pinned CI tools from the public run. The four
-package checks start when source and coverage verification succeed. The native acceptance job
-also waits for the private dependency manifest. The final integration result includes the image
-build, package checks, and selected native acceptance job.
+The **Presentation contracts** job runs four packages on one disposable private guest.
+They share a Cargo target, with a separate invocation and fresh PostgreSQL container per
+package. Only the AI package starts Redis. A failure leaves the remaining packages eligible
+and fails the job. The private default branch must support this grouped runner. When it
+does not, or native contracts are disabled, four single-use jobs run with at most two at once.
 
-The package setup step has a 20-minute limit. It selects Ubuntu's primary archive on runners
+The required **Presentation acceptance (native stack and Gateway)** job waits for the
+private dependency manifest. Package checks can start after source and coverage verification.
+The final result requires both groups, the same immutable Cloud SHA and pinned tools.
+
+The fallback package setup step has a 20-minute limit. It selects Ubuntu's primary archive on runners
 configured with the Azure or US East 2 EC2 mirror and bounds retries before installing the
 test tools. These jobs use the runner's standard package cache.
 
@@ -21,7 +24,7 @@ nightly-only Backup qualification.
 
 ## Package execution
 
-Each package has its own runner, Cargo cache and Cargo invocation with its default features and
+Each package uses its own Cargo invocation with its default features and
 the `ci` profile. Cargo JSON identifies each executable and owning manifest; discovery and
 execution reuse those binaries from their package directory. `appflowy-presentation` includes
 all three Cargo integration targets as well as its library. The AI job selects only the
@@ -118,11 +121,10 @@ application Compose stack or seeded/developer database is reused. `redis-server`
 for source-owned loopback fixtures. `ffmpeg`, `ffprobe` and `pdftoppm` are installed, version-checked
 and supplied through explicit test executable variables before the two media bodies execute.
 
-The `appflowy-ai` package also owns a health-checked Redis 7 service on a dynamically mapped
-loopback port. `TEST_REDIS_URL` points only to that service; its 128 MiB `noeviction` policy sits
+The `appflowy-ai` package owns a health-checked Redis 7 service on a loopback port. `TEST_REDIS_URL` points only to that service; its 128 MiB `noeviction` policy sits
 inside a 256 MiB container limit. Setup verifies Redis responds before execution. Instruction
 cases create unique PostgreSQL schemas and Redis key prefixes and clean up their own state.
-The setup step resolves the mapped port and exports the verified URL through `GITHUB_ENV`;
+The fallback setup step resolves the mapped port and exports the verified URL through `GITHUB_ENV`;
 GitHub does not expose `job.services` in job-level environment expressions.
 
 `require_tests` rejects missing required names or insufficient ordinary discovery. New ignored
