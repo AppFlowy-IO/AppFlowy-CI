@@ -1,0 +1,196 @@
+"""Exercise public Desktop workflow steps with synthetic inputs and a fake Flutter CLI."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+import yaml
+
+from test_pr_cleanup_workflows import CI_REPO, evaluate_expression
+
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW = ROOT / ".github/workflows/desktop_flutter_public.yml"
+FLOW = yaml.safe_load(WORKFLOW.read_text())
+JOBS = FLOW["jobs"]
+STEPS = {s.get("name"): s for job in JOBS.values() for s in job["steps"]}
+FULL = "desktop_flutter_test_" + "a" * 64
+SMOKE = "desktop_flutter_smoke_" + "b" * 64
+SYNTHETIC = "ci/desktop-synthetic"
+
+
+class PublicDesktopWorkflowTest(unittest.TestCase):
+    def test_only_public_digest_tags_can_access_the_temporary_bundle(self):
+        self.assertEqual(FLOW[True], {"push": {"branches": [SYNTHETIC],
+                                               "tags": ["desktop_flutter_test_*", "desktop_flutter_smoke_*"]}})
+        self.assertEqual(FLOW["permissions"], {"contents": "read"})
+        self.assertNotRegex(str(FLOW), r"github\.token|Premium|cargo |upload-artifact|download-artifact")
+        self.assertEqual(str(FLOW).count("secrets"), 2)
+        self.assertEqual(str(FLOW).count("DESKTOP_BUNDLE"), 2)
+        for job in JOBS.values():
+            self.assertNotIn("permissions", job)
+            self.assertEqual(job["runs-on"], "ubuntu-latest")
+            validate, checkout, verify, fixture = job["steps"][:4]
+            for repo, ref, private, deleted, active in (
+                (CI_REPO, "refs/tags/" + FULL, False, False, True),
+                (CI_REPO, "refs/tags/" + SMOKE, False, False, True),
+                (CI_REPO, "refs/tags/" + FULL, False, True, False),
+                (CI_REPO, "refs/heads/main", False, False, False),
+                (CI_REPO, "refs/heads/" + SYNTHETIC, False, False, True),
+                (CI_REPO, "refs/heads/" + SYNTHETIC, False, True, False),
+                (CI_REPO, "refs/tags/" + FULL, True, False, False),
+                ("other/repo", "refs/tags/" + FULL, False, False, False),
+            ):
+                tag = ref.startswith("refs/tags/")
+                github = {"repository": repo, "ref": ref, "ref_type": "tag" if tag else "branch",
+                          "event": {"deleted": deleted, "repository": {"private": private}}}
+                self.assertEqual(evaluate_expression(job["if"], {"github": github}), active)
+                if active:
+                    self.assertEqual(evaluate_expression(validate["if"], {"github": github}), tag)
+                    self.assertEqual(evaluate_expression(verify["if"], {"github": github}), tag)
+                    self.assertEqual(evaluate_expression(fixture["if"], {"github": github}), not tag)
+            self.assertEqual(validate["name"], "Check the archive digest tag")
+            self.assertEqual(checkout["with"], {"ref": "${{ github.sha }}", "persist-credentials": False})
+            self.assertEqual(verify["working-directory"], ".")
+            self.assertEqual(verify["env"], {"DESKTOP_BUNDLE": "${{ secrets[github.ref_name] }}"})
+            self.assertEqual(verify["run"], "python3 -I -B .github/scripts/verify_desktop_flutter.py desktop")
+            self.assertEqual(fixture["working-directory"], ".")
+            self.assertEqual(fixture["run"], "python3 -I -B .github/scripts/desktop_flutter_fixture.py desktop")
+            self.assertNotIn("env", fixture)
+            for step in job["steps"]:
+                if "uses" in step:
+                    self.assertRegex(step["uses"], r"^(actions/checkout|subosito/flutter-action)@[0-9a-f]{40}$")
+        self.assertEqual(JOBS["test"]["needs"], "discover")
+        self.assertFalse(JOBS["test"]["strategy"]["fail-fast"])
+        self.assertEqual(JOBS["test"]["strategy"]["matrix"], "${{ fromJSON(needs.discover.outputs.matrix) }}")
+        self.assertEqual(STEPS["Install Flutter"]["with"]["flutter-version"], "${{ needs.discover.outputs.flutter }}")
+
+    def test_rejects_malformed_tags_before_the_verifier(self):
+        for tag in (FULL, SMOKE, FULL[:-1], SMOKE + "a", FULL.upper(), FULL[:-1] + "G",
+                    "other_" + "1" * 64, "desktop_flutter_test_$(false)"):
+            with self.subTest(tag=tag):
+                self.assertEqual(self.step("Check the archive digest tag", tag=tag) == 0, tag in (FULL, SMOKE))
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="public flutter ")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.app = self.root / "desktop/frontend/appflowy_flutter"
+        self.app.mkdir(parents=True)
+        self.stub("flutter", 'printf "%s\\\\0" "$@" > "$RUNNER_TEMP/args"; echo diagnostic; exit "$RESULT"')
+        self.stub("xvfb-run", 'shift 3; exec "$@"')
+        self.stub("dart", "exit 0")
+
+    def stub(self, name, script):
+        path = self.root / name
+        path.write_text("#!/bin/bash\n" + script + "\n")
+        path.chmod(0o755)
+
+    def step(self, name, index=0, result=0, tag=FULL):
+        step = STEPS[name]
+        env = {**FLOW["env"], "TEST_INDEX": str(index), "RESULT": str(result),
+               "PATH": f"{self.root}:{os.environ['PATH']}", "GITHUB_WORKSPACE": str(ROOT),
+               "GITHUB_OUTPUT": str(self.root / "outputs"), "RUNNER_TEMP": str(self.root),
+               "GITHUB_REF_NAME": tag, "GITHUB_REF": ("refs/heads/" if tag == SYNTHETIC else "refs/tags/") + tag}
+        run = subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], env=env,
+                             cwd=self.root if step.get("id") == "plan" else self.app,
+                             capture_output=True, text=True, timeout=10)
+        self.assertNotIn("diagnostic", run.stdout + run.stderr)
+        return run.returncode
+
+    def test_only_synthetic_dependencies_can_resolve_without_a_lockfile(self):
+        for ref in (SMOKE, FULL, SYNTHETIC):
+            self.assertEqual(self.step("Resolve Flutter dependencies", tag=ref), 0)
+            args = (self.root / "args").read_text().split("\0")[:-1]
+            self.assertEqual(args, ["pub", "get"] + ([] if ref == SYNTHETIC else ["--enforce-lockfile"]))
+
+    def test_discovers_all_numbered_runners_and_rejects_empty_or_unpinned_projects(self):
+        pin = self.app / ".fvmrc"
+        pin.write_text('{"flutter":"3.4.5"}')
+        runners = self.app / "integration_test"
+        runners.mkdir()
+        plan = "Discover Linux tests and Flutter version"
+        self.assertNotEqual(self.step(plan), 0)
+        for ref in (SMOKE, SYNTHETIC):
+            self.assertEqual(self.step(plan, tag=ref), 0)
+            outputs = dict(line.split("=", 1) for line in (self.root / "outputs").read_text().splitlines())
+            self.assertEqual(json.loads(outputs["matrix"]), {"include": [{"suite": "unit", "index": 1}]})
+        for suffix in ("12", "2", "0", "cloud", "3_extra"):
+            (runners / f"desktop_runner_{suffix}.dart").touch()
+        self.assertEqual(self.step(plan), 0)
+        outputs = dict(line.split("=", 1) for line in (self.root / "outputs").read_text().splitlines())
+        self.assertEqual(outputs["flutter"], "3.4.5")
+        cases = json.loads(outputs["matrix"])["include"]
+        self.assertEqual([(case["suite"], case["index"]) for case in cases], [
+            ("unit", 0), ("unit", 1), ("unit", 2), ("unit", 3), ("desktop", 2), ("desktop", 12), ("PDF", "UI"),
+        ])
+        guard = STEPS["Run calendar package tests"]["if"]
+        self.assertEqual([case for case in cases if evaluate_expression(guard, {"matrix": case})], [cases[0]])
+        pin.write_text('{"flutter":"stable"}')
+        self.assertNotEqual(self.step(plan), 0)
+
+    def test_unit_files_run_exactly_once_and_test_failures_propagate(self):
+        library = self.app / "linux/flutter/dart_ffi/libdart_ffi.so"
+        library.parent.mkdir(parents=True)
+        library.write_bytes(b"fixture")
+        (self.app / "test").mkdir()
+        private = self.root / "desktop/private-tests.json"
+        files = [f"test/example {n}_test.dart" for n in range(20)]
+        omitted = files[2:7]
+        private.write_text(json.dumps(omitted))
+        self.assertNotEqual(self.step("Run unit tests"), 0)
+        for name in set(files) - set(omitted):
+            (self.app / name).touch()
+        for index in range(4):
+            self.assertEqual(self.step("Run unit tests", index, 17), 17)
+            args = (self.root / "args").read_text().split("\0")
+            self.assertEqual([a for a in args if a.startswith("test/")],
+                             [p for p in sorted(files)[index::4] if p not in omitted])
+        for invalid in ([], omitted[:4], omitted[:4] + ["../other_test.dart"], [omitted[0]] * 5):
+            private.write_text(json.dumps(invalid))
+            self.assertNotEqual(self.step("Run unit tests"), 0)
+        self.assertEqual((self.app / ".sandbox/libdart_ffi.so").read_bytes(), b"fixture")
+        (self.app / "packages/appflowy_calendar").mkdir(parents=True)
+        self.assertEqual(self.step("Run calendar package tests", result=19), 19)
+        self.assertEqual(self.step("Run the desktop integration tests", 12, 23), 23)
+        self.assertIn("integration_test/desktop_runner_12.dart", (self.root / "args").read_text().split("\0"))
+
+    def test_pdf_ui_gate_requires_the_actual_non_skipped_test(self):
+        gate = "Run the required Linux PDF UI tests"
+        self.assertNotEqual(self.step(gate), 0)
+        contract = self.app.parent / "rust-lib/integration-test/pdf_export_contract.json"
+        contract.parent.mkdir(parents=True)
+        contract.write_text(json.dumps({"ui": {"entrypoint": "demo_test.dart", "required_tests": ["demo"]}}))
+        (self.app / "demo_test.dart").touch()
+        self.stub("git", "echo " + "a" * 40)
+        self.stub("flutter", 'cp "$RUNNER_TEMP/events" "$RUNNER_TEMP/pdf/test-events.jsonl"')
+        for skipped in (False, True):
+            events = [{"type": "testStart", "test": {"id": 1, "name": "demo"}},
+                      {"type": "testDone", "testID": 1, "result": "success", "skipped": skipped},
+                      {"type": "done", "success": True}]
+            (self.root / "events").write_text("\n".join(map(json.dumps, events)))
+            self.assertEqual(self.step(gate) == 0, not skipped)
+
+    def test_media_runner_checks_bundled_library_and_alias(self):
+        self.assertIn("APPFLOWY_PDFIUM_MODULE_PATH", STEPS["Prepare PDFium"]["run"])
+        self.assertIn("prepare_linux_mpv.py", STEPS["Build fixed libmpv for media tests"]["run"])
+        manifest = self.root / "linux-media-runtime/manifest.json"
+        manifest.parent.mkdir()
+        manifest.write_text(json.dumps({"library_sha256": hashlib.sha256(b"fixture").hexdigest()}))
+        library = self.app / "build/linux/x64/debug/bundle/lib/libmpv.so.2"
+        library.parent.mkdir(parents=True)
+        library.write_bytes(b"fixture")
+        gate = "Verify bundled media runtime"
+        self.assertNotEqual(self.step(gate), 0)
+        library.with_name("libmpv.so").symlink_to(library.name)
+        self.assertEqual(self.step(gate), 0)
+        library.write_bytes(b"changed")
+        self.assertNotEqual(self.step(gate), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

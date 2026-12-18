@@ -1,0 +1,68 @@
+"""Exercise the bundle and FFI on a public runner using only generated test data."""
+
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+
+verify = runpy.run_path(str(Path(__file__).with_name("verify_desktop_flutter.py")))
+FFI = verify["FFI"]
+PLUGIN = verify["PLUGIN"]
+APP = verify["APP"]
+
+
+def fixture(destination):
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp) / "input"
+        app = root / APP
+        (app / "lib").mkdir(parents=True)
+        (app / "test").mkdir()
+        (app / ".fvmrc").write_text('{"flutter": "3.44.9"}')
+        (app / "pubspec.yaml").write_text("""name: desktop_fixture
+environment:
+  sdk: ^3.6.0
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+""")
+        (app / "lib/probe.dart").write_text("""import 'dart:ffi';
+
+int probe(String path) {
+  final library = DynamicLibrary.open(path);
+  return library.lookupFunction<Int32 Function(), int Function()>('fixture_value')();
+}
+""")
+        omitted = [f"test/{letter}_test.dart" for letter in "acdef"]
+        (root / "private-tests.json").write_text(json.dumps(omitted))
+        # File b is at index 1 in the original suite, even after omitting the other five.
+        (app / "test/b_test.dart").write_text("""import 'package:flutter_test/flutter_test.dart';
+import 'package:desktop_fixture/probe.dart';
+
+void main() {
+  test('both prebuilt libraries survive staging and can be loaded', () {
+    expect(probe('.sandbox/libdart_ffi.so'), 42);
+    expect(probe('packages/super_native_extensions/linux/libsuper_native_extensions.so'), 17);
+  });
+}
+""")
+        for name, value in ((FFI, 42), (PLUGIN, 17)):
+            target = root / name
+            target.parent.mkdir(parents=True)
+            source = '#[no_mangle] pub extern "C" fn fixture_value() -> i32 { %d }' % value
+            subprocess.run(["rustc", "--crate-type=cdylib", "-C", "strip=symbols", "-o", target, "-"],
+                           input=source, text=True, check=True)
+        archive = root.parent / "fixture.tar.gz"
+        with tarfile.open(archive, "w:gz") as bundle:
+            for file in sorted(root.rglob("*")):
+                if file.is_file():
+                    bundle.add(file, arcname=file.relative_to(root), recursive=False)
+        verify["unpack"](archive, destination, hashlib.sha256(archive.read_bytes()).hexdigest())
+
+
+if __name__ == "__main__":
+    fixture(Path(sys.argv[1]))

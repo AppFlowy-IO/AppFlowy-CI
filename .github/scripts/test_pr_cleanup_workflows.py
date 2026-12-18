@@ -123,7 +123,7 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
             self.assertEqual(evaluate_expression(job["if"], {"github": {"event": {
                 "pull_request": {"draft": draft}}}}), not draft)
 
-    def test_no_public_application_entry_points(self):
+    def test_public_entry_points_are_limited_to_checks_and_isolated_flutter(self):
         # Include manual, webhook, scheduled and workflow_run paths in this check.
         for name, flow in self.workflows.items():
             with self.subTest(name=name):
@@ -134,6 +134,14 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
                     checkout = flow["jobs"]["workflow-tests"]["steps"][0]
                     self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
                     self.assertEqual(checkout["with"]["persist-credentials"], "false")
+                elif name == "desktop_flutter_public.yml":
+                    self.assertEqual(flow["on"], {"push": {
+                        "branches": ["ci/desktop-synthetic"],
+                        "tags": ["desktop_flutter_test_*", "desktop_flutter_smoke_*"],
+                    }})
+                    self.assertEqual(flow["permissions"], {"contents": "read"})
+                    self.assertNotIn("Premium", str(flow))
+                    self.assertNotIn("secrets.", str(flow))
                 else:
                     self.assertEqual(set(flow["on"]), {"workflow_call"})
 
