@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 
 
 def references(lock, selected):
@@ -41,6 +42,58 @@ def compose_fixtures(services, locked):
             and FIXTURE_IMAGE.fullmatch(spec.get("image", ""))}
 
 
+class RegistryError(RuntimeError):
+    """Only fixed diagnostic categories may leave the registry client."""
+
+
+def registry_error(stderr):
+    message = (stderr or "").lower()
+    # A port, tag or path component can itself contain a three-digit number.
+    status = re.search(r"(?:^|status(?: code)?[ :]+|http/[\d.]+ )([45]\d\d)\b", message, re.MULTILINE)
+    code = int(status[1]) if status else None
+    if code in (401, 403) or any(term in message for term in ("unauthorized", "denied", "authentication required")):
+        return "access denied", False
+    if code == 429 or any(term in message for term in ("too many requests", "toomanyrequests", "rate limit")):
+        return "rate limited", False
+    if any(term in message for term in ("manifest unknown", "no matching manifest", "name unknown")):
+        return "image unavailable", False
+    if "no space left on device" in message:
+        return "insufficient disk space", False
+    if code in (500, 502, 503, 504) or any(term in message for term in (
+            "500 internal server error", "502 bad gateway", "503 service unavailable", "504 gateway timeout",
+            "i/o timeout", "tls handshake timeout", "context deadline exceeded", "unexpected eof",
+            "connection reset by peer", "temporary failure in name resolution", "client.timeout exceeded")):
+        return "temporary network or registry failure", True
+    return "unclassified registry failure", False
+
+
+def registry_command(docker, command, env, stdin=None):
+    # Keep the original per-image deadline across all attempts. Never include
+    # stderr, the command line or an image reference in an Actions annotation.
+    operation = command[0]
+    deadline = time.monotonic() + 300
+    for delay in (2, 5, 0):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            result = subprocess.run(docker + command, input=stdin, text=True, env=env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                    timeout=remaining, errors="replace")
+        except subprocess.TimeoutExpired:
+            break
+        if result.returncode == 0:
+            return
+        reason, transient = registry_error(result.stderr)
+        if operation != "pull" or not transient or not delay:
+            raise RegistryError(f"Docker {operation} failed ({reason})")
+        if time.monotonic() + delay >= deadline:
+            break
+        print(f"::warning::Temporary Docker pull failure. Retrying in {delay} seconds.", flush=True)
+        time.sleep(delay)
+    raise RegistryError(f"Docker {operation} reached its time limit")
+
+
 def pull_images(images, username, token):
     # Docker writes its login to this directory. Only trusted pulls run while it exists.
     # Child processes receive no registry secret variables. Never log Docker diagnostics
@@ -50,16 +103,15 @@ def pull_images(images, username, token):
         raise ValueError("Missing Docker Hub credentials")
     with tempfile.TemporaryDirectory(prefix="cloud-registry-", dir=env["RUNNER_TEMP"]) as config:
         docker = ["docker", "--config", config]
-        def invoke(command, stdin=None):
-            result = subprocess.run(docker + command, input=stdin, text=True, env=env,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
-            if result.returncode:
-                raise RuntimeError("Authenticated dependency preparation failed")
+
+        def pull(image):
+            registry_command(docker, ["pull", "--quiet", image], env)
+
         Path(config, "config.json").write_text('{"auths":{"https://index.docker.io/v1/":{}}}')
         try:
-            invoke(["login", "--username", username, "--password-stdin"], token + "\n")
+            registry_command(docker, ["login", "--username", username, "--password-stdin"], env, token + "\n")
             with ThreadPoolExecutor(max_workers=3) as pool:
-                list(pool.map(lambda image: invoke(["pull", "--quiet", image]), images))
+                list(pool.map(pull, images))
         finally:
             subprocess.run(docker + ["logout"], env=env, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=30, check=False)
@@ -143,5 +195,11 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except RegistryError as error:
+        raise SystemExit(f"::error::{error}") from None
+    except subprocess.TimeoutExpired:
+        raise SystemExit("::error::Docker setup or cleanup reached its time limit") from None
+    except subprocess.CalledProcessError:
+        raise SystemExit("::error::Docker Compose configuration or image tagging failed") from None
     except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError):
         raise SystemExit("::error::Could not prepare the private dependency images")

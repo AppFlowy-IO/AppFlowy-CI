@@ -195,7 +195,7 @@ class PublishedImageTests(unittest.TestCase):
                     calls.append((cmd, kwargs))
                     self.assertNotIn("REGISTRY_TOKEN", kwargs["env"])
                     self.assertIs(kwargs["stdout"], subprocess.DEVNULL)
-                    self.assertIs(kwargs["stderr"], subprocess.DEVNULL)
+                    self.assertIs(kwargs["stderr"], subprocess.DEVNULL if "logout" in cmd else subprocess.PIPE)
                     self.assertTrue(Path(cmd[2], "config.json").is_file())
                     return subprocess.CompletedProcess(cmd, int(failure and "pull" in cmd))
                 with patch.object(images.subprocess, "run", side_effect=run):
@@ -207,6 +207,69 @@ class PublishedImageTests(unittest.TestCase):
                 self.assertEqual([c[0][3] for c in calls], ["login","pull","logout"])
                 self.assertEqual(calls[0][1]["input"], "private\n")
                 self.assertFalse(Path(calls[0][0][2]).exists())
+
+    def test_transient_pull_only_retries_the_failed_image_without_logging_diagnostics(self):
+        calls = []
+        output = io.StringIO()
+
+        def run(cmd, **kwargs):
+            calls.append(cmd[3:])
+            fail = "pull" in cmd and cmd[-1] == "fixture-b" and calls.count(cmd[3:]) == 1
+            return subprocess.CompletedProcess(cmd, int(fail), stderr="fixture-b?token=secret: unexpected EOF")
+
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, RUNNER_TEMP=tmp),
+              patch.object(images.subprocess, "run", side_effect=run),
+              patch.object(images.time, "sleep") as sleep, redirect_stdout(output)):
+            images.pull_images(["fixture-a", "fixture-b"], "user", "secret")
+            self.assertFalse(list(Path(tmp).iterdir()))
+        self.assertEqual(calls[0][0], "login")
+        self.assertCountEqual(calls[1:-1], [["pull", "--quiet", name]
+                                            for name in ("fixture-a", "fixture-b", "fixture-b")])
+        self.assertEqual(calls[-1], ["logout"])
+        sleep.assert_called_once_with(2)
+        self.assertIn("Retrying", output.getvalue())
+        self.assertNotIn("fixture-b", output.getvalue())
+        self.assertNotIn("secret", output.getvalue())
+
+    def test_registry_errors_expose_only_a_category_and_do_not_retry_login_or_permanent_errors(self):
+        for operation, diagnostic, reason in [
+            ("pull", "denied", "access denied"),
+            ("pull", "unexpected status code: 403", "access denied"),
+            ("pull", "TooManyRequests", "rate limited"),
+            ("pull", "HTTP/1.1 429", "rate limited"),
+            ("pull", "no matching manifest", "image unavailable"),
+            ("pull", "no space left on device", "insufficient disk space"),
+            ("pull", "opaque failure example.test:503/some/500", "unclassified registry failure"),
+            ("login", "TLS handshake timeout", "temporary network or registry failure"),
+        ]:
+            failure = subprocess.CompletedProcess([], 1, stderr=f"{diagnostic} https://example.test/?key=secret")
+            with (self.subTest(diagnostic=diagnostic), patch.object(images.subprocess, "run", return_value=failure) as run,
+                  patch.object(images.time, "sleep") as sleep):
+                with self.assertRaises(images.RegistryError) as caught:
+                    images.registry_command(["docker"], [operation, "fixture"], {})
+                self.assertEqual(str(caught.exception), f"Docker {operation} failed ({reason})")
+                run.assert_called_once()
+                sleep.assert_not_called()
+
+    def test_registry_retries_share_one_deadline_and_stop_after_three_attempts(self):
+        failure = subprocess.CompletedProcess([], 1, stderr="503 Service Unavailable")
+        with (patch.object(images.subprocess, "run", return_value=failure) as run,
+              patch.object(images.time, "monotonic", side_effect=[0, 0, 10, 12, 15, 20]),
+              patch.object(images.time, "sleep") as sleep, redirect_stdout(io.StringIO()),
+              self.assertRaisesRegex(images.RegistryError, "temporary network or registry failure")):
+            images.registry_command(["docker"], ["pull", "fixture"], {})
+        self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list], [300, 288, 280])
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 5])
+
+        for outcome in (failure, subprocess.TimeoutExpired(["docker", "secret"], 300)):
+            with (patch.object(images.subprocess, "run", side_effect=[outcome]) as run,
+                  patch.object(images.time, "monotonic", side_effect=[0, 0, 299]),
+                  patch.object(images.time, "sleep") as sleep,
+                  self.assertRaises(images.RegistryError) as caught):
+                images.registry_command(["docker"], ["pull", "fixture"], {})
+            self.assertEqual(str(caught.exception), "Docker pull reached its time limit")
+            run.assert_called_once()
+            sleep.assert_not_called()
 
     def test_outage_aliases_must_match_the_pinned_repository(self):
         pinned = "docker.io/appflowyinc/example@sha256:" + "b" * 64
