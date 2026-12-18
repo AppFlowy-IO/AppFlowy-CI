@@ -44,6 +44,41 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      # Discovery and each worker use separate VMs. Only the smoke tag may join.
+      - &join_tailnet
+        name: Join the private Desktop network
+        if: &use_tailnet >-
+          startsWith(github.ref, 'refs/tags/desktop_flutter_smoke_') &&
+          endsWith(vars.DESKTOP_BUNDLE_ORIGIN, '.ts.net')
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ vars.DESKTOP_TS_CLIENT_ID }}
+          audience: ${{ vars.DESKTOP_TS_AUDIENCE }}
+          tags: tag:desktop-ci
+          args: --accept-routes=false --shields-up
+          use-cache: false
+          log-mode: quiet
+
+      # A 401 confirms connectivity without claiming a single-use download.
+      - &check_tailnet
+        name: Wait for private HTTPS
+        if: *use_tailnet
+        working-directory: .
+        env: &bundle_origin
+          DESKTOP_BUNDLE_ORIGIN: ${{ vars.DESKTOP_BUNDLE_ORIGIN }}
+        run: |
+          [[ "$DESKTOP_BUNDLE_ORIGIN" =~ ^https://[a-z0-9.-]+\.ts\.net$ ]] || exit 1
+          for attempt in {1..15}; do
+            if status=$(curl --silent --noproxy '*' --proto '=https' --max-time 5 \
+                --output /dev/null --write-out '%{http_code}' "$DESKTOP_BUNDLE_ORIGIN/v1/") &&
+                [[ "$status" == 401 ]]; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::Check the private HTTPS route, Tailscale grants and bundle service."
+          exit 1
+
       - name: Plan the synthetic smoke test
         id: synthetic
         if: github.ref == 'refs/heads/ci/desktop-synthetic'
@@ -55,8 +90,7 @@ jobs:
       - name: Discover Linux tests and Flutter version
         id: plan
         if: github.ref_type == 'tag'
-        env: &bundle_origin
-          DESKTOP_BUNDLE_ORIGIN: ${{ vars.DESKTOP_BUNDLE_ORIGIN }}
+        env: *bundle_origin
         run: |
           python3 -I -B - <<'PY'
           import json, os, re, runpy
@@ -108,6 +142,8 @@ jobs:
     steps:
       - *validate_tag
       - *checkout
+      - *join_tailnet
+      - *check_tailnet
       # Each matrix worker has a fresh checkout. Verify before any project code runs.
       - name: Download and verify the temporary project and native libraries
         if: github.ref_type == 'tag'

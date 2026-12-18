@@ -25,6 +25,8 @@ PLAN = "Discover Linux tests and Flutter version"
 SYNTHETIC_PLAN = "Plan the synthetic smoke test"
 DOWNLOAD = "Download and verify the temporary project and native libraries"
 FIXTURE = "Generate the synthetic Flutter project"
+JOIN = "Join the private Desktop network"
+READY = "Wait for private HTTPS"
 
 
 class PublicDesktopWorkflowTest(unittest.TestCase):
@@ -35,11 +37,13 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertNotRegex(str(FLOW), r"secrets|github\.token|Premium|cargo |upload-artifact|download-artifact")
         self.assertEqual(set(JOBS), {"discover", "test"})
         self.assertEqual({name for name, step in STEPS.items() if "DESKTOP_BUNDLE_ORIGIN" in str(step)},
-                         {PLAN, DOWNLOAD})
-        for name in (PLAN, DOWNLOAD):
+                         {JOIN, READY, PLAN, DOWNLOAD})
+        for name in (READY, PLAN, DOWNLOAD):
             self.assertEqual(STEPS[name]["env"], {"DESKTOP_BUNDLE_ORIGIN": "${{ vars.DESKTOP_BUNDLE_ORIGIN }}"})
-        self.assertEqual([step["name"] for step in JOBS["discover"]["steps"][2:]], [SYNTHETIC_PLAN, PLAN])
-        self.assertEqual([step["name"] for step in JOBS["test"]["steps"][2:4]], [DOWNLOAD, FIXTURE])
+        self.assertEqual([step["name"] for step in JOBS["discover"]["steps"][2:]],
+                         [JOIN, READY, SYNTHETIC_PLAN, PLAN])
+        self.assertEqual([step["name"] for step in JOBS["test"]["steps"][2:6]],
+                         [JOIN, READY, DOWNLOAD, FIXTURE])
         self.assertEqual(JOBS["discover"]["outputs"], {
             key: "${{ steps.plan.outputs." + key + " || steps.synthetic.outputs." + key + " }}"
             for key in ("flutter", "matrix")
@@ -64,14 +68,15 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
                 self.assertEqual(evaluate_expression(job["if"], {"github": github}), active)
                 if active:
                     self.assertEqual(evaluate_expression(validate["if"], {"github": github}), tag)
-                    for step in job["steps"][2:4]:
+                    for step in job["steps"][4:6]:
                         self.assertEqual(evaluate_expression(step["if"], {"github": github}),
                                          tag == (step["name"] in (PLAN, DOWNLOAD)))
             self.assertEqual(validate["name"], "Check the archive digest tag")
             self.assertEqual(checkout["with"], {"ref": "${{ github.sha }}", "persist-credentials": False})
             for step in job["steps"]:
                 if "uses" in step:
-                    self.assertRegex(step["uses"], r"^(actions/checkout|subosito/flutter-action)@[0-9a-f]{40}$")
+                    self.assertRegex(step["uses"],
+                                     r"^(actions/checkout|subosito/flutter-action|tailscale/github-action)@[0-9a-f]{40}$")
         self.assertEqual(STEPS[DOWNLOAD]["working-directory"], ".")
         self.assertEqual(STEPS[DOWNLOAD]["run"], "python3 -I -B .github/scripts/verify_desktop_flutter.py desktop")
         fixture = STEPS[FIXTURE]
@@ -85,6 +90,32 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertFalse(JOBS["test"]["strategy"]["fail-fast"])
         self.assertEqual(JOBS["test"]["strategy"]["matrix"], "${{ fromJSON(needs.discover.outputs.matrix) }}")
         self.assertEqual(STEPS["Install Flutter"]["with"]["flutter-version"], "${{ needs.discover.outputs.flutter }}")
+
+    def test_both_tag_jobs_use_scoped_federation_before_contacting_the_service(self):
+        for job in JOBS.values():
+            join, ready = job["steps"][2:4]
+            self.assertEqual(join["if"], ready["if"])
+            self.assertEqual(join["if"], "startsWith(github.ref, 'refs/tags/desktop_flutter_smoke_') && "
+                             "endsWith(vars.DESKTOP_BUNDLE_ORIGIN, '.ts.net')")
+            self.assertEqual(join["uses"], "tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c")
+            self.assertEqual(join["with"]["tags"], "tag:desktop-ci")
+            self.assertEqual(join["with"]["oauth-client-id"], "${{ vars.DESKTOP_TS_CLIENT_ID }}")
+            self.assertEqual(join["with"]["audience"], "${{ vars.DESKTOP_TS_AUDIENCE }}")
+            self.assertEqual(ready["working-directory"], ".")
+
+    def test_private_probe_requires_401_without_authentication_or_claiming_the_file(self):
+        self.stub("curl", 'printf "%s\\n" "$@" > "$RUNNER_TEMP/curl-args"; echo "$RESPONSE"')
+        self.stub("sleep", "exit 0")
+        origin = "https://ci.example.ts.net"
+        for code in ("401", "200", "503"):
+            env = {"PATH": str(self.root), "RUNNER_TEMP": str(self.root), "RESPONSE": code,
+                   "DESKTOP_BUNDLE_ORIGIN": origin}
+            result = subprocess.run(["/bin/bash", "-eo", "pipefail", "-c", STEPS[READY]["run"]],
+                                    cwd=self.root, env=env, capture_output=True)
+            self.assertEqual(result.returncode == 0, code == "401")
+            args = (self.root / "curl-args").read_text().splitlines()
+            self.assertEqual(args[-1], origin + "/v1/")
+            self.assertNotIn("Authorization", str(args))
 
     def test_application_commands_do_not_inherit_oidc_credentials(self):
         shell = JOBS["test"]["defaults"]["run"]["shell"]
