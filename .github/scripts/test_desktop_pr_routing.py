@@ -1,6 +1,8 @@
 """Exercise both private runner selectors against real pull_request event shapes."""
 
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -46,6 +48,51 @@ class DesktopPullRequestRoutingTest(unittest.TestCase):
                 if eligible and (workflow == "rust" or shard == 1):
                     expected = f"desktop-{workflow}-linux-x64"
                 self.assertEqual(render_expression(job["runs-on"], context), expected)
+
+    def test_reused_runner_restores_all_files_after_a_sparse_checkout(self):
+        guards = []
+        for workflow, job in (("rust", "lint"), ("rust", "test"), ("flutter", "unit_test")):
+            steps = self.jobs[workflow][job]["steps"]
+            checkout = next(i for i, step in enumerate(steps)
+                            if step.get("name") == "Checkout private repository")
+            guard = steps[checkout - 1]
+            self.assertEqual(guard["if"], "runner.environment == 'self-hosted'")
+            guards.append(guard["run"])
+        self.assertEqual(len(set(guards)), 1)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+
+            def git(*args):
+                subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+            def prepare():
+                subprocess.run(["bash", "-eo", "pipefail", "-c", guards[0]], cwd=root, check=True)
+
+            prepare()  # Fresh runner.
+            git("init", "-q")
+            cargo = root / "frontend/rust-lib/Cargo.toml"
+            cargo.parent.mkdir(parents=True)
+            cargo.touch()
+            (root / "smoke").touch()
+            git("add", ".")
+            git("-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+
+            # Reproduce checkout v4's non-cone checkout followed by a full one.
+            (root / ".git/info").mkdir(exist_ok=True)
+            for _ in range(2):
+                git("config", "--local", "core.sparseCheckout", "true")
+                with (root / ".git/info/sparse-checkout").open("a") as patterns:
+                    patterns.write("/smoke\n")
+                git("checkout", "--force", "HEAD")
+                self.assertFalse(cargo.exists())
+                prepare()
+                git("sparse-checkout", "disable")
+                git("config", "--local", "--unset-all", "extensions.worktreeConfig")
+                git("checkout", "--force", "HEAD")
+                self.assertTrue(cargo.exists())
+                prepare()  # Full checkout is already clean.
 
     def test_trusted_pr_checks_out_head_not_merge_commit(self):
         self.check_route(eligible=True)

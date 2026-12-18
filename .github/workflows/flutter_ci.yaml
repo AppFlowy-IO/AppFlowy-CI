@@ -611,6 +611,15 @@ jobs:
     timeout-minutes: 60
 
     steps:
+      - name: Restore full checkout after a sparse job
+        if: runner.environment == 'self-hosted'
+        # checkout v4 disables sparse mode in config.worktree, then stops
+        # reading that file. Clear the leftover flag in this CI checkout only.
+        run: |
+          if [[ -d .git && ! -L .git ]] && git config --local --get core.sparseCheckout >/dev/null; then
+            git config --local --unset-all core.sparseCheckout
+          fi
+
       - name: Checkout private repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
