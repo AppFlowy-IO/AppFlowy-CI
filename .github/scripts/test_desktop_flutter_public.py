@@ -86,6 +86,18 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertEqual(JOBS["test"]["strategy"]["matrix"], "${{ fromJSON(needs.discover.outputs.matrix) }}")
         self.assertEqual(STEPS["Install Flutter"]["with"]["flutter-version"], "${{ needs.discover.outputs.flutter }}")
 
+    def test_application_commands_do_not_inherit_oidc_credentials(self):
+        shell = JOBS["test"]["defaults"]["run"]["shell"]
+        self.assertIn("-u ACTIONS_ID_TOKEN_REQUEST_TOKEN", shell)
+        self.assertIn("-u ACTIONS_ID_TOKEN_REQUEST_URL", shell)
+        for step in JOBS["test"]["steps"]:
+            if step.get("shell") == "bash":
+                self.assertIn(step["name"], {"Check the archive digest tag",
+                              "Download and verify the temporary project and native libraries",
+                              "Generate the synthetic Flutter project"})
+            else:
+                self.assertNotIn("shell", step)
+
     def test_rejects_malformed_tags_before_the_verifier(self):
         for tag in (FULL, SMOKE, FULL[:-1], SMOKE + "a", FULL.upper(), FULL[:-1] + "G",
                     "other_" + "1" * 64, "desktop_flutter_test_$(false)"):

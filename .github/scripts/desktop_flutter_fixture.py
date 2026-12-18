@@ -81,11 +81,14 @@ int probe(String path) {
         omitted = [f"test/{letter}_test.dart" for letter in "acdef"]
         (root / "private-tests.json").write_text(json.dumps(omitted))
         # File b is at index 1 in the original suite, even after omitting the other five.
-        (app / "test/b_test.dart").write_text("""import 'package:flutter_test/flutter_test.dart';
+        (app / "test/b_test.dart").write_text("""import 'dart:io';
+import 'package:flutter_test/flutter_test.dart';
 import 'package:desktop_fixture/probe.dart';
 
 void main() {
   test('both prebuilt libraries survive staging and can be loaded', () {
+    expect(Platform.environment.containsKey('ACTIONS_ID_TOKEN_REQUEST_TOKEN'), isFalse);
+    expect(Platform.environment.containsKey('ACTIONS_ID_TOKEN_REQUEST_URL'), isFalse);
     expect(probe('.sandbox/libdart_ffi.so'), 42);
     expect(probe('packages/super_native_extensions/linux/libsuper_native_extensions.so'), 17);
   });

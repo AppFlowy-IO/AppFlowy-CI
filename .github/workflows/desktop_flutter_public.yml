@@ -98,7 +98,9 @@ jobs:
     defaults:
       run:
         working-directory: desktop/frontend/appflowy_flutter
-        shell: bash
+        # Only the trusted transfer step needs to mint tokens. Do not pass the
+        # job's OIDC request credentials down to Flutter or package build hooks.
+        shell: /usr/bin/env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail {0}
     env:
       TEST_INDEX: ${{ matrix.index }}
       DISABLE_EVENT_LOG: "true"
@@ -110,12 +112,14 @@ jobs:
       - name: Download and verify the temporary project and native libraries
         if: github.ref_type == 'tag'
         working-directory: .
+        shell: bash
         env: *bundle_origin
         run: python3 -I -B .github/scripts/verify_desktop_flutter.py desktop
 
       - name: Generate the synthetic Flutter project
         if: github.ref == 'refs/heads/ci/desktop-synthetic'
         working-directory: .
+        shell: bash
         run: |
           python3 -m venv "$RUNNER_TEMP/fixture"
           "$RUNNER_TEMP/fixture/bin/python3" -m pip install --no-cache-dir -r .github/scripts/desktop_bundle_requirements.txt
