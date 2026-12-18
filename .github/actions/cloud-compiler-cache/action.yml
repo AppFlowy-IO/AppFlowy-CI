@@ -1,0 +1,29 @@
+name: Cloud compiler cache
+description: Prefer the guest's isolated disk, falling back to the private caller's cache.
+outputs:
+  backend:
+    description: The verified compiler cache or disabled
+    value: ${{ steps.start.outputs.backend || 'disabled' }}
+runs:
+  using: composite
+  steps:
+    - id: local
+      shell: bash
+      run: |
+        if [[ -f /run/ci-sccache && -x /opt/ci-sccache/bin/sccache && -w "${SCCACHE_DIR:-}" ]]; then
+          echo 'available=true' >> "$GITHUB_OUTPUT"
+        fi
+    - name: Install sccache for GitHub cache v2
+      id: install
+      if: steps.local.outputs.available != 'true'
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      with:
+        version: v0.20.1
+        disable_annotations: true
+      continue-on-error: true
+    - id: start
+      shell: bash
+      env:
+        LOCAL_CACHE: ${{ steps.local.outputs.available || 'false' }}
+        INSTALL_OUTCOME: ${{ steps.install.outcome }}
+      run: bash "$GITHUB_ACTION_PATH/start.sh"

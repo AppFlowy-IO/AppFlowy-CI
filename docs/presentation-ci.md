@@ -1,18 +1,19 @@
 # Presentation CI coverage
 
-The **Presentation contracts** job runs four packages on one disposable private guest.
+The **Presentation contracts** job builds four packages from source on one disposable private ARM64 guest.
 They share a Cargo target, with a separate invocation and fresh PostgreSQL container per
 package. Only the AI package starts Redis. A failure leaves the remaining packages eligible
 and fails the job. The private default branch must support this grouped runner. When it
 does not, or native contracts are disabled, four single-use jobs run with at most two at once.
 
 The required **Presentation acceptance (native stack and Gateway)** job waits for the
-private dependency manifest. Package checks can start after source and coverage verification.
+private dependency manifest and uses AMD64 for the published images. Package checks can start after source and coverage verification.
 The final result requires both groups, the same immutable Cloud SHA and pinned tools.
 
 The fallback package setup step has a 20-minute limit. It selects Ubuntu's primary archive on runners
 configured with the Azure or US East 2 EC2 mirror and bounds retries before installing the
-test tools. These jobs use the runner's standard package cache.
+test tools. Installation waits up to three minutes for a background package update to release
+the dpkg lock. These jobs use the runner's standard package cache.
 
 On 2026-10-30, fetched AppFlowy-CI `origin/main` was
 `5702dcbb32252bbf466b6d9a660d2aa2be165519`. It already runs the `appflowy-ai` service package in

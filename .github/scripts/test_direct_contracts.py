@@ -137,8 +137,12 @@ class DirectContractTests(unittest.TestCase):
                     def evaluate(field):
                         return evaluate_expression(field.strip()[3:-2], context)
                     private = flag == "true"
-                    expected = ["self-hosted", "Linux", "X64", "appflowy-docker-amd64"] if private else ["af-cloud-test-900-2"]
+                    expected = (["self-hosted", "Linux", "ARM64", "appflowy-docker", "appflowy-docker-host"]
+                                if private else ["af-cloud-test-900-2"])
                     self.assertEqual(evaluate(job["runs-on"]), expected)
+                    install = next(step for step in job["steps"]
+                                   if step.get("name") == "Install presentation test prerequisites")
+                    self.assertEqual(evaluate_expression(install["if"], context), not private)
                     self.assertEqual(job["strategy"]["max-parallel"], 2)
                     self.assertEqual(evaluate(job["services"]["postgres"]["image"]),
                                      "" if private else "pgvector/pgvector:pg16")

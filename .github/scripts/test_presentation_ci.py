@@ -532,6 +532,7 @@ class PresentationWorkflowTest(unittest.TestCase):
                 script = tools["with"]["path"] + '/.github/scripts/configure_flutter_apt.py" --network-only'
                 self.assertLess(install["run"].index(script), install["run"].index("apt-get update"))
                 self.assertLess(install["run"].index("apt-get update"), install["run"].index("apt-get install"))
+                self.assertIn("apt-get install -o DPkg::Lock::Timeout=180 -y", install["run"])
                 self.assertGreater(install["timeout-minutes"], 0)
                 limit = WORKFLOW["jobs"][name]["timeout-minutes"]
                 if name == "presentation-acceptance":
@@ -586,7 +587,7 @@ class PresentationWorkflowTest(unittest.TestCase):
         self.assertEqual(checkout["with"]["ref"], "${{ needs.image_source.outputs.sha }}")
         cache = next(step for step in WORKFLOW["jobs"]["test"]["steps"]
                      if step.get("id") == "cargo_cache")
-        self.assertEqual(cache["with"]["cache-targets"], "${{ env.CLOUD_CACHE_GROUP != 'root' }}")
+        self.assertIs(cache["with"]["cache-targets"], False)
 
     def test_standalone_loop_routes_presentation_to_the_required_owner(self):
         job = WORKFLOW["jobs"]["test"]

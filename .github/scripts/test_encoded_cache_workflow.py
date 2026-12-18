@@ -40,10 +40,11 @@ def step_by_id(job, step_id):
     return next(step for step in job["steps"] if step.get("id") == step_id)
 
 
-def evaluate(expression, matrix, private=False):
+def evaluate(expression, matrix, private=False, writer=True):
     """Evaluate a job's `${{ }}` matrix expression with GitHub's operators and functions."""
     source = re.fullmatch(r"\$\{\{(.*)\}\}", expression.strip(), re.DOTALL)[1]
     source = source.replace("needs.verify_test_module_coverage.outputs.private_contracts", repr(str(private).lower()))
+    source = source.replace("env.CLOUD_CACHE_WRITE", repr(str(writer).lower()))
     source = re.sub(r"\bmatrix\.(\w+)", r"matrix.get('\1')", source)
     source = re.sub(r"!(?!=)", " not ", source.replace("&&", " and ").replace("||", " or "))
     functions = {
@@ -306,6 +307,7 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
                 self.assertEqual(evaluate(job["timeout-minutes"], entry, private=True),
                                  140 if entry.get("shard") else 320 if entry["phase"] == "permission" else 200)
                 self.assertIs(evaluate(cache["with"]["save-if"], entry), saves)
+                self.assertFalse(evaluate(cache["with"]["save-if"], entry, writer=False))
                 self.assertEqual(evaluate(job["env"]["APPFLOWY_PERMISSION_OWNER_SHARD"], entry),
                                  entry.get("shard"))
         # Eight shards stay within the 120-minute budget and keep one cache writer.
@@ -326,7 +328,7 @@ class EncodedCacheWorkflowTest(unittest.TestCase):
         self.assertEqual(len(keys), 3, "each phase must retain its own immutable snapshot")
         # Permission shards share their phase's one key; only the first shard saves it.
         self.assertEqual(inputs["key"], "encoded-cache-parallel-ci-${{ matrix.phase }}")
-        self.assertEqual(inputs["save-if"], "${{ !matrix.shard || startsWith(matrix.shard, '1/') }}")
+        self.assertIn("env.CLOUD_CACHE_WRITE == 'true' &&", inputs["save-if"])
         for name in job["env"]:
             # rust-cache hashes CARGO*/RUST* variables into the key; a shard must not change it.
             if name.startswith(("CARGO", "CC", "CFLAGS", "CXX", "CMAKE", "RUST")):
