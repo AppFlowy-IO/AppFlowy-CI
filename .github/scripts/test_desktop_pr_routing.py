@@ -24,12 +24,11 @@ class DesktopPullRequestRoutingTest(unittest.TestCase):
     def check_route(self, *, eligible=False, github=None, event=None, pr=None, inputs=None):
         pull_request = {
             "head": {"repo": {"full_name": DESKTOP_REPO}, "sha": HEAD},
-            "user": {"login": "maintainer"}, "author_association": "MEMBER",
             "state": "open", "draft": False, **(pr or {}),
         }
         context = {
             "github": {
-                "repository": DESKTOP_REPO, "event_name": "pull_request", "actor": "maintainer",
+                "repository": DESKTOP_REPO, "event_name": "pull_request",
                 "sha": MERGE, "run_attempt": "1",
                 "event": {"repository": {"private": True}, "action": "synchronize",
                           "pull_request": pull_request, **(event or {})},
@@ -50,7 +49,9 @@ class DesktopPullRequestRoutingTest(unittest.TestCase):
 
     def test_trusted_pr_checks_out_head_not_merge_commit(self):
         self.check_route(eligible=True)
-        self.check_route(eligible=True, event={"action": "ready_for_review"})
+        for action in ("ready_for_review", "opened", "reopened"):
+            self.check_route(eligible=True, event={"action": action})
+        self.check_route(eligible=True, pr={"author_association": "NONE"})
         self.check_route(inputs={"pr_ref": MERGE})
         self.check_route(inputs={"pr_ref": "c" * 40})
         self.check_route(inputs={"self_hosted": False, "self_hosted_unit": False})
@@ -59,8 +60,9 @@ class DesktopPullRequestRoutingTest(unittest.TestCase):
 
     def test_untrusted_pr_never_uses_a_persistent_runner(self):
         self.check_route(github={"event_name": "pull_request_target"})
-        self.check_route(github={"actor": "someone-else"})
         self.check_route(pr={"head": {"repo": {"full_name": "other/fork"}, "sha": HEAD}})
-        self.check_route(pr={"author_association": "CONTRIBUTOR"})
+        self.check_route(inputs={"cloud_image_run_id": "123"})
         self.check_route(pr={"draft": True})
-        self.check_route(pr={"state": "closed"})
+        for action in ("closed", "converted_to_draft", "edited", ""):
+            self.check_route(event={"action": action})
+        self.check_route(pr={"head": {"repo": {"full_name": DESKTOP_REPO}}}, inputs={"pr_ref": ""})

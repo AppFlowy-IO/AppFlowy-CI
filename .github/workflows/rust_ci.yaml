@@ -56,16 +56,18 @@ jobs:
     name: Lint
     # Re-running a failed or cancelled job always uses a fresh hosted runner.
     # PRs check out the head commit. github.sha identifies the synthetic merge.
+    # The private caller authorizes the PR author and pusher by account ID.
     runs-on: &desktop_rust_runner >-
       ${{ inputs.self_hosted && github.run_attempt == '1' &&
       !inputs.cloud_source_sha && !inputs.cloud_image_run_id &&
       ((inputs.pr_ref == github.sha &&
       ((github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected) ||
       (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch'))) ||
-      (github.event_name == 'pull_request' && github.event.pull_request.state == 'open' &&
+      (github.event_name == 'pull_request' &&
+      (github.event.action == 'opened' || github.event.action == 'synchronize' ||
+      github.event.action == 'reopened' || github.event.action == 'ready_for_review') &&
       github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.author_association == 'MEMBER' && github.actor == github.event.pull_request.user.login &&
-      inputs.pr_ref == github.event.pull_request.head.sha)) &&
+      inputs.pr_ref && inputs.pr_ref == github.event.pull_request.head.sha)) &&
       'desktop-rust-linux-x64' || 'ubuntu-latest' }}
     steps:
       - name: Checkout private repository
