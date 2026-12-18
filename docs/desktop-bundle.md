@@ -57,8 +57,9 @@ Use a separate Tailscale trust for full runs. Limit it to GitHub-hosted
 push jobs in this repository, the exact workflow file and SHA,
 and refs starting with `refs/tags/desktop_flutter_test_`. Grant only
 `tag:desktop-ci` access to the download service on TCP 443. Assign
-`DESKTOP_TS_CLIENT_ID`, `DESKTOP_TS_AUDIENCE` and the private HTTPS
-`DESKTOP_BUNDLE_ORIGIN`. The workflow logs out before executing project
+`DESKTOP_TS_FULL_CLIENT_ID`, `DESKTOP_TS_FULL_AUDIENCE` and the private HTTPS
+`DESKTOP_BUNDLE_ORIGIN`. Smoke tags keep using `DESKTOP_TS_CLIENT_ID` and
+`DESKTOP_TS_AUDIENCE`. The workflow logs out before executing project
 code. Only the Cloud startup step can use the Docker Hub pull credentials.
 The package reader and dispatch token stay on the private controller.
 

@@ -60,8 +60,9 @@ jobs:
           endsWith(vars.DESKTOP_BUNDLE_ORIGIN, '.ts.net')
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
         with:
-          oauth-client-id: ${{ vars.DESKTOP_TS_CLIENT_ID }}
-          audience: ${{ vars.DESKTOP_TS_AUDIENCE }}
+          # Keep the smoke credential on its own pinned workflow and tag.
+          oauth-client-id: ${{ vars[startsWith(github.ref_name, 'desktop_flutter_test_') && 'DESKTOP_TS_FULL_CLIENT_ID' || 'DESKTOP_TS_CLIENT_ID'] }}
+          audience: ${{ vars[startsWith(github.ref_name, 'desktop_flutter_test_') && 'DESKTOP_TS_FULL_AUDIENCE' || 'DESKTOP_TS_AUDIENCE'] }}
           tags: tag:desktop-ci
           args: --shields-up
           use-cache: false

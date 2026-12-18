@@ -116,8 +116,10 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
             self.assertEqual(join["uses"], "tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c")
             self.assertEqual(join["with"]["tags"], "tag:desktop-ci")
             self.assertEqual(join["with"]["args"], "--shields-up")
-            self.assertEqual(join["with"]["oauth-client-id"], "${{ vars.DESKTOP_TS_CLIENT_ID }}")
-            self.assertEqual(join["with"]["audience"], "${{ vars.DESKTOP_TS_AUDIENCE }}")
+            for key, suffix in (("oauth-client-id", "CLIENT_ID"), ("audience", "AUDIENCE")):
+                self.assertEqual(join["with"][key],
+                                 "${{ vars[startsWith(github.ref_name, 'desktop_flutter_test_') && "
+                                 f"'DESKTOP_TS_FULL_{suffix}' || 'DESKTOP_TS_{suffix}'" + "] }}")
             self.assertFalse(join["with"]["use-cache"])
             self.assertEqual(join["with"]["log-mode"], "quiet")
             self.assertEqual(ready["working-directory"], ".")
