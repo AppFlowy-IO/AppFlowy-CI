@@ -35,8 +35,15 @@ jobs:
         if: github.ref_type == 'tag'
         working-directory: .
         shell: bash
+        env: &bundle_origin
+          DESKTOP_BUNDLE_ORIGIN: ${{ vars.DESKTOP_BUNDLE_ORIGIN }}
         run: |
-          [[ "$GITHUB_REF_NAME" =~ ^desktop_flutter_(test|smoke)_[0-9a-f]{64}$ ]]
+          [[ "$GITHUB_REF_NAME" =~ ^desktop_flutter_(test|smoke)_[0-9a-f]{64}$ ]] || exit 1
+          # Only synthetic smoke tests may use an external HTTPS endpoint.
+          if [[ "$GITHUB_REF_NAME" == desktop_flutter_test_* || "$DESKTOP_BUNDLE_ORIGIN" == *.ts.net ]]; then
+            [[ "$DESKTOP_BUNDLE_ORIGIN" =~ ^https://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.){2}ts\.net$ ]] ||
+              { echo "::error::Expected a private Tailscale HTTPS origin."; exit 1; }
+          fi
 
       - &checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -44,11 +51,12 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      # Discovery and each worker use separate VMs. Only the smoke tag may join.
+      # Discovery and every worker authenticate separately on fresh VMs.
       - &join_tailnet
         name: Join the private Desktop network
+        id: tailnet
         if: &use_tailnet >-
-          startsWith(github.ref, 'refs/tags/desktop_flutter_smoke_') &&
+          github.ref_type == 'tag' &&
           endsWith(vars.DESKTOP_BUNDLE_ORIGIN, '.ts.net')
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
         with:
@@ -64,14 +72,13 @@ jobs:
         name: Wait for private HTTPS
         if: *use_tailnet
         working-directory: .
-        env: &bundle_origin
-          DESKTOP_BUNDLE_ORIGIN: ${{ vars.DESKTOP_BUNDLE_ORIGIN }}
+        timeout-minutes: 2
+        env: *bundle_origin
         run: |
           # The pinned action passes --accept-routes to up. Duplicate flags fail.
           sudo tailscale set --accept-routes=false
-          [[ "$DESKTOP_BUNDLE_ORIGIN" =~ ^https://[a-z0-9.-]+\.ts\.net$ ]] || exit 1
           for attempt in {1..15}; do
-            if status=$(curl --silent --noproxy '*' --proto '=https' --max-time 5 \
+            if status=$(curl --disable --silent --noproxy '*' --proto '=https' --max-time 5 \
                 --output /dev/null --write-out '%{http_code}' "$DESKTOP_BUNDLE_ORIGIN/v1/") &&
                 [[ "$status" == 401 ]]; then
               exit 0
@@ -113,13 +120,30 @@ jobs:
           else:
               if not runners:
                   raise SystemExit("No desktop test runners found")
+              # The controller authorizes one fixture per reviewed Cloud suite.
+              cloud = plan.get("cloud")
+              if (not isinstance(cloud, list) or len(cloud) != 24 or
+                      any(not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name)
+                          for name in cloud) or len(set(cloud)) != len(cloud) or "pdf_export" not in cloud):
+                  raise SystemExit("Invalid Cloud suite list")
               tests = [{"suite": "unit", "index": i} for i in range(int(os.environ["UNIT_SHARDS"]))]
               tests.extend({"suite": "desktop", "index": i} for i in sorted(runners))
               tests.append({"suite": "PDF", "index": "UI"})
+              tests.extend({"suite": "cloud", "index": name} for name in cloud)
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print("flutter=" + version, file=output)
               print("matrix=" + json.dumps({"include": tests}), file=output)
           PY
+
+      # Fail closed on logout errors. The action's post-job cleanup would leave
+      # network access available while Flutter runs project and package code.
+      - &leave_tailnet
+        name: Disconnect from the private Desktop network
+        id: disconnect
+        if: always() && steps.tailnet.outcome == 'success'
+        working-directory: .
+        timeout-minutes: 1
+        run: sudo tailscale logout
 
   test:
     name: ${{ matrix.suite }} ${{ matrix.index }}
@@ -127,7 +151,7 @@ jobs:
     if: *public_project
     permissions: *bundle_permissions
     runs-on: ubuntu-latest
-    timeout-minutes: 70
+    timeout-minutes: ${{ matrix.suite == 'cloud' && 90 || 70 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
@@ -136,7 +160,7 @@ jobs:
         working-directory: desktop/frontend/appflowy_flutter
         # Only the trusted transfer step needs to mint tokens. Do not pass the
         # job's OIDC request credentials down to Flutter or package build hooks.
-        shell: /usr/bin/env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL bash --noprofile --norc -eo pipefail {0}
+        shell: /usr/bin/env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_STEP_SUMMARY -u GITHUB_OUTPUT -u GITHUB_PATH bash --noprofile --norc -eo pipefail {0}
     env:
       TEST_INDEX: ${{ matrix.index }}
       DISABLE_EVENT_LOG: "true"
@@ -148,11 +172,16 @@ jobs:
       - *check_tailnet
       # Each matrix worker has a fresh checkout. Verify before any project code runs.
       - name: Download and verify the temporary project and native libraries
+        id: transfer
         if: github.ref_type == 'tag'
         working-directory: .
         shell: bash
-        env: *bundle_origin
+        env:
+          DESKTOP_BUNDLE_ORIGIN: ${{ vars.DESKTOP_BUNDLE_ORIGIN }}
+          CLOUD_TEST_SUITE: ${{ matrix.suite == 'cloud' && matrix.index || '' }}
         run: python3 -I -B .github/scripts/verify_desktop_flutter.py desktop
+
+      - *leave_tailnet
 
       - name: Generate the synthetic Flutter project
         if: github.ref == 'refs/heads/ci/desktop-synthetic'
@@ -169,12 +198,26 @@ jobs:
           flutter-version: ${{ needs.discover.outputs.flutter }}
           channel: stable
           cache: false
+          pub-cache: false
+
+      # Only disposable hosted Cloud VMs need room for the full Compose stack
+      # alongside the Flutter build. Leave the tool cache intact.
+      - name: Make space for Cloud images
+        if: matrix.suite == 'cloud' && runner.environment == 'github-hosted' && runner.os == 'Linux'
+        working-directory: .
+        run: |
+          available=$(df -Pm / | awk 'NR == 2 { print $4 }')
+          if (( available < 20 * 1024 )); then
+            sudo rm -rf -- /usr/local/lib/android/sdk /usr/share/dotnet
+          fi
 
       # The generated fixture only loads two small, self-contained libraries.
       - name: Install Linux dependencies
         if: github.ref_type == 'tag'
         timeout-minutes: 12
         working-directory: .
+        env:
+          NEEDS_CLOUD: ${{ matrix.suite == 'cloud' }}
         run: |
           apt_tool() {
             sudo --preserve-env=GITHUB_ACTIONS,RUNNER_OS python3 -I -B \
@@ -190,13 +233,34 @@ jobs:
             libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
             xvfb xauth network-manager meson
           )
+          if [[ "$NEEDS_CLOUD" == true ]]; then
+            packages+=(postgresql-client)
+          fi
           apt_tool --fetch install -y --download-only "${packages[@]}"
           sudo apt-get install -y "${packages[@]}"
+          sudo apt-get clean
+
+      # The trusted helper discards the Docker credentials before it returns.
+      # Do this before any Flutter package hooks can run.
+      - name: Prepare Cloud services
+        id: cloud
+        if: >-
+          matrix.suite == 'cloud' && startsWith(github.ref, 'refs/tags/desktop_flutter_test_') &&
+          steps.transfer.outcome == 'success' && steps.disconnect.outcome == 'success'
+        timeout-minutes: 20
+        env:
+          DOCKER_HUB_USERNAME: ${{ secrets.DOCKER_HUB_USERNAME }}
+          DOCKER_HUB_ACCESS_TOKEN: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+        run: |
+          exec >"$RUNNER_TEMP/cloud-start.log" 2>&1
+          unset GITHUB_ENV
+          bash "$GITHUB_WORKSPACE/.github/scripts/desktop_public_cloud.sh" start
 
       # Job conclusions are public. Keep application output and exported files on this VM only.
       - name: Resolve Flutter dependencies
         run: |
           exec >"$RUNNER_TEMP/pub.log" 2>&1
+          unset GITHUB_ENV
           flutter config --enable-linux-desktop
           if [[ "$GITHUB_REF" == refs/heads/ci/desktop-synthetic ]]; then
             flutter pub get
@@ -207,16 +271,20 @@ jobs:
       - name: Run calendar package tests
         if: matrix.suite == 'unit' && matrix.index == 0
         run: |
+          exec >"$RUNNER_TEMP/calendar.log" 2>&1
+          unset GITHUB_ENV
           cd packages/appflowy_calendar
-          flutter test --concurrency=1 >"$RUNNER_TEMP/calendar.log" 2>&1
+          flutter test --concurrency=1
 
       - name: Run unit tests
         if: matrix.suite == 'unit'
         timeout-minutes: 45
         run: |
+          exec >"$RUNNER_TEMP/unit.log" 2>&1
+          unset GITHUB_ENV
           mkdir -p .sandbox
           cp linux/flutter/dart_ffi/libdart_ffi.so .sandbox/
-          python3 -I -B - >"$RUNNER_TEMP/unit.log" 2>&1 <<'PY'
+          python3 -I -B - <<'PY'
           import json, os
           from pathlib import Path
 
@@ -247,11 +315,29 @@ jobs:
         if: matrix.suite == 'PDF'
         timeout-minutes: 15
         run: |
+          exec >"$RUNNER_TEMP/pdf.log" 2>&1
+          unset GITHUB_ENV
           test -s ../rust-lib/integration-test/pdf_export_contract.json
           xvfb-run -a -s "-screen 0 1280x1024x24" \
             python3 -B "$GITHUB_WORKSPACE/.github/scripts/run_desktop_pdf_ui_tests.py" \
-            --project . --device linux --output "$RUNNER_TEMP/pdf" >"$RUNNER_TEMP/pdf.log" 2>&1
+            --project . --device linux --output "$RUNNER_TEMP/pdf"
           jq -e '.status == "passed" and .runnable_count > 0' "$RUNNER_TEMP/pdf/gate-result.json"
+
+      - name: Run Cloud integration tests
+        if: matrix.suite == 'cloud' && steps.cloud.outcome == 'success'
+        timeout-minutes: 45
+        run: |
+          exec >"$RUNNER_TEMP/cloud-test.log" 2>&1
+          unset GITHUB_ENV
+          bash "$GITHUB_WORKSPACE/.github/scripts/desktop_public_cloud.sh" test
+
+      - name: Clean up Cloud services
+        if: always() && matrix.suite == 'cloud' && steps.transfer.outcome == 'success'
+        timeout-minutes: 5
+        run: |
+          exec >"$RUNNER_TEMP/cloud-cleanup.log" 2>&1
+          unset GITHUB_ENV
+          bash "$GITHUB_WORKSPACE/.github/scripts/desktop_public_cloud.sh" cleanup
 
       - name: Build fixed libmpv for media tests
         if: matrix.suite == 'desktop'
@@ -268,6 +354,7 @@ jobs:
         timeout-minutes: 45
         run: |
           exec >"$RUNNER_TEMP/desktop.log" 2>&1
+          unset GITHUB_ENV
           dart run pdfrx:remove_wasm_modules
           trap 'dart run pdfrx:remove_wasm_modules --revert' EXIT
           xvfb-run -a -s "-screen 0 1280x1024x24" \

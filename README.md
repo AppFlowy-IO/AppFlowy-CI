@@ -27,7 +27,7 @@ single suite. The `rust-coverage` and `ios-docker` diagnostics run only on reque
 Supply `pr_ref` to test a specific full Desktop SHA. Manual runs do not report PR
 commit statuses.
 
-### Prebuilt Desktop smoke test
+### Prebuilt Linux Flutter tests
 
 The separate [Flutter bundle workflow](.github/workflows/desktop_flutter_public.yml)
 tests the Linux packaging contract. A push to `ci/desktop-synthetic` builds two
@@ -41,6 +41,13 @@ reviewed tag run at a time. Discovery receives only test metadata. Each test
 job can claim the archive once. The service discards its copy on the last
 verified receipt, cancellation, or expiry. No shared release URL, draft
 release or public artifact is involved.
+
+For a full approved tag, this repository runs the four unit shards, all
+numbered desktop tests, the PDF UI check and all 24 Cloud suites. The
+controller verifies each Cloud job before issuing a separate, single-use
+snapshot download. Only the controller reads the private registry package.
+The Linux workers receive generated Flutter files and two shared libraries.
+Each disconnects from the delivery network before running the tests.
 
 ## Cloud workflows
 

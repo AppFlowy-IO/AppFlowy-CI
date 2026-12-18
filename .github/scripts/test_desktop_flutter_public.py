@@ -21,12 +21,19 @@ STEPS = {s.get("name"): s for job in JOBS.values() for s in job["steps"]}
 FULL = "desktop_flutter_test_" + "a" * 64
 SMOKE = "desktop_flutter_smoke_" + "b" * 64
 SYNTHETIC = "ci/desktop-synthetic"
+ORIGIN = "https://ci.example.ts.net"
+VALIDATE = "Check the archive digest tag"
 PLAN = "Discover Linux tests and Flutter version"
 SYNTHETIC_PLAN = "Plan the synthetic smoke test"
 DOWNLOAD = "Download and verify the temporary project and native libraries"
 FIXTURE = "Generate the synthetic Flutter project"
 JOIN = "Join the private Desktop network"
 READY = "Wait for private HTTPS"
+LEAVE = "Disconnect from the private Desktop network"
+START = "Prepare Cloud services"
+CLOUD = "Run Cloud integration tests"
+CLEANUP = "Clean up Cloud services"
+SUITES = ["sidebar", "pdf_export", *(f"case_{i}" for i in range(22))]
 
 
 class PublicDesktopWorkflowTest(unittest.TestCase):
@@ -34,16 +41,21 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertEqual(FLOW[True], {"push": {"branches": [SYNTHETIC],
                                                "tags": ["desktop_flutter_test_*", "desktop_flutter_smoke_*"]}})
         self.assertEqual(FLOW["permissions"], {"contents": "read"})
-        self.assertNotRegex(str(FLOW), r"secrets|github\.token|Premium|cargo |upload-artifact|download-artifact")
+        self.assertNotRegex(str(FLOW), r"github\.token|Premium|cargo |upload-artifact|download-artifact")
         self.assertEqual(set(JOBS), {"discover", "test"})
         self.assertEqual({name for name, step in STEPS.items() if "DESKTOP_BUNDLE_ORIGIN" in str(step)},
-                         {JOIN, READY, PLAN, DOWNLOAD})
-        for name in (READY, PLAN, DOWNLOAD):
+                         {VALIDATE, JOIN, READY, PLAN, DOWNLOAD})
+        for name in (VALIDATE, READY, PLAN):
             self.assertEqual(STEPS[name]["env"], {"DESKTOP_BUNDLE_ORIGIN": "${{ vars.DESKTOP_BUNDLE_ORIGIN }}"})
+        self.assertEqual(STEPS[DOWNLOAD]["env"], {
+            "DESKTOP_BUNDLE_ORIGIN": "${{ vars.DESKTOP_BUNDLE_ORIGIN }}",
+            "CLOUD_TEST_SUITE": "${{ matrix.suite == 'cloud' && matrix.index || '' }}",
+        })
+        self.assertEqual(str(FLOW).count("CLOUD_TEST_SUITE"), 1)
         self.assertEqual([step["name"] for step in JOBS["discover"]["steps"][2:]],
-                         [JOIN, READY, SYNTHETIC_PLAN, PLAN])
-        self.assertEqual([step["name"] for step in JOBS["test"]["steps"][2:6]],
-                         [JOIN, READY, DOWNLOAD, FIXTURE])
+                         [JOIN, READY, SYNTHETIC_PLAN, PLAN, LEAVE])
+        self.assertEqual([step["name"] for step in JOBS["test"]["steps"][2:8]],
+                         [JOIN, READY, DOWNLOAD, LEAVE, FIXTURE, "Install Flutter"])
         self.assertEqual(JOBS["discover"]["outputs"], {
             key: "${{ steps.plan.outputs." + key + " || steps.synthetic.outputs." + key + " }}"
             for key in ("flutter", "matrix")
@@ -68,10 +80,11 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
                 self.assertEqual(evaluate_expression(job["if"], {"github": github}), active)
                 if active:
                     self.assertEqual(evaluate_expression(validate["if"], {"github": github}), tag)
-                    for step in job["steps"][4:6]:
-                        self.assertEqual(evaluate_expression(step["if"], {"github": github}),
-                                         tag == (step["name"] in (PLAN, DOWNLOAD)))
-            self.assertEqual(validate["name"], "Check the archive digest tag")
+                    for step in job["steps"]:
+                        if step.get("name") in (PLAN, DOWNLOAD, SYNTHETIC_PLAN, FIXTURE):
+                            self.assertEqual(evaluate_expression(step["if"], {"github": github}),
+                                             tag == (step["name"] in (PLAN, DOWNLOAD)))
+            self.assertEqual(validate["name"], VALIDATE)
             self.assertEqual(checkout["with"], {"ref": "${{ github.sha }}", "persist-credentials": False})
             for step in job["steps"]:
                 if "uses" in step:
@@ -90,53 +103,139 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertFalse(JOBS["test"]["strategy"]["fail-fast"])
         self.assertEqual(JOBS["test"]["strategy"]["matrix"], "${{ fromJSON(needs.discover.outputs.matrix) }}")
         self.assertEqual(STEPS["Install Flutter"]["with"]["flutter-version"], "${{ needs.discover.outputs.flutter }}")
+        for cache in ("cache", "pub-cache"):
+            self.assertFalse(STEPS["Install Flutter"]["with"][cache])
 
     def test_both_tag_jobs_use_scoped_federation_before_contacting_the_service(self):
         for job in JOBS.values():
             join, ready = job["steps"][2:4]
             self.assertEqual(join["if"], ready["if"])
-            self.assertEqual(join["if"], "startsWith(github.ref, 'refs/tags/desktop_flutter_smoke_') && "
+            self.assertEqual(join["id"], "tailnet")
+            self.assertEqual(join["if"], "github.ref_type == 'tag' && "
                              "endsWith(vars.DESKTOP_BUNDLE_ORIGIN, '.ts.net')")
             self.assertEqual(join["uses"], "tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c")
             self.assertEqual(join["with"]["tags"], "tag:desktop-ci")
             self.assertEqual(join["with"]["args"], "--shields-up")
             self.assertEqual(join["with"]["oauth-client-id"], "${{ vars.DESKTOP_TS_CLIENT_ID }}")
             self.assertEqual(join["with"]["audience"], "${{ vars.DESKTOP_TS_AUDIENCE }}")
+            self.assertFalse(join["with"]["use-cache"])
+            self.assertEqual(join["with"]["log-mode"], "quiet")
             self.assertEqual(ready["working-directory"], ".")
+            self.assertEqual(ready["timeout-minutes"], 2)
+
+    def test_full_dispatch_requires_private_https_before_federation(self):
+        for origin in ("", "https://public.example.com", "http://ci.example.ts.net", ORIGIN + "/",
+                       ORIGIN + ".evil.net", ORIGIN + ":443", ORIGIN + "/other.ts.net",
+                       "https://foo@ci.example.ts.net", "https://ci.ts.net", "https://ci..ts.net"):
+            with self.subTest(origin=origin):
+                self.assertNotEqual(self.step(VALIDATE, origin=origin), 0)
+        self.assertEqual(self.step(VALIDATE, origin=ORIGIN), 0)
+        self.assertEqual(self.step(VALIDATE, tag=SMOKE, origin="https://smoke.example.com"), 0)
+
+    def test_logout_fails_closed_and_runs_even_after_an_unsuccessful_transfer(self):
+        self.stub("sudo", '[[ "$*" == "tailscale logout" ]] || exit 1; exit "$RESULT"')
+        for job in JOBS.values():
+            leave = next(step for step in job["steps"] if step.get("name") == LEAVE)
+            self.assertIn("always()", leave["if"])
+            self.assertEqual(leave["working-directory"], ".")
+            self.assertNotIn("continue-on-error", leave)
+            for outcome in ("success", "skipped", "failure"):
+                context = {"steps": {"tailnet": {"outcome": outcome}}, "cancelled": True}
+                self.assertEqual(evaluate_expression(leave["if"], context), outcome == "success")
+        for result in (0, 42):
+            self.assertEqual(self.step(LEAVE, result=result), result)
 
     def test_private_probe_requires_401_without_authentication_or_claiming_the_file(self):
         self.stub("sudo", '[[ "$*" == "tailscale set --accept-routes=false" ]] && echo yes > "$RUNNER_TEMP/routes-off"')
         self.stub("curl", '[[ -f "$RUNNER_TEMP/routes-off" ]] || exit 1\n'
                           'printf "%s\\n" "$@" > "$RUNNER_TEMP/curl-args"; echo "$RESPONSE"')
         self.stub("sleep", "exit 0")
-        origin = "https://ci.example.ts.net"
         for code in ("401", "200", "503"):
             env = {"PATH": str(self.root), "RUNNER_TEMP": str(self.root), "RESPONSE": code,
-                   "DESKTOP_BUNDLE_ORIGIN": origin}
+                   "DESKTOP_BUNDLE_ORIGIN": ORIGIN}
             result = subprocess.run(["/bin/bash", "-eo", "pipefail", "-c", STEPS[READY]["run"]],
                                     cwd=self.root, env=env, capture_output=True)
             self.assertEqual(result.returncode == 0, code == "401")
             args = (self.root / "curl-args").read_text().splitlines()
-            self.assertEqual(args[-1], origin + "/v1/")
+            self.assertEqual(args[-1], ORIGIN + "/v1/")
             self.assertNotIn("Authorization", str(args))
+        self.stub("curl", 'if [[ -f "$RUNNER_TEMP/retried" ]]; then echo 401; else '
+                          'echo yes > "$RUNNER_TEMP/retried"; exit 7; fi')
+        self.assertEqual(self.step(READY), 0)
 
     def test_application_commands_do_not_inherit_oidc_credentials(self):
         shell = JOBS["test"]["defaults"]["run"]["shell"]
-        self.assertIn("-u ACTIONS_ID_TOKEN_REQUEST_TOKEN", shell)
-        self.assertIn("-u ACTIONS_ID_TOKEN_REQUEST_URL", shell)
+        for variable in ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL",
+                         "GITHUB_STEP_SUMMARY", "GITHUB_OUTPUT", "GITHUB_PATH"):
+            self.assertIn("-u " + variable, shell)
+        for name in ("Resolve Flutter dependencies", "Run calendar package tests", "Run unit tests",
+                     "Run the required Linux PDF UI tests", "Run the desktop integration tests", START, CLOUD, CLEANUP):
+            self.assertIn("unset GITHUB_ENV", STEPS[name]["run"])
+            self.assertTrue(STEPS[name]["run"].startswith('exec >"$RUNNER_TEMP/'))
         for step in JOBS["test"]["steps"]:
             if step.get("shell") == "bash":
-                self.assertIn(step["name"], {"Check the archive digest tag",
+                self.assertIn(step["name"], {VALIDATE,
                               "Download and verify the temporary project and native libraries",
                               "Generate the synthetic Flutter project"})
             else:
                 self.assertNotIn("shell", step)
 
+    def test_only_verified_cloud_transfers_may_use_registry_credentials(self):
+        steps = JOBS["test"]["steps"]
+        self.assertEqual([s.get("name") for s in steps if "secrets" in str(s)], [START])
+        self.assertEqual(STEPS[START]["env"], {
+            "DOCKER_HUB_USERNAME": "${{ secrets.DOCKER_HUB_USERNAME }}",
+            "DOCKER_HUB_ACCESS_TOKEN": "${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}",
+        })
+        self.assertEqual(str(FLOW).count("secrets"), 2)
+        self.assertEqual(STEPS[DOWNLOAD]["id"], "transfer")
+        self.assertEqual(STEPS[LEAVE]["id"], "disconnect")
+        self.assertEqual(STEPS[START]["id"], "cloud")
+        order = [steps.index(STEPS[name]) for name in (
+            DOWNLOAD, LEAVE, "Make space for Cloud images", "Install Linux dependencies", START, "Resolve Flutter dependencies",
+            "Prepare PDFium", CLOUD, CLEANUP)]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("postgresql-client", STEPS["Install Linux dependencies"]["run"])
+        self.assertIn("always()", STEPS[CLEANUP]["if"])
+        for name, mode in ((START, "start"), (CLOUD, "test"), (CLEANUP, "cleanup")):
+            self.assertIn('bash "$GITHUB_WORKSPACE/.github/scripts/desktop_public_cloud.sh" ' + mode,
+                          STEPS[name]["run"])
+            self.assertNotIn("continue-on-error", STEPS[name])
+
+        for tag, suite, transfer, disconnect, allowed in (
+            (FULL, "cloud", "success", "success", True),
+            (FULL, "cloud", "failure", "success", False),
+            (FULL, "cloud", "success", "skipped", False),
+            (FULL, "cloud", "success", "failure", False),
+            (FULL, "unit", "success", "success", False),
+            (FULL, "desktop", "success", "success", False),
+            (FULL, "PDF", "success", "success", False),
+            (SMOKE, "cloud", "success", "success", False),
+        ):
+            ctx = {"matrix": {"suite": suite}, "github": {"ref": "refs/tags/" + tag},
+                   "steps": {"transfer": {"outcome": transfer}, "disconnect": {"outcome": disconnect},
+                             "cloud": {"outcome": "success" if allowed else "skipped"}}}
+            with self.subTest(context=ctx):
+                self.assertEqual(evaluate_expression(STEPS[START]["if"], ctx), allowed)
+                self.assertEqual(evaluate_expression(STEPS[CLOUD]["if"], ctx), allowed)
+                ctx["steps"]["cloud"]["outcome"] = "failure"
+                self.assertFalse(evaluate_expression(STEPS[CLOUD]["if"], ctx))
+                self.assertEqual(evaluate_expression(STEPS[CLEANUP]["if"], ctx),
+                                 suite == "cloud" and transfer == "success")
+
+    def test_only_disposable_hosted_cloud_workers_can_release_unused_sdks(self):
+        guard = STEPS["Make space for Cloud images"]["if"]
+        for environment in ("self-hosted", "github-hosted"):
+            for suite in ("cloud", "unit", "desktop", "PDF"):
+                ctx = {"matrix": {"suite": suite}, "runner": {"environment": environment, "os": "Linux"}}
+                self.assertEqual(evaluate_expression(guard, ctx),
+                                 suite == "cloud" and environment == "github-hosted")
+
     def test_rejects_malformed_tags_before_the_verifier(self):
         for tag in (FULL, SMOKE, FULL[:-1], SMOKE + "a", FULL.upper(), FULL[:-1] + "G",
                     "other_" + "1" * 64, "desktop_flutter_test_$(false)"):
             with self.subTest(tag=tag):
-                self.assertEqual(self.step("Check the archive digest tag", tag=tag) == 0, tag in (FULL, SMOKE))
+                self.assertEqual(self.step(VALIDATE, tag=tag) == 0, tag in (FULL, SMOKE))
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="public flutter ")
@@ -153,9 +252,10 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         path.write_text("#!/bin/bash\n" + script + "\n")
         path.chmod(0o755)
 
-    def step(self, name, index=0, result=0, tag=FULL):
+    def step(self, name, index=0, result=0, tag=FULL, origin=ORIGIN):
         step = STEPS[name]
         env = {**FLOW["env"], "TEST_INDEX": str(index), "RESULT": str(result),
+               "DESKTOP_BUNDLE_ORIGIN": origin,
                "PATH": f"{self.root}:{os.environ['PATH']}", "GITHUB_WORKSPACE": str(ROOT),
                "GITHUB_OUTPUT": str(self.root / "outputs"), "RUNNER_TEMP": str(self.root),
                "GITHUB_REF_NAME": tag, "GITHUB_REF": ("refs/heads/" if tag == SYNTHETIC else "refs/tags/") + tag}
@@ -191,14 +291,18 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         outputs = dict(line.split("=", 1) for line in (self.root / "outputs").read_text().splitlines())
         self.assertEqual(json.loads(outputs["matrix"]), smoke_matrix)
         self.assertEqual(outputs["flutter"], "3.4.5")
-        self.plan_client({"flutter": "3.4.5", "runners": [12, 2]})
+        self.plan_client({"flutter": "3.4.5", "runners": [12, 2], "cloud": SUITES})
         self.assertEqual(self.step(PLAN), 0)
         outputs = dict(line.split("=", 1) for line in (self.root / "outputs").read_text().splitlines())
         self.assertEqual(outputs["flutter"], "3.4.5")
         cases = json.loads(outputs["matrix"])["include"]
         self.assertEqual([(case["suite"], case["index"]) for case in cases], [
             ("unit", 0), ("unit", 1), ("unit", 2), ("unit", 3), ("desktop", 2), ("desktop", 12), ("PDF", "UI"),
+            *(("cloud", name) for name in SUITES),
         ])
+        selector = STEPS[DOWNLOAD]["env"]["CLOUD_TEST_SUITE"][3:-2]
+        self.assertEqual([evaluate_expression(selector, {"matrix": case}) for case in cases],
+                         [""] * 7 + SUITES)
         guard = STEPS["Run calendar package tests"]["if"]
         self.assertEqual([case for case in cases if evaluate_expression(guard, {"matrix": case})], [cases[0]])
 
@@ -213,6 +317,15 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
                 with self.subTest(tag=tag, plan=plan):
                     self.plan_client(plan)
                     self.assertNotEqual(self.step(PLAN, tag=tag), 0)
+        self.assertFalse((self.root / "outputs").exists())
+
+    def test_full_dispatch_rejects_unreviewed_cloud_plans_before_writing_outputs(self):
+        for cloud in (None, [], "sidebar", SUITES[:-1], SUITES + ["extra"], ["sidebar", *SUITES[1:-1], "sidebar"],
+                      ["sidebar", "missing_pdf", *SUITES[2:]], [None, *SUITES[1:]], [["x"], *SUITES[1:]],
+                      ["bad\nname", *SUITES[1:]], ["bad;cmd", *SUITES[1:]], ["x" * 65, *SUITES[1:]]):
+            with self.subTest(cloud=cloud):
+                self.plan_client({"flutter": "3.4.5", "runners": [1], "cloud": cloud})
+                self.assertNotEqual(self.step(PLAN), 0)
         self.assertFalse((self.root / "outputs").exists())
 
     def test_unit_files_run_exactly_once_and_test_failures_propagate(self):

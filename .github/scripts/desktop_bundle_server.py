@@ -19,18 +19,21 @@ import urllib.request
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from desktop_public_fixture import verify_delivery
 from desktop_bundle_oidc import GitHubIdentity, REPOSITORY
 from verify_desktop_flutter import APP, Client, MAX_DOWNLOAD, MAX_EXPANDED, NoRedirect
 
 
-TTL = 30 * 60
+SMOKE_TTL = 30 * 60
+# A full matrix may queue in waves. Each worker can still claim only once.
+FULL_TTL = 90 * 60
 RUNNER = re.compile(APP + r"integration_test/desktop_runner_([1-9][0-9]{0,3})\.dart")
 
 
 def consume(path):
     """Give the process the sole file handle. A crash also releases the archive."""
-    if path.name != "desktop.tar.gz" or path.is_symlink():
-        raise ValueError("Expected a disposable desktop.tar.gz")
+    if path.name not in {"desktop.tar.gz", "fixture.tar"} or path.is_symlink():
+        raise ValueError("Expected a disposable archive")
     stream = path.open("rb")
     try:
         info = os.fstat(stream.fileno())
@@ -45,8 +48,8 @@ def consume(path):
         raise
 
 
-def read_plan(stream):
-    version = None
+def read_plan(stream, *, cloud=False):
+    version = suites = None
     runners = []
     remaining = MAX_EXPANDED
     stream.seek(0)
@@ -59,13 +62,20 @@ def read_plan(stream):
                 if version is not None or member.size > 1024:
                     raise ValueError("Invalid version file")
                 version = json.load(archive.extractfile(member))["flutter"]
+            if cloud and member.name == APP + "integration_test/desktop/cloud/ci_suites.json":
+                if suites is not None or member.size > 16384:
+                    raise ValueError("Invalid Cloud manifest")
+                suites = json.load(archive.extractfile(member))
             if match := RUNNER.fullmatch(member.name):
                 runners.append(int(match[1]))
     if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("Missing Flutter version")
     if len(runners) > 200 or len(set(runners)) != len(runners):
         raise ValueError("Invalid runner selection")
-    return {"flutter": version, "runners": sorted(runners)}
+    plan = {"flutter": version, "runners": sorted(runners)}
+    if cloud:
+        plan["cloud"] = suites
+    return plan
 
 
 class Denied(Exception):
@@ -75,19 +85,29 @@ class Denied(Exception):
 class Bundle:
     """Claim before sending any bytes. Count each signed check once, even across new JWTs."""
 
-    def __init__(self, stream, *, smoke, clock=time.monotonic):
+    def __init__(self, stream, *, smoke, fixture=None, template=None, clock=time.monotonic):
         self.stream = stream
         self.clock = clock
-        self.deadline = clock() + TTL
+        self.deadline = clock() + (SMOKE_TTL if smoke else FULL_TTL)
         self.size = os.fstat(stream.fileno()).st_size
         stream.seek(0)
         self.digest = hashlib.file_digest(stream, "sha256").hexdigest()
         self.path = "/v1/" + self.digest
-        self.plan = read_plan(stream)
+        self.plan = read_plan(stream, cloud=fixture is not None)
+        self.authorize_cloud = None
+        self.cloud_claims = {}
+        self.cloud_verified = {}
+        self.fixture = fixture
+        self.template = template
+        if fixture is not None:
+            if smoke or not template:
+                raise ValueError("Cloud data requires a full matrix")
+            verify_delivery(fixture, template, self.plan["cloud"])
+            self.fixture_size = os.fstat(fixture.fileno()).st_size + len(template)
         if not smoke and not self.plan["runners"]:
             raise ValueError("No desktop runners")
         # The full workflow adds four unit shards and a PDF UI job.
-        self.expected = 1 if smoke else 4 + len(self.plan["runners"]) + 1
+        self.expected = 1 if smoke else 5 + len(self.plan["runners"]) + len(self.plan.get("cloud", []))
         self.discovery = None
         self.lock = threading.RLock()
         self.claims = {}
@@ -100,6 +120,8 @@ class Bundle:
         with self.lock:
             if self.reason is None:
                 self.stream.close()
+                if self.fixture is not None:
+                    self.fixture.close()
                 self.reason = reason
                 self.claims.clear()
                 self.closed.set()
@@ -129,12 +151,40 @@ class Bundle:
             self.claims[job] = receipt
             return receipt
 
-    def send(self, job, output):
+    def claim_fixture(self, job, receipt):
+        # The signed check ID must identify a Cloud worker in this exact
+        # matrix. Neither a suite name nor a refreshed JWT grants a new claim.
+        with self.lock:
+            self._require_active()
+            if self.authorize_cloud is None or self.fixture is None:
+                raise Denied(403)
+            if job in self.cloud_claims or job in self.verified:
+                raise Denied(409)
+            self._check_receipt(job, receipt)
+        try:
+            suite = self.authorize_cloud(job)
+        except ValueError:
+            raise Denied(403) from None
+        with self.lock:
+            self._require_active()
+            if (job in self.cloud_claims or job in self.verified or suite in self.cloud_claims.values()
+                    or suite not in self.plan["cloud"]):
+                raise Denied(409)
+            self.cloud_claims[job] = suite
+            self.sent.remove(job)
+            self.claims[job] = secrets.token_hex(32)
+            return self.claims[job]
+
+    def send(self, job, output, *, fixture=False):
+        stream, size = self.stream, self.size
+        if fixture:
+            stream, size = self.fixture, self.fixture_size - len(self.template)
+            output.write(self.template)
         offset = 0
-        while offset < self.size:
+        while offset < size:
             with self.lock:
                 self._require_active()
-                block = os.pread(self.stream.fileno(), 256 * 1024, offset)
+                block = os.pread(stream.fileno(), 256 * 1024, offset)
             if not block:
                 raise OSError("Truncated archive")
             output.write(block)
@@ -142,15 +192,23 @@ class Bundle:
         with self.lock:
             self.sent.add(job)
 
+    def _check_receipt(self, job, receipt):
+        if (job not in self.sent or not re.fullmatch("[0-9a-f]{64}", receipt)
+                or not secrets.compare_digest(self.claims[job], receipt)):
+            raise Denied(403)
+
     def confirm(self, job, receipt):
         with self.lock:
             self._require_active()
-            if (job not in self.sent or not re.fullmatch("[0-9a-f]{64}", receipt)
-                    or not secrets.compare_digest(self.claims[job], receipt)):
-                raise Denied(403)
+            self._check_receipt(job, receipt)
             self.verified.add(job)
+            if job in self.cloud_claims:
+                self.cloud_verified[job] = self.cloud_claims[job]
+                if len(self.cloud_verified) == len(self.plan["cloud"]):
+                    self.fixture.close()
             if len(self.verified) == self.expected:
-                self.close("verified")
+                complete = len(self.cloud_verified) == len(self.plan.get("cloud", []))
+                self.close("verified" if complete else "missing fixture receipts")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -189,6 +247,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, bundle.size, receipt)
                 try:
                     bundle.send(job, self.wfile)
+                except (Denied, OSError):
+                    self.close_connection = True
+            elif self.command == "POST" and self.path == bundle.path + "/fixture":
+                receipt = bundle.claim_fixture(job, self.headers.get("X-Bundle-Receipt", ""))
+                self.reply(200, bundle.fixture_size, receipt)
+                try:
+                    bundle.send(job, self.wfile, fixture=True)
                 except (Denied, OSError):
                     self.close_connection = True
             elif self.command == "POST" and self.path == bundle.path + "/verified":

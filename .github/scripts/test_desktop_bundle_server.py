@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import io
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 import jwt
 
 import desktop_bundle_oidc as oidc
+import desktop_public_fixture as runtime
 import desktop_bundle_server as server
 import verify_desktop_flutter as verify
 
@@ -33,9 +35,11 @@ class DesktopBundleTest(unittest.TestCase):
         self.archive = Path(temp.name) / "desktop.tar.gz"
         self.now = 0
 
-    def bundle(self, runners=()):
+    def bundle(self, runners=(), *, cloud=None, fixture=None, template=None):
         with tarfile.open(self.archive, "w:gz") as tar:
             files = [(".fvmrc", b'{"flutter":"3.44.9"}')]
+            if cloud is not None:
+                files.append(("integration_test/desktop/cloud/ci_suites.json", json.dumps(cloud).encode()))
             files.extend((f"integration_test/desktop_runner_{i}.dart", b"") for i in runners)
             elf = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\x00\x3e\x00" + bytes(44)
             for path, data in ((verify.FFI, elf), (verify.PLUGIN, elf), ("private-tests.json", b"[]"),
@@ -52,7 +56,7 @@ class DesktopBundleTest(unittest.TestCase):
         stream = self.enterContext(server.consume(self.archive))
         self.assertFalse(self.archive.exists())
         self.assertEqual(os.fstat(stream.fileno()).st_nlink, 0)
-        return server.Bundle(stream, smoke=not runners, clock=lambda: self.now)
+        return server.Bundle(stream, smoke=not runners, fixture=fixture, template=template, clock=lambda: self.now)
 
     def denied(self, status, action, *args):
         with self.assertRaises(server.Denied) as error:
@@ -94,6 +98,7 @@ class DesktopBundleTest(unittest.TestCase):
         plan = bundle.discover(signed(99, "plan"))
         self.assertEqual(plan, {"flutter": "3.44.9", "runners": list(range(1, 27))})
         self.assertEqual(bundle.expected, 31)
+        self.assertEqual(bundle.deadline, 90 * 60)
         self.denied(403, bundle.claim, signed(99, "download"))
         self.denied(403, bundle.discover, signed(1, "plan"))
         for check in range(1, 32):
@@ -118,6 +123,90 @@ class DesktopBundleTest(unittest.TestCase):
         self.assertTrue(bundle.stream.closed)
         self.assertEqual(bundle.reason, "verified")
         self.denied(410, bundle.claim, job)
+
+    def cloud_bundle(self):
+        self.suites = ["pdf_export", *(f"case_{n}" for n in range(23))]
+        seed = self.archive.with_name("fixture.tar")
+        with tarfile.open(seed, "w") as tar:
+            for name, data in [("fixture-revision", b"a" * 40), ("backup/af_server_20261211.zip", b"synthetic"),
+                               ("docker-compose-ci.yml", b"services: {}"), ("nginx/nginx.conf", b"")]:
+                entry = tarfile.TarInfo(name)
+                entry.size = len(data)
+                tar.addfile(entry, io.BytesIO(data))
+        seed.chmod(0o600)
+        template = b"#" * runtime.TEMPLATE_SIZE
+        self.enterContext(patch.object(runtime, "LAYER", hashlib.sha256(seed.read_bytes()).hexdigest()))
+        self.enterContext(patch.object(runtime, "TEMPLATE", hashlib.sha256(template).hexdigest()))
+        fixture = self.enterContext(server.consume(seed))
+        self.assertFalse(seed.exists())
+        return self.bundle(range(1, 27), cloud=self.suites, fixture=fixture, template=template)
+
+    def test_cloud_rejects_substitutions_and_partial_inventories(self):
+        bundle = self.cloud_bundle()
+        for stream, template, suites in (
+                (bundle.fixture, b"other", self.suites), (io.BytesIO(b"other"), bundle.template, self.suites),
+                (bundle.fixture, bundle.template, self.suites[:-1]),
+                (bundle.fixture, bundle.template, self.suites[:-1] + ["pdf_export"]),
+                (bundle.fixture, bundle.template, self.suites[:-1] + ["../name"]),
+                (bundle.fixture, bundle.template, ["other"] + self.suites[1:])):
+            with self.assertRaises(ValueError):
+                runtime.verify_delivery(stream, template, suites)
+
+    def test_cloud_receipts_cannot_be_forged_or_reused(self):
+        bundle = self.cloud_bundle()
+        bundle.discover("1")
+        receipt = bundle.claim("2")
+        bundle.send("2", io.BytesIO())
+        self.denied(403, bundle.claim_fixture, "2", receipt)
+        bundle.authorize_cloud = Mock(side_effect=ValueError())
+        self.denied(403, bundle.claim_fixture, "2", receipt)
+        bundle.authorize_cloud = lambda job: "pdf_export"
+        self.denied(403, bundle.claim_fixture, "2", "0" * 64)
+        replacement = bundle.claim_fixture("2", receipt)
+        self.denied(409, bundle.claim_fixture, "2", receipt)
+        self.denied(403, bundle.confirm, "2", replacement)
+        bundle.send("2", io.BytesIO(), fixture=True)
+        self.denied(403, bundle.confirm, "2", receipt)
+        bundle.confirm("2", replacement)
+        self.assertEqual(bundle.cloud_verified, {"2": "pdf_export"})
+        second = bundle.claim("3")
+        bundle.send("3", io.BytesIO())
+        self.denied(409, bundle.claim_fixture, "3", second)
+        bundle.close("cancelled")
+        self.assertTrue(bundle.fixture.closed)
+        self.assertTrue(bundle.stream.closed)
+
+    @patch.dict(os.environ, GITHUB_REF="refs/heads/ci/desktop-synthetic", no_proxy="127.0.0.1")
+    def test_full_matrix_retires_private_snapshot_before_remaining_local_tests(self):
+        bundle = self.cloud_bundle()
+        self.assertEqual(bundle.expected, 55)
+        allowed = dict(zip(map(str, range(2, 26)), self.suites, strict=True))
+        bundle.authorize_cloud = lambda job: allowed.get(job, "not-a-suite")
+        with server.serving(bundle, 0, lambda port: lambda token: token) as port:
+            def worker(index):
+                client = verify.Client(f"http://127.0.0.1:{port}", bundle.digest)
+                client._identity = lambda deadline: str(index)
+                return client
+
+            self.assertEqual(worker(1).plan()["cloud"], self.suites)
+
+            def install(index):
+                directory = self.archive.parent / str(index)
+                directory.mkdir()
+                cloud = directory / "cloud"
+                worker(index).install(directory / "app", cloud=cloud if str(index) in allowed else None)
+                self.assertEqual((cloud / "deploy.env").exists(), str(index) in allowed)
+                self.assertFalse(any(directory.rglob("fixture.tar")))
+
+            with patch.object(verify.subprocess, "run"), ThreadPoolExecutor(max_workers=6) as pool:
+                list(pool.map(install, range(2, 26)))
+                self.assertEqual(bundle.cloud_verified, allowed)
+                self.assertTrue(bundle.fixture.closed)
+                self.assertFalse(bundle.stream.closed)
+                list(pool.map(install, range(26, 57)))
+            self.assertTrue(bundle.stream.closed)
+            self.assertEqual(bundle.reason, "verified")
+            self.assertEqual(len(bundle.verified), 55)
 
     def test_simultaneous_claims_have_one_winner(self):
         bundle = self.bundle()

@@ -180,8 +180,9 @@ class Client:
                 raise TimeoutError("Bundle plan unavailable")
             time.sleep(3)
 
-    def _download(self, archive):
-        with self._request("bundle") as response:
+    def _download(self, archive, *, receipt=None):
+        request = self._request("fixture", receipt) if receipt else self._request("bundle")
+        with request as response:
             sizes = response.headers.get_all("Content-Length", [])
             receipts = response.headers.get_all("X-Bundle-Receipt", [])
             if (response.status != 200 or "Transfer-Encoding" in response.headers
@@ -198,7 +199,23 @@ class Client:
                     raise ValueError("Incomplete download")
         return receipts[0]
 
-    def install(self, destination):
+    def _install_cloud(self, temp, receipt, destination):
+        from desktop_public_fixture import TEMPLATE_SIZE, prepare
+
+        # Only a worker that finished its first download may request this
+        # separate stream. The replacement receipt covers both digests.
+        payload = temp / "cloud"
+        receipt = self._download(payload, receipt=receipt)
+        archive, template = temp / "fixture.tar", temp / "template"
+        with payload.open("rb") as stream, archive.open("xb") as target:
+            template.write_bytes(stream.read(TEMPLATE_SIZE))
+            shutil.copyfileobj(stream, target)
+        payload.unlink()
+        prepare(archive, template, destination)
+        archive.unlink()
+        return receipt
+
+    def install(self, destination, *, cloud=None):
         with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
             archive = Path(temp) / "desktop.tar.gz"
             receipt = self._download(archive)
@@ -207,6 +224,8 @@ class Client:
             archive.unlink()
             if destination.exists() or destination.is_symlink():
                 raise FileExistsError("Project already exists")
+            if cloud is not None:
+                receipt = self._install_cloud(Path(temp), receipt, cloud)
             # The last receipt deletes the shared copy. Confirm only after full validation.
             with self._request("verified", receipt) as response:
                 if response.status != 204:
@@ -216,7 +235,9 @@ class Client:
 
 if __name__ == "__main__":
     try:
-        Client.from_env().install(Path(sys.argv[1]))
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        cloud = Path(os.environ["RUNNER_TEMP"]) / "cloud" if os.environ.get("CLOUD_TEST_SUITE") else None
+        Client.from_env().install(Path(sys.argv[1]), cloud=cloud)
     except Exception:
         # Identity URLs, bearer tokens, receipts and archive paths must stay out of public logs.
         sys.exit("Could not retrieve or verify the temporary Desktop test project.")

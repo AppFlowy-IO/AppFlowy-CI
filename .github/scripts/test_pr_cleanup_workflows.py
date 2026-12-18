@@ -73,6 +73,9 @@ def evaluate_expression(expression, context):
                 return arguments[0].format(*arguments[1:])
             if node.func.id == "fromJSON":
                 return json.loads(arguments[0])
+            if node.func.id == "startsWith":
+                value, prefix = arguments
+                return str(value).casefold().startswith(str(prefix).casefold())
             if node.func.id == "contains":
                 values, sought = arguments
                 if isinstance(values, str):
@@ -141,7 +144,14 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
                     }})
                     self.assertEqual(flow["permissions"], {"contents": "read"})
                     self.assertNotIn("Premium", str(flow))
-                    self.assertNotIn("secrets.", str(flow))
+                    # The public Cloud workers can authenticate only to Docker Hub.
+                    startup = next(s for s in flow["jobs"]["test"]["steps"]
+                                   if s.get("name") == "Prepare Cloud services")
+                    self.assertEqual(startup["env"], {
+                        name: "${{ secrets." + name + " }}"
+                        for name in ("DOCKER_HUB_USERNAME", "DOCKER_HUB_ACCESS_TOKEN")
+                    })
+                    self.assertEqual(str(flow).count("secrets"), len(startup["env"]))
                 else:
                     self.assertEqual(set(flow["on"]), {"workflow_call"})
 

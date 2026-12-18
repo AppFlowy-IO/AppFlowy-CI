@@ -33,11 +33,36 @@ job across token refreshes. See the [OIDC claims](https://docs.github.com/en/act
 The service checks the run every five seconds. A terminal run, changed
 attempt, or failed status request closes the archive. GitHub may take time
 to reflect a cancellation. Terminating the service also releases the file.
-An independent 30-minute deadline applies even with no incoming requests.
+Smoke downloads expire after 30 minutes. Full runs have 90 minutes so the
+matrix can start in waves. Both deadlines apply even without incoming traffic.
 Workers still queued at expiry fail closed. Removal of an unlinked file is
 ordinary filesystem deletion and does not guarantee secure physical erasure.
 
-## Optional tag run
+## Full Linux test matrix
+
+The controller reads the Flutter version, numbered desktop runners and
+Cloud manifest from the archive. The current plan contains four unit
+shards, 26 desktop runners, one PDF UI worker and 24 Cloud workers. The
+controller requires signed receipts, expected step results and a successful
+conclusion for every worker. A reduced or partially skipped matrix fails.
+
+Cloud workers need a second one-use download. The controller checks each
+signed job ID against the exact GitHub Actions attempt before sending
+the reviewed snapshot. Only the pinned seed layer and test environment
+template are accepted. The final Cloud receipt closes the snapshot even
+if other workers are still queued. A replacement receipt covers both files.
+New fixture digests, templates or suite inventory changes require review.
+
+Use a separate Tailscale trust for full runs. Limit it to GitHub-hosted
+push jobs in this repository, the exact workflow file and SHA,
+and refs starting with `refs/tags/desktop_flutter_test_`. Grant only
+`tag:desktop-ci` access to the download service on TCP 443. Assign
+`DESKTOP_TS_CLIENT_ID`, `DESKTOP_TS_AUDIENCE` and the private HTTPS
+`DESKTOP_BUNDLE_ORIGIN`. The workflow logs out before executing project
+code. Only the Cloud startup step can use the Docker Hub pull credentials.
+The package reader and dispatch token stay on the private controller.
+
+## Optional smoke run
 
 For a first external smoke test, generate a synthetic project on Linux
 x86-64. Use Flutter 3.44.9 and rustc on PATH. The builder resolves a test
@@ -57,9 +82,8 @@ project. It has no desktop integration runners.
 Use a single isolated controller and a reviewed AppFlowy-CI commit. The
 controller needs Python 3.11+, a read-only GitHub token with Actions read
 access to this repository in `GH_TOKEN`, and the pinned dependencies. Keep
-the controller token off all public runners. The only repository variable
-needed is `DESKTOP_BUNDLE_ORIGIN`, a bare HTTPS origin with no trailing
-slash. No repository secret is needed.
+the controller token off all public runners. Use a bare HTTPS origin with no trailing
+slash. Smoke tags on Tailscale need their own matching trust.
 
 A trusted TLS proxy must forward only the service's `/v1/` requests to
 `127.0.0.1:8765`. Disable caching, disk buffering, request header logging
@@ -79,9 +103,9 @@ python3 -m venv "$PRIVATE_TMP/venv"
 Use an owner-only, single-link, disposable `desktop.tar.gz` in a private
 directory. The service consumes it even if startup subsequently fails.
 Create a tag at the reviewed commit whose suffix is the archive's lowercase
-SHA-256. Use `desktop_flutter_smoke_<digest>` for unit shard 1 or
-`desktop_flutter_test_<digest>` for four unit shards, all desktop runners
-and PDF UI. Never put a URL or credential in a tag.
+SHA-256. Use `desktop_flutter_smoke_<digest>` for unit shard 1.
+Use the private full controller for the Cloud matrix. The manual smoke
+command below cannot authorize snapshot downloads. Never put a URL or credential in a tag.
 
 As soon as GitHub assigns the run ID, start the service with the exact
 approved commit, mode and run ID. Discovery retries an unavailable gateway
