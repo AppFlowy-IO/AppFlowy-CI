@@ -8,6 +8,16 @@ on:
         description: Immutable Desktop commit selected by the private caller
         type: string
         required: true
+      self_hosted_unit:
+        description: Run Flutter unit shard 1 on the private Linux runner for a trusted Desktop branch
+        type: boolean
+        required: false
+        default: false
+      unit_only:
+        description: Run preparation and all four unit shards only on a manual dispatch
+        type: boolean
+        required: false
+        default: false
       cloud_source_sha:
         description: "Optional exact Cloud source SHA; requires cloud_image_run_id and immutable pr_ref"
         required: false
@@ -357,6 +367,7 @@ jobs:
         shell: bash
 
       - name: Flutter Analyzer
+        if: github.event_name != 'workflow_dispatch' || !inputs.unit_only
         working-directory: frontend/appflowy_flutter
         run: |
           dart format --output=none --set-exit-if-changed $(find . -name "*.dart" \
@@ -384,7 +395,10 @@ jobs:
           retention-days: 7
 
   pdf_export_ui:
-    if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private && always() && !cancelled() && !inputs.automation_editor_only
+    if: >-
+      github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private &&
+      !(github.event_name == 'workflow_dispatch' && inputs.unit_only) &&
+      always() && !cancelled() && !inputs.automation_editor_only
     permissions:
       contents: read
       pull-requests: read
@@ -579,7 +593,14 @@ jobs:
           - os: ubuntu-latest
             flutter_profile: development-linux-x86_64
             target: x86_64-unknown-linux-gnu
-    runs-on: ${{ matrix.os }}
+    # Keep matrix.os as the artifact key shared with prepare-linux.
+    runs-on: >-
+      ${{ inputs.self_hosted_unit && matrix.shard == 1 && github.run_attempt == '1' &&
+      !inputs.cloud_source_sha && !inputs.cloud_image_run_id && !inputs.timeline_cloud_image &&
+      !inputs.automation_editor_only && !inputs.require_workspace_webhook_policy && inputs.pr_ref == github.sha &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected) ||
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch')) &&
+      'desktop-flutter-linux-x64' || matrix.os }}
     timeout-minutes: 60
 
     steps:
@@ -598,7 +619,7 @@ jobs:
           persist-credentials: false
 
       - name: Download prepared Ubuntu packages
-        if: runner.os == 'Linux' && needs.prepare-linux.outputs.linux_apt_artifact != ''
+        if: runner.environment == 'github-hosted' && runner.os == 'Linux' && needs.prepare-linux.outputs.linux_apt_artifact != ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         with:
@@ -607,12 +628,13 @@ jobs:
           merge-multiple: true
 
       - name: Configure Ubuntu package downloads
-        if: runner.os == 'Linux'
+        if: runner.environment == 'github-hosted' && runner.os == 'Linux'
         shell: bash
         run: |
           sudo --preserve-env=GITHUB_ACTIONS,RUNNER_OS python3 "$GITHUB_WORKSPACE/.desktop-ci-tools/.github/scripts/configure_flutter_apt.py"
 
       - name: Install Rust toolchain
+        if: runner.environment == 'github-hosted'
         id: rust_toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
@@ -635,7 +657,12 @@ jobs:
             echo "Using Flutter $version from $pin"
           fi
 
+      - name: Prepare the self-hosted Flutter runner
+        if: runner.environment == 'self-hosted'
+        run: bash .desktop-ci-tools/.github/scripts/desktop_flutter_host.sh
+
       - name: Install flutter
+        if: runner.environment == 'github-hosted'
         id: flutter
         uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
@@ -643,18 +670,21 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           cache: true
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - if: runner.environment == 'github-hosted'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           prefix-key: ${{ matrix.os }}
           workspaces: |
             frontend/rust-lib
           cache-all-crates: true
 
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+      - if: runner.environment == 'github-hosted'
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-make@${{ env.CARGO_MAKE_VERSION }}, duckscript_cli
 
       - name: Install prerequisites
+        if: runner.environment == 'github-hosted'
         # Keep a stalled package mirror from consuming the entire test job.
         timeout-minutes: 10
         working-directory: frontend
@@ -681,6 +711,7 @@ jobs:
         shell: bash
 
       - name: Enable Flutter Desktop
+        if: runner.environment == 'github-hosted'
         run: |
           if [ "$RUNNER_OS" == "Linux" ]; then
             flutter config --enable-linux-desktop
@@ -755,8 +786,8 @@ jobs:
               test_files+=("$test_file")
             done < "$test_list"
             flutter test --verbose --concurrency=1 --coverage \
-              --file-reporter=json:/tmp/unit-test-events.jsonl "${test_files[@]}"
-          ) 2>&1 | tee /tmp/test_output.txt
+              --file-reporter=json:"$RUNNER_TEMP/unit-test-events.jsonl" "${test_files[@]}"
+          ) 2>&1 | tee "$RUNNER_TEMP/test_output.txt"
           TEST_EXIT=$?
           set -eo pipefail
 
@@ -780,12 +811,16 @@ jobs:
         with:
           name: unit-test-output-${{ matrix.os }}-${{ matrix.shard }}-${{ github.run_id }}
           path: |
-            /tmp/test_output.txt
-            /tmp/unit-test-events.jsonl
+            ${{ runner.temp }}/test_output.txt
+            ${{ runner.temp }}/unit-test-events.jsonl
           retention-days: 7
 
   pdf_cloud_ui_availability:
-    if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private && always() && !cancelled() && !inputs.automation_editor_only && !contains(fromJSON(needs.prepare-linux.outputs.cloud_test_suites || '[]'), 'pdf_export')
+    if: >-
+      github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private &&
+      !(github.event_name == 'workflow_dispatch' && inputs.unit_only) &&
+      always() && !cancelled() && !inputs.automation_editor_only &&
+      !contains(fromJSON(needs.prepare-linux.outputs.cloud_test_suites || '[]'), 'pdf_export')
     permissions:
       contents: read
       pull-requests: read
@@ -824,7 +859,9 @@ jobs:
             --gate-outcome skipped
 
   cloud_integration_test:
-    if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private
+    if: >-
+      github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private &&
+      !(github.event_name == 'workflow_dispatch' && inputs.unit_only)
     permissions:
       contents: read
       packages: read
@@ -1337,7 +1374,9 @@ jobs:
             --gate-result "$RUNNER_TEMP/pdf-cloud-ui-regression/gate-result.json"
 
   integration_test:
-    if: github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private && !inputs.automation_editor_only
+    if: >-
+      github.repository == 'AppFlowy-IO/AppFlowy-Premium' && github.event.repository.private &&
+      !(github.event_name == 'workflow_dispatch' && inputs.unit_only) && !inputs.automation_editor_only
     needs: [prepare-linux]
     strategy:
       fail-fast: false

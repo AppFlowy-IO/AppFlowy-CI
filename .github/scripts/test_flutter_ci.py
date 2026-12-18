@@ -42,7 +42,8 @@ class FlutterPrerequisitesWorkflowTest(unittest.TestCase):
                 self.assertEqual(checkout["with"]["repository"], "AppFlowy-IO/AppFlowy-CI")
                 self.assertEqual(checkout["with"]["ref"], "${{ job.workflow_sha }}")
                 self.assertFalse(checkout["with"]["persist-credentials"])
-                self.assertEqual(configure["if"], "runner.os == 'Linux'")
+                guard = "runner.environment == 'github-hosted' && " if name == "unit_test" else ""
+                self.assertEqual(configure["if"], guard + "runner.os == 'Linux'")
                 self.assertIn(
                     checkout["with"]["path"] + "/.github/scripts/configure_flutter_apt.py",
                     configure["run"],
@@ -220,8 +221,11 @@ class UnitRunnerWorkflowTest(unittest.TestCase):
             if step.get("name") == "Upload unit test output"
         )
         self.assertEqual(upload["if"], "always()")
-        self.assertIn("${{ matrix.shard }}", upload["with"]["name"])
-        self.assertIn("/tmp/unit-test-events.jsonl", upload["with"]["path"])
+        self.assertEqual(upload["with"]["name"],
+                         "unit-test-output-${{ matrix.os }}-${{ matrix.shard }}-${{ github.run_id }}")
+        self.assertCountEqual(upload["with"]["path"].splitlines(), [
+            "${{ runner.temp }}/test_output.txt", "${{ runner.temp }}/unit-test-events.jsonl",
+        ])
         self.assertLess(self.step["timeout-minutes"], self.job["timeout-minutes"])
 
     def test_streaming_logs_preserves_the_test_exit_status(self):
@@ -232,16 +236,16 @@ class UnitRunnerWorkflowTest(unittest.TestCase):
                     test_dir = root / "frontend/appflowy_flutter/test"
                     test_dir.mkdir(parents=True)
                     (test_dir / "example_test.dart").touch()
-                    log = root / "output.txt"
+                    log = root / "test_output.txt"
                     script = (
                         'cargo() { return 0; }\n'
                         'flutter() { printf "%s\\n" "$STUB_OUTPUT"; return "$STUB_EXIT"; }\n'
-                        + self.step["run"].replace("/tmp/test_output.txt", shlex.quote(str(log)))
+                        + self.step["run"]
                     )
                     result = subprocess.run(
                         ["bash", "-e", "-o", "pipefail", "-c", script],
                         cwd=root,
-                        env={**os.environ, "RUNNER_OS": platform, "STUB_EXIT": str(code),
+                        env={**os.environ, "RUNNER_OS": platform, "STUB_EXIT": str(code), "RUNNER_TEMP": directory,
                              "APPFLOWY_DART_TEST_TOTAL_SHARDS": "4",
                              "APPFLOWY_DART_TEST_SHARD_INDEX": "0",
                              "STUB_OUTPUT": "unit-test diagnostic"},
@@ -256,23 +260,22 @@ class UnitRunnerWorkflowTest(unittest.TestCase):
         files += ["test/space and $(false)/special_test.dart"]
         all_selected = []
         for shard in range(4):
-            with self.subTest(shard=shard), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(shard=shard), tempfile.TemporaryDirectory(prefix="runner temp ") as directory:
                 root = Path(directory)
                 app = root / "frontend/appflowy_flutter"
                 for name in files + ["test/nested/helper.dart"]:
                     path = app / name
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.touch()
-                log = root / "output.txt"
                 arguments = root / "arguments"
                 script = (
                     'cargo() { printf "cargo %s\\n" "$*"; }\n'
                     'flutter() { printf "%s\\0" "$@" > "$STUB_ARGS"; }\n'
-                    + self.step["run"].replace("/tmp/test_output.txt", shlex.quote(str(log)))
+                    + self.step["run"]
                 )
                 result = subprocess.run(
                     ["bash", "-e", "-o", "pipefail", "-c", script], cwd=root,
-                    env={**os.environ, "RUNNER_OS": "Linux",
+                    env={**os.environ, "RUNNER_OS": "Linux", "RUNNER_TEMP": directory,
                          "APPFLOWY_DART_TEST_TOTAL_SHARDS": "4",
                          "APPFLOWY_DART_TEST_SHARD_INDEX": str(shard),
                          "STUB_ARGS": str(arguments)},
@@ -284,6 +287,7 @@ class UnitRunnerWorkflowTest(unittest.TestCase):
                 self.assertEqual(selected, sorted(files)[shard::4])
                 all_selected.extend(selected)
                 self.assertIn("--concurrency=1", args)
+                self.assertIn(f"--file-reporter=json:{root}/unit-test-events.jsonl", args)
                 self.assertFalse(any(arg.startswith("--total-shards") for arg in args))
                 self.assertIn("copy-from-build-to-sandbox-folder", result.stdout)
                 self.assertEqual(result.stdout.count("dart_package_unit_test"), int(shard == 0))
@@ -296,11 +300,11 @@ class UnitRunnerWorkflowTest(unittest.TestCase):
             script = (
                 'cargo() { return 0; }\n'
                 'flutter() { echo "must not run"; }\n'
-                + self.step["run"].replace("/tmp/test_output.txt", shlex.quote(str(root / "output")))
+                + self.step["run"]
             )
             result = subprocess.run(
                 ["bash", "-e", "-o", "pipefail", "-c", script], cwd=root,
-                env={**os.environ, "RUNNER_OS": "Linux",
+                env={**os.environ, "RUNNER_OS": "Linux", "RUNNER_TEMP": directory,
                      "APPFLOWY_DART_TEST_TOTAL_SHARDS": "4",
                      "APPFLOWY_DART_TEST_SHARD_INDEX": "0"},
                 capture_output=True, text=True, timeout=5,
@@ -313,15 +317,15 @@ class UnitRunnerWorkflowTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "frontend/appflowy_flutter").mkdir(parents=True)
-            log = root / "output.txt"
+            log = root / "test_output.txt"
             script = (
                 'cargo() { echo "native setup failed"; return 23; }\n'
                 'flutter() { echo "must not run"; }\n'
-                + self.step["run"].replace("/tmp/test_output.txt", shlex.quote(str(log)))
+                + self.step["run"]
             )
             result = subprocess.run(
                 ["bash", "-e", "-o", "pipefail", "-c", script], cwd=root,
-                env={**os.environ, "RUNNER_OS": "Linux",
+                env={**os.environ, "RUNNER_OS": "Linux", "RUNNER_TEMP": directory,
                      "APPFLOWY_DART_TEST_TOTAL_SHARDS": "4",
                      "APPFLOWY_DART_TEST_SHARD_INDEX": "0"},
                 capture_output=True, text=True, timeout=5,
