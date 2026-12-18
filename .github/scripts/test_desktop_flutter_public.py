@@ -21,6 +21,10 @@ STEPS = {s.get("name"): s for job in JOBS.values() for s in job["steps"]}
 FULL = "desktop_flutter_test_" + "a" * 64
 SMOKE = "desktop_flutter_smoke_" + "b" * 64
 SYNTHETIC = "ci/desktop-synthetic"
+PLAN = "Discover Linux tests and Flutter version"
+SYNTHETIC_PLAN = "Plan the synthetic smoke test"
+DOWNLOAD = "Download and verify the temporary project and native libraries"
+FIXTURE = "Generate the synthetic Flutter project"
 
 
 class PublicDesktopWorkflowTest(unittest.TestCase):
@@ -28,13 +32,22 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertEqual(FLOW[True], {"push": {"branches": [SYNTHETIC],
                                                "tags": ["desktop_flutter_test_*", "desktop_flutter_smoke_*"]}})
         self.assertEqual(FLOW["permissions"], {"contents": "read"})
-        self.assertNotRegex(str(FLOW), r"github\.token|Premium|cargo |upload-artifact|download-artifact")
-        self.assertEqual(str(FLOW).count("secrets"), 2)
-        self.assertEqual(str(FLOW).count("DESKTOP_BUNDLE"), 2)
+        self.assertNotRegex(str(FLOW), r"secrets|github\.token|Premium|cargo |upload-artifact|download-artifact")
+        self.assertEqual(set(JOBS), {"discover", "test"})
+        self.assertEqual({name for name, step in STEPS.items() if "DESKTOP_BUNDLE_ORIGIN" in str(step)},
+                         {PLAN, DOWNLOAD})
+        for name in (PLAN, DOWNLOAD):
+            self.assertEqual(STEPS[name]["env"], {"DESKTOP_BUNDLE_ORIGIN": "${{ vars.DESKTOP_BUNDLE_ORIGIN }}"})
+        self.assertEqual([step["name"] for step in JOBS["discover"]["steps"][2:]], [SYNTHETIC_PLAN, PLAN])
+        self.assertEqual([step["name"] for step in JOBS["test"]["steps"][2:4]], [DOWNLOAD, FIXTURE])
+        self.assertEqual(JOBS["discover"]["outputs"], {
+            key: "${{ steps.plan.outputs." + key + " || steps.synthetic.outputs." + key + " }}"
+            for key in ("flutter", "matrix")
+        })
         for job in JOBS.values():
-            self.assertNotIn("permissions", job)
+            self.assertEqual(job["permissions"], {"contents": "read", "id-token": "write"})
             self.assertEqual(job["runs-on"], "ubuntu-latest")
-            validate, checkout, verify, fixture = job["steps"][:4]
+            validate, checkout = job["steps"][:2]
             for repo, ref, private, deleted, active in (
                 (CI_REPO, "refs/tags/" + FULL, False, False, True),
                 (CI_REPO, "refs/tags/" + SMOKE, False, False, True),
@@ -51,19 +64,23 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
                 self.assertEqual(evaluate_expression(job["if"], {"github": github}), active)
                 if active:
                     self.assertEqual(evaluate_expression(validate["if"], {"github": github}), tag)
-                    self.assertEqual(evaluate_expression(verify["if"], {"github": github}), tag)
-                    self.assertEqual(evaluate_expression(fixture["if"], {"github": github}), not tag)
+                    for step in job["steps"][2:4]:
+                        self.assertEqual(evaluate_expression(step["if"], {"github": github}),
+                                         tag == (step["name"] in (PLAN, DOWNLOAD)))
             self.assertEqual(validate["name"], "Check the archive digest tag")
             self.assertEqual(checkout["with"], {"ref": "${{ github.sha }}", "persist-credentials": False})
-            self.assertEqual(verify["working-directory"], ".")
-            self.assertEqual(verify["env"], {"DESKTOP_BUNDLE": "${{ secrets[github.ref_name] }}"})
-            self.assertEqual(verify["run"], "python3 -I -B .github/scripts/verify_desktop_flutter.py desktop")
-            self.assertEqual(fixture["working-directory"], ".")
-            self.assertEqual(fixture["run"], "python3 -I -B .github/scripts/desktop_flutter_fixture.py desktop")
-            self.assertNotIn("env", fixture)
             for step in job["steps"]:
                 if "uses" in step:
                     self.assertRegex(step["uses"], r"^(actions/checkout|subosito/flutter-action)@[0-9a-f]{40}$")
+        self.assertEqual(STEPS[DOWNLOAD]["working-directory"], ".")
+        self.assertEqual(STEPS[DOWNLOAD]["run"], "python3 -I -B .github/scripts/verify_desktop_flutter.py desktop")
+        fixture = STEPS[FIXTURE]
+        self.assertEqual(fixture["working-directory"], ".")
+        self.assertNotIn("env", fixture)
+        self.assertIn('python3 -m venv "$RUNNER_TEMP/fixture"', fixture["run"])
+        self.assertIn('pip install --no-cache-dir -r .github/scripts/desktop_bundle_requirements.txt', fixture["run"])
+        self.assertIn('"$RUNNER_TEMP/fixture/bin/python3" -I -B .github/scripts/desktop_flutter_fixture.py desktop',
+                      fixture["run"])
         self.assertEqual(JOBS["test"]["needs"], "discover")
         self.assertFalse(JOBS["test"]["strategy"]["fail-fast"])
         self.assertEqual(JOBS["test"]["strategy"]["matrix"], "${{ fromJSON(needs.discover.outputs.matrix) }}")
@@ -97,7 +114,7 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
                "GITHUB_OUTPUT": str(self.root / "outputs"), "RUNNER_TEMP": str(self.root),
                "GITHUB_REF_NAME": tag, "GITHUB_REF": ("refs/heads/" if tag == SYNTHETIC else "refs/tags/") + tag}
         run = subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], env=env,
-                             cwd=self.root if step.get("id") == "plan" else self.app,
+                             cwd=self.root if step.get("id") in ("plan", "synthetic") else self.app,
                              capture_output=True, text=True, timeout=10)
         self.assertNotIn("diagnostic", run.stdout + run.stderr)
         return run.returncode
@@ -109,20 +126,27 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
             args = (self.root / "args").read_text().split("\0")[:-1]
             self.assertEqual(args, ["pub", "get"] + ([] if ref == SYNTHETIC else ["--enforce-lockfile"]))
 
-    def test_discovers_all_numbered_runners_and_rejects_empty_or_unpinned_projects(self):
-        pin = self.app / ".fvmrc"
-        pin.write_text('{"flutter":"3.4.5"}')
-        runners = self.app / "integration_test"
-        runners.mkdir()
-        plan = "Discover Linux tests and Flutter version"
-        self.assertNotEqual(self.step(plan), 0)
-        for ref in (SMOKE, SYNTHETIC):
-            self.assertEqual(self.step(plan, tag=ref), 0)
-            outputs = dict(line.split("=", 1) for line in (self.root / "outputs").read_text().splitlines())
-            self.assertEqual(json.loads(outputs["matrix"]), {"include": [{"suite": "unit", "index": 1}]})
-        for suffix in ("12", "2", "0", "cloud", "3_extra"):
-            (runners / f"desktop_runner_{suffix}.dart").touch()
-        self.assertEqual(self.step(plan), 0)
+    def plan_client(self, plan):
+        verifier = self.root / ".github/scripts/verify_desktop_flutter.py"
+        verifier.parent.mkdir(parents=True, exist_ok=True)
+        verifier.write_text("class Client:\n"
+                            "    @classmethod\n"
+                            "    def from_env(cls): return cls()\n"
+                            "    def plan(self): return " + repr(plan) + "\n")
+
+    def test_discovery_uses_only_metadata_and_no_project_checkout(self):
+        self.assertEqual(self.step(SYNTHETIC_PLAN, tag=SYNTHETIC), 0)
+        smoke_matrix = {"include": [{"suite": "unit", "index": 1}]}
+        outputs = dict(line.split("=", 1) for line in (self.root / "outputs").read_text().splitlines())
+        self.assertEqual(json.loads(outputs["matrix"]), smoke_matrix)
+        self.assertEqual(outputs["flutter"], "3.44.9")
+        self.plan_client({"flutter": "3.4.5", "runners": []})
+        self.assertEqual(self.step(PLAN, tag=SMOKE), 0)
+        outputs = dict(line.split("=", 1) for line in (self.root / "outputs").read_text().splitlines())
+        self.assertEqual(json.loads(outputs["matrix"]), smoke_matrix)
+        self.assertEqual(outputs["flutter"], "3.4.5")
+        self.plan_client({"flutter": "3.4.5", "runners": [12, 2]})
+        self.assertEqual(self.step(PLAN), 0)
         outputs = dict(line.split("=", 1) for line in (self.root / "outputs").read_text().splitlines())
         self.assertEqual(outputs["flutter"], "3.4.5")
         cases = json.loads(outputs["matrix"])["include"]
@@ -131,8 +155,19 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         ])
         guard = STEPS["Run calendar package tests"]["if"]
         self.assertEqual([case for case in cases if evaluate_expression(guard, {"matrix": case})], [cases[0]])
-        pin.write_text('{"flutter":"stable"}')
-        self.assertNotEqual(self.step(plan), 0)
+
+    def test_rejects_invalid_plans_without_writing_outputs(self):
+        self.plan_client({"flutter": "3.4.5", "runners": []})
+        self.assertNotEqual(self.step(PLAN), 0)
+        invalid = [{}, {"flutter": "stable", "runners": [1]}, {"flutter": "3.4.5\ninject=1", "runners": [1]}]
+        for runners in (None, "1", [0], [-1], [True], ["1"], [1, 1], list(range(1, 202))):
+            invalid.append({"flutter": "3.4.5", "runners": runners})
+        for tag in (SMOKE, FULL):
+            for plan in invalid:
+                with self.subTest(tag=tag, plan=plan):
+                    self.plan_client(plan)
+                    self.assertNotEqual(self.step(PLAN, tag=tag), 0)
+        self.assertFalse((self.root / "outputs").exists())
 
     def test_unit_files_run_exactly_once_and_test_failures_propagate(self):
         library = self.app / "linux/flutter/dart_ffi/libdart_ffi.so"

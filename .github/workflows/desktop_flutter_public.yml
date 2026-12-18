@@ -23,9 +23,12 @@ jobs:
       (github.ref_type == 'tag' || github.ref == 'refs/heads/ci/desktop-synthetic')
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions: &bundle_permissions
+      contents: read
+      id-token: write
     outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
-      flutter: ${{ steps.plan.outputs.flutter }}
+      matrix: ${{ steps.plan.outputs.matrix || steps.synthetic.outputs.matrix }}
+      flutter: ${{ steps.plan.outputs.flutter || steps.synthetic.outputs.flutter }}
     steps:
       - &validate_tag
         name: Check the archive digest tag
@@ -41,44 +44,41 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - &verify
-        name: Download and verify the temporary project and native libraries
-        if: github.ref_type == 'tag'
-        working-directory: .
-        env:
-          DESKTOP_BUNDLE: ${{ secrets[github.ref_name] }}
-        run: python3 -I -B .github/scripts/verify_desktop_flutter.py desktop
-
-      - &fixture
-        name: Generate the synthetic Flutter project
+      - name: Plan the synthetic smoke test
+        id: synthetic
         if: github.ref == 'refs/heads/ci/desktop-synthetic'
-        working-directory: .
-        shell: bash
-        run: python3 -I -B .github/scripts/desktop_flutter_fixture.py desktop
+        run: |
+          echo 'flutter=3.44.9' >> "$GITHUB_OUTPUT"
+          echo 'matrix={"include":[{"suite":"unit","index":1}]}' >> "$GITHUB_OUTPUT"
 
+      # Discovery reads metadata only. Each worker claims the archive for itself.
       - name: Discover Linux tests and Flutter version
         id: plan
+        if: github.ref_type == 'tag'
+        env: &bundle_origin
+          DESKTOP_BUNDLE_ORIGIN: ${{ vars.DESKTOP_BUNDLE_ORIGIN }}
         run: |
           python3 -I -B - <<'PY'
-          import json, os, re
-          from pathlib import Path
+          import json, os, re, runpy
 
-          app = Path("desktop/frontend/appflowy_flutter")
-          version = json.loads((app / ".fvmrc").read_text())["flutter"]
-          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+          try:
+              client = runpy.run_path(".github/scripts/verify_desktop_flutter.py")["Client"]
+              plan = client.from_env().plan()
+              version, runners = plan["flutter"], plan["runners"]
+          except Exception:
+              raise SystemExit("Could not retrieve the authorized test plan") from None
+          if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
               raise SystemExit("Expected a pinned Flutter version")
-          ref = os.environ["GITHUB_REF_NAME"]
-          if ref == "ci/desktop-synthetic" or ref.startswith("desktop_flutter_smoke_"):
+          if (not isinstance(runners, list) or len(runners) > 200 or
+                  any(type(i) is not int or i <= 0 for i in runners) or len(set(runners)) != len(runners)):
+              raise SystemExit("Invalid desktop runner list")
+          if os.environ["GITHUB_REF_NAME"].startswith("desktop_flutter_smoke_"):
               tests = [{"suite": "unit", "index": 1}]
           else:
-              runners = sorted(
-                  int(match[1]) for path in (app / "integration_test").glob("desktop_runner_*.dart")
-                  if path.is_file() and (match := re.fullmatch(r"desktop_runner_([1-9][0-9]*)\.dart", path.name))
-              )
               if not runners:
                   raise SystemExit("No desktop test runners found")
               tests = [{"suite": "unit", "index": i} for i in range(int(os.environ["UNIT_SHARDS"]))]
-              tests.extend({"suite": "desktop", "index": i} for i in runners)
+              tests.extend({"suite": "desktop", "index": i} for i in sorted(runners))
               tests.append({"suite": "PDF", "index": "UI"})
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print("flutter=" + version, file=output)
@@ -89,6 +89,7 @@ jobs:
     name: ${{ matrix.suite }} ${{ matrix.index }}
     needs: discover
     if: *public_project
+    permissions: *bundle_permissions
     runs-on: ubuntu-latest
     timeout-minutes: 70
     strategy:
@@ -106,8 +107,20 @@ jobs:
       - *validate_tag
       - *checkout
       # Each matrix worker has a fresh checkout. Verify before any project code runs.
-      - *verify
-      - *fixture
+      - name: Download and verify the temporary project and native libraries
+        if: github.ref_type == 'tag'
+        working-directory: .
+        env: *bundle_origin
+        run: python3 -I -B .github/scripts/verify_desktop_flutter.py desktop
+
+      - name: Generate the synthetic Flutter project
+        if: github.ref == 'refs/heads/ci/desktop-synthetic'
+        working-directory: .
+        run: |
+          python3 -m venv "$RUNNER_TEMP/fixture"
+          "$RUNNER_TEMP/fixture/bin/python3" -m pip install --no-cache-dir -r .github/scripts/desktop_bundle_requirements.txt
+          "$RUNNER_TEMP/fixture/bin/python3" -I -B .github/scripts/desktop_flutter_fixture.py desktop
+
       - name: Install Flutter
         uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:

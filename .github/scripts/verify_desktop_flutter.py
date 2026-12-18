@@ -1,14 +1,18 @@
 """Unpack a digest-bound Linux test bundle without trusting its paths or metadata."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -91,33 +95,127 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def download(url, output):
-    parsed = urllib.parse.urlsplit(url)
-    if (parsed.scheme != "https" or parsed.netloc != "release-assets.githubusercontent.com"
-            or not parsed.path.startswith("/github-production-release-asset-") or not parsed.query):
-        raise ValueError("Expected a short-lived GitHub asset URL")
-    with urllib.request.build_opener(NoRedirect).open(url, timeout=90) as source, output.open("xb") as stream:
-        while chunk := source.read(1 << 20):
-            if stream.tell() + len(chunk) > MAX_DOWNLOAD:
-                raise ValueError("Oversized download")
-            stream.write(chunk)
+def read_json(response):
+    data = response.read(65537)
+    if response.status != 200 or len(data) > 65536:
+        raise ValueError("Invalid JSON response")
+    result = json.loads(data)
+    if not isinstance(result, dict):
+        raise ValueError("Expected a JSON object")
+    return result
 
 
-def main(destination):
-    ref = re.fullmatch(r"refs/tags/desktop_flutter_(?:smoke|test)_([0-9a-f]{64})",
-                       os.environ.get("GITHUB_REF", ""))
-    if not ref:
-        raise ValueError("Expected an archive tag")
-    url = os.environ.pop("DESKTOP_BUNDLE", "")
-    with tempfile.TemporaryDirectory() as temp:
-        archive = Path(temp) / "desktop.tar.gz"
-        download(url, archive)
-        unpack(archive, destination, ref[1])
+class Client:
+    """Use a fresh job identity for each operation. Never follow bearer redirects."""
+
+    def __init__(self, origin, digest):
+        port = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})", origin)
+        fixture = port and int(port[1]) <= 65535 and os.environ.get("GITHUB_REF") == "refs/heads/ci/desktop-synthetic"
+        secure = len(origin) <= 261 and re.fullmatch(
+            r"https://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]", origin)
+        if not (fixture or secure):
+            raise ValueError("Expected a bare HTTPS bundle origin")
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("Invalid archive digest")
+        self.digest = digest
+        self.audience = f"{origin}/v1/{digest}"
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+
+    @classmethod
+    def from_env(cls):
+        ref = re.fullmatch(r"refs/tags/desktop_flutter_(?:smoke|test)_([0-9a-f]{64})",
+                           os.environ.get("GITHUB_REF", ""))
+        if not ref:
+            raise ValueError("Expected an archive tag")
+        return cls(os.environ["DESKTOP_BUNDLE_ORIGIN"], ref[1])
+
+    def _open(self, request, timeout, deadline):
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                raise TimeoutError("Bundle plan unavailable")
+        return self.opener.open(request, timeout=timeout)
+
+    def _identity(self, deadline):
+        url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+        parsed = urllib.parse.urlsplit(url)
+        if (parsed.scheme != "https" or parsed.fragment
+                or not re.fullmatch(r"[a-z0-9.-]+\.actions\.githubusercontent\.com(?::443)?", parsed.netloc)):
+            raise ValueError("Invalid Actions identity endpoint")
+        query = urllib.parse.urlencode({"audience": self.audience})
+        auth = "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+        request = urllib.request.Request(url + ("&" if parsed.query else "?") + query, headers={"Authorization": auth})
+        with self._open(request, 15, deadline) as response:
+            token = read_json(response)["value"]
+        if not isinstance(token, str) or not token or any(c.isspace() for c in token):
+            raise ValueError("Missing job identity")
+        return token
+
+    def _request(self, operation, receipt=None, deadline=None):
+        headers = {"Authorization": "Bearer " + self._identity(deadline)}
+        if receipt:
+            headers["X-Bundle-Receipt"] = receipt
+        request = urllib.request.Request(f"{self.audience}/{operation}", headers=headers,
+                                         data=b"" if receipt else None)
+        return self._open(request, 90, deadline)
+
+    def plan(self):
+        # The private controller learns the run ID after the tag push. Only this
+        # read can wait for startup. A failed bundle transfer may have consumed its claim.
+        deadline = time.monotonic() + 90
+        while True:
+            try:
+                with self._request("plan", deadline=deadline) as response:
+                    return read_json(response)
+            except urllib.error.HTTPError as error:
+                if error.code not in (502, 503, 504):
+                    raise
+                error.close()
+            except urllib.error.URLError as error:
+                if not isinstance(error.reason, (ConnectionError, TimeoutError, socket.gaierror)):
+                    raise
+            except (ConnectionError, TimeoutError):
+                pass
+            if time.monotonic() + 3 >= deadline:
+                raise TimeoutError("Bundle plan unavailable")
+            time.sleep(3)
+
+    def _download(self, archive):
+        with self._request("bundle") as response:
+            sizes = response.headers.get_all("Content-Length", [])
+            receipts = response.headers.get_all("X-Bundle-Receipt", [])
+            if (response.status != 200 or "Transfer-Encoding" in response.headers
+                    or len(sizes) != 1 or not re.fullmatch(r"[1-9][0-9]{0,8}", sizes[0])
+                    or int(sizes[0]) > MAX_DOWNLOAD or len(receipts) != 1
+                    or not re.fullmatch(r"[0-9a-f]{64}", receipts[0])):
+                raise ValueError("Invalid bundle response")
+            with archive.open("xb") as output:
+                while chunk := response.read(1 << 20):
+                    if output.tell() + len(chunk) > int(sizes[0]):
+                        raise ValueError("Oversized download")
+                    output.write(chunk)
+                if output.tell() != int(sizes[0]):
+                    raise ValueError("Incomplete download")
+        return receipts[0]
+
+    def install(self, destination):
+        with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
+            archive = Path(temp) / "desktop.tar.gz"
+            receipt = self._download(archive)
+            project = Path(temp) / "verified"
+            unpack(archive, project, self.digest)
+            if destination.exists() or destination.is_symlink():
+                raise FileExistsError("Project already exists")
+            # The last receipt deletes the shared copy. Confirm only after full validation.
+            with self._request("verified", receipt) as response:
+                if response.status != 204:
+                    raise ValueError("Bundle acknowledgement failed")
+            project.rename(destination)
 
 
 if __name__ == "__main__":
     try:
-        main(Path(sys.argv[1]))
+        Client.from_env().install(Path(sys.argv[1]))
     except Exception:
-        # HTTP errors can include signed query strings. Keep errors and private paths out of logs.
+        # Identity URLs, bearer tokens, receipts and archive paths must stay out of public logs.
         sys.exit("Could not retrieve or verify the temporary Desktop test project.")

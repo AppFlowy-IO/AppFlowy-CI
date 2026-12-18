@@ -1,0 +1,287 @@
+"""Serve one private Desktop archive to one pinned Actions run over a loopback TLS proxy."""
+
+import argparse
+from contextlib import contextmanager
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from desktop_bundle_oidc import GitHubIdentity, REPOSITORY
+from verify_desktop_flutter import APP, Client, MAX_DOWNLOAD, MAX_EXPANDED
+
+
+TTL = 30 * 60
+RUNNER = re.compile(APP + r"integration_test/desktop_runner_([1-9][0-9]{0,3})\.dart")
+
+
+def consume(path):
+    """Give the process the sole file handle. A crash also releases the archive."""
+    if path.name != "desktop.tar.gz" or path.is_symlink():
+        raise ValueError("Expected a disposable desktop.tar.gz")
+    stream = path.open("rb")
+    try:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077 or not 0 < info.st_size <= MAX_DOWNLOAD
+                or not os.path.samestat(info, path.lstat())):
+            raise ValueError("Expected an owner-only temporary archive")
+        path.unlink()
+        return stream
+    except BaseException:
+        stream.close()
+        raise
+
+
+def read_plan(stream):
+    version = None
+    runners = []
+    remaining = MAX_EXPANDED
+    stream.seek(0)
+    with tarfile.open(fileobj=stream, mode="r|gz") as archive:
+        for index, member in enumerate(archive):
+            if index >= 40000 or not member.isfile() or not 0 <= member.size <= remaining:
+                raise ValueError("Invalid archive member")
+            remaining -= member.size
+            if member.name == APP + ".fvmrc":
+                if version is not None or member.size > 1024:
+                    raise ValueError("Invalid version file")
+                version = json.load(archive.extractfile(member))["flutter"]
+            if match := RUNNER.fullmatch(member.name):
+                runners.append(int(match[1]))
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError("Missing Flutter version")
+    if len(runners) > 200 or len(set(runners)) != len(runners):
+        raise ValueError("Invalid runner selection")
+    return {"flutter": version, "runners": sorted(runners)}
+
+
+class Denied(Exception):
+    pass
+
+
+class Bundle:
+    """Claim before sending any bytes. Count each signed check once, even across new JWTs."""
+
+    def __init__(self, stream, *, smoke, clock=time.monotonic):
+        self.stream = stream
+        self.clock = clock
+        self.deadline = clock() + TTL
+        self.size = os.fstat(stream.fileno()).st_size
+        stream.seek(0)
+        self.digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        self.path = "/v1/" + self.digest
+        self.plan = read_plan(stream)
+        if not smoke and not self.plan["runners"]:
+            raise ValueError("No desktop runners")
+        # The full workflow adds four unit shards and a PDF UI job.
+        self.expected = 1 if smoke else 4 + len(self.plan["runners"]) + 1
+        self.discovery = None
+        self.lock = threading.RLock()
+        self.claims = {}
+        self.sent = set()
+        self.verified = set()
+        self.closed = threading.Event()
+        self.reason = None
+
+    def close(self, reason):
+        with self.lock:
+            if self.reason is None:
+                self.stream.close()
+                self.reason = reason
+                self.claims.clear()
+                self.closed.set()
+
+    def _require_active(self):
+        if self.clock() >= self.deadline:
+            self.close("expired")
+        if self.reason is not None:
+            raise Denied(410)
+
+    def discover(self, job):
+        with self.lock:
+            self._require_active()
+            if self.discovery not in (None, job):
+                raise Denied(403)
+            self.discovery = job
+            return self.plan
+
+    def claim(self, job):
+        with self.lock:
+            self._require_active()
+            if self.discovery in (None, job):
+                raise Denied(403)
+            if job in self.claims or len(self.claims) >= self.expected:
+                raise Denied(409)
+            receipt = secrets.token_hex(32)
+            self.claims[job] = receipt
+            return receipt
+
+    def send(self, job, output):
+        offset = 0
+        while offset < self.size:
+            with self.lock:
+                self._require_active()
+                block = os.pread(self.stream.fileno(), 256 * 1024, offset)
+            if not block:
+                raise OSError("Truncated archive")
+            output.write(block)
+            offset += len(block)
+        with self.lock:
+            self.sent.add(job)
+
+    def confirm(self, job, receipt):
+        with self.lock:
+            self._require_active()
+            if (job not in self.sent or not re.fullmatch("[0-9a-f]{64}", receipt)
+                    or not secrets.compare_digest(self.claims[job], receipt)):
+                raise Denied(403)
+            self.verified.add(job)
+            if len(self.verified) == self.expected:
+                self.close("verified")
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 15
+
+    def log_message(self, *args):
+        pass  # Never log request targets, tokens or receipts.
+
+    def reply(self, status, size=0, receipt=None):
+        self.send_response(status)
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("Connection", "close")
+        if status != 204:
+            self.send_header("Content-Length", str(size))
+        if receipt:
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("X-Bundle-Receipt", receipt)
+        self.end_headers()
+
+    def do_GET(self):
+        bundle = self.server.bundle
+        headers = self.headers.get_all("Authorization", [])
+        if len(headers) != 1 or not headers[0].startswith("Bearer "):
+            return self.reply(401)
+        try:
+            job = self.server.identity(headers[0][7:])
+        except ValueError:
+            return self.reply(403)
+        try:
+            if self.command == "GET" and self.path == bundle.path + "/plan":
+                data = json.dumps(bundle.discover(job)).encode()
+                self.reply(200, len(data))
+                self.wfile.write(data)
+            elif self.command == "GET" and self.path == bundle.path + "/bundle":
+                receipt = bundle.claim(job)
+                self.reply(200, bundle.size, receipt)
+                try:
+                    bundle.send(job, self.wfile)
+                except (Denied, OSError):
+                    self.close_connection = True
+            elif self.command == "POST" and self.path == bundle.path + "/verified":
+                bundle.confirm(job, self.headers.get("X-Bundle-Receipt", ""))
+                self.reply(204)
+            else:
+                self.reply(404)
+        except Denied as error:
+            self.reply(error.args[0])
+
+    do_POST = do_GET
+
+
+class Server(ThreadingHTTPServer):
+    request_queue_size = 64
+    daemon_threads = False
+
+    def handle_error(self, *args):
+        # Disconnects should never print a request or a stack containing credentials.
+        pass
+
+
+@contextmanager
+def serving(bundle, port, identity_for_port):
+    with Server(("127.0.0.1", port), Handler) as http:
+        http.bundle = bundle
+        http.identity = identity_for_port(http.server_port)
+        worker = threading.Thread(target=http.serve_forever, args=(0.1,), daemon=True)
+        worker.start()
+        try:
+            yield http.server_port
+        finally:
+            bundle.close("stopped")
+            http.shutdown()
+            worker.join()
+
+
+def run_active(run_id, attempt, sha):
+    # A read-only credential stays on the controller. No worker receives repository access.
+    data = subprocess.check_output(
+        ["gh", "api", "--hostname", "github.com", f"repos/{REPOSITORY}/actions/runs/{run_id}"],
+        timeout=8, stderr=subprocess.DEVNULL,
+    )
+    run = json.loads(data)
+    return (str(run["id"]) == run_id and str(run["run_attempt"]) == attempt
+            and run["head_sha"] == sha and run["event"] == "push"
+            and run["path"] == ".github/workflows/desktop_flutter_public.yml"
+            and run["status"] in {"queued", "in_progress", "waiting", "requested", "pending"}
+            and run["conclusion"] is None)
+
+
+def monitor(bundle, active, interval=5):
+    # Expiry must not depend on GitHub availability or requests continuing to arrive.
+    timer = threading.Timer(max(0, bundle.deadline - bundle.clock()), bundle.close, ["expired"])
+    timer.daemon = True
+    timer.start()
+    try:
+        while not bundle.closed.wait(interval):
+            if not active():
+                bundle.close("cancelled")
+    finally:
+        timer.cancel()
+        bundle.close("stopped")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--consume", type=Path, required=True, help="Immediately unlink this disposable desktop.tar.gz")
+    parser.add_argument("--origin", required=True)
+    parser.add_argument("--sha", required=True, help="Approved AppFlowy-CI commit")
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--attempt", default="1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--mode", required=True, choices=("test", "smoke"))
+    args = parser.parse_args()
+    with consume(args.consume) as stream:
+        bundle = Bundle(stream, smoke=args.mode == "smoke")
+        ref = f"refs/tags/desktop_flutter_{args.mode}_{bundle.digest}"
+        client = Client(args.origin, bundle.digest)
+        identity = GitHubIdentity(audience=client.audience, ref=ref, sha=args.sha,
+                                  run_id=args.run_id, attempt=args.attempt)
+
+        def active():
+            return run_active(args.run_id, args.attempt, args.sha)
+
+        if not active():
+            sys.exit("Expected an active run at the reviewed revision")
+        with serving(bundle, args.port, lambda port: identity):
+            monitor(bundle, active)
+        if bundle.reason != "verified":
+            sys.exit("Bundle retired without all receipts")
+        print(f"Retired bundle after {len(bundle.verified)} verified downloads.")
+
+
+if __name__ == "__main__":
+    main()
