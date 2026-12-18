@@ -27,6 +27,26 @@ single suite. The `rust-coverage` and `ios-docker` diagnostics run only on reque
 Supply `pr_ref` to test a specific full Desktop SHA. Manual runs do not report PR
 commit statuses.
 
+### Prebuilt Desktop smoke test
+
+The separate [Flutter bundle workflow](.github/workflows/desktop_flutter_public.yml)
+tests the Linux packaging contract. A push to `ci/desktop-synthetic` builds two
+tiny example libraries from inline Rust, generates a Flutter fixture, verifies
+the archive, and runs one unit shard that loads both libraries. It needs no
+application checkout, credentials, or private fixtures. The result covers the
+handoff only. It does not report an application PR status.
+
+The optional tag path requires an approved, short-lived GitHub release asset
+URL in a matching Actions secret. No job here creates or publishes a bundle.
+The tag suffix must be its lowercase SHA-256 digest. Only
+`desktop_flutter_smoke_<digest>` (unit shard 1) and
+`desktop_flutter_test_<digest>` (unit shards, desktop runners and PDF UI) are
+accepted. An absent or expired link fails the job. Never put a URL in a tag,
+workflow input or source file. Anyone able to change repository workflows can
+potentially retrieve an active secret. Only use this path for reviewed code
+and data approved for processing on a public runner. Cloud and iOS jobs
+remain in the private caller.
+
 ## Cloud workflows
 
 Cloud owns the workflow run. Its private caller pins these definitions and passes one exact

@@ -35,7 +35,9 @@ def allowed(name):
         return True
     return (not any(p.startswith(".") and p != ".fvmrc" for p in path.parts)
             and not {"rust", "cargokit", "target", "rust-lib", "build"}.intersection(path.parts)
-            and path.name not in {"Cargo.toml", "Cargo.lock"}
+            and path.name.lower() not in {"cargo.toml", "cargo.lock", "credentials.json", "id_rsa",
+                                          "service-account.json", "google-services.json", "firebase.json"}
+            and ".so." not in path.name.lower()
             and path.suffix.lower() not in {".rs", ".rlib", ".a", ".so", ".dylib", ".exe",
                                             ".dll", ".pem", ".env", ".key", ".p12", ".zip", ".jks"})
 
