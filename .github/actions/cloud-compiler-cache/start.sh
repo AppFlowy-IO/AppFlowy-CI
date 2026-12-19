@@ -8,9 +8,15 @@ export SCCACHE_IDLE_TIMEOUT=14400
 if [[ "$LOCAL_CACHE" == true ]]; then
   backend=disk
   binary=/opt/ci-sccache/bin/sccache
+  wrapper="$GITHUB_ACTION_PATH/disk-rustc.sh"
+  if [[ ! -x "$wrapper" ]]; then
+    echo "::warning::Local compiler wrapper unavailable. Continuing with Cargo dependencies."
+    exit 0
+  fi
   export SCCACHE_GHA_ENABLED=false
 elif [[ "$INSTALL_OUTCOME" == success && -n "${ACTIONS_RESULTS_URL:-}" && -n "${ACTIONS_RUNTIME_TOKEN:-}" ]]; then
   binary=sccache
+  wrapper=$binary
   backend=github
   export SCCACHE_GHA_ENABLED=true SCCACHE_GHA_RW_MODE=READ_ONLY
   if [[ "$CLOUD_CACHE_WRITE" == true ]]; then export SCCACHE_GHA_RW_MODE=READ_WRITE; fi
@@ -26,7 +32,7 @@ for attempt in 1 2; do
   if timeout 15 "$binary" --start-server >/dev/null 2>&1 &&
      timeout 5 "$binary" --show-stats >/dev/null 2>&1; then
     {
-      printf 'RUSTC_WRAPPER=%s\n' "$binary"
+      printf 'RUSTC_WRAPPER=%s\n' "$wrapper"
       echo 'SCCACHE_IGNORE_SERVER_IO_ERROR=1'
       printf 'SCCACHE_IDLE_TIMEOUT=%s\n' "$SCCACHE_IDLE_TIMEOUT"
       printf 'SCCACHE_GHA_ENABLED=%s\n' "$SCCACHE_GHA_ENABLED"

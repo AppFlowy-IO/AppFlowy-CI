@@ -63,6 +63,7 @@ if [[ "$1" == --show-stats ]]; then echo "$STATS"; fi
         sleep.write_text("#!/bin/sh\nexit 0\n")
         sleep.chmod(0o700)
         self.env = {"PATH": f"{self.root}:/usr/bin:/bin", "GITHUB_OUTPUT": "output",
+                    "GITHUB_ACTION_PATH": str(ACTION),
                     "GITHUB_ENV": "env", "LOCAL_CACHE": "false", "INSTALL_OUTCOME": "success",
                     "CLOUD_CACHE_WRITE": "false", "ACTIONS_RUNTIME_TOKEN": "fake-token",
                     "ACTIONS_RESULTS_URL": "https://example.invalid/cache"}
@@ -78,13 +79,37 @@ if [[ "$1" == --show-stats ]]; then echo "$STATS"; fi
 
     def test_seed_bypasses_github_credentials(self):
         settings = self.start(LOCAL_CACHE="true", INSTALL_OUTCOME="skipped", ACTIONS_RUNTIME_TOKEN="")
-        self.assertIn(f"RUSTC_WRAPPER={self.cli}", settings)
+        self.assertIn(f"RUSTC_WRAPPER={ACTION / 'disk-rustc.sh'}", settings)
         self.assertIn("SCCACHE_GHA_ENABLED=false", settings)
         self.assertNotIn("SCCACHE_GHA_RW_MODE", settings)
         self.assertIn("backend=disk", (self.root / "output").read_text())
 
+    def test_disk_compiler_preserves_arguments_and_flags_but_drops_cargo_preferences(self):
+        wrapper = self.root / "wrapper"
+        wrapper.write_text((ACTION / "disk-rustc.sh").read_text().replace(
+            "/opt/ci-sccache/bin/sccache", str(self.cli)))
+        wrapper.chmod(0o700)
+        self.cli.write_text("""#!/bin/sh
+set -eu
+test -z "${CARGO_TERM_COLOR+x}${CARGO_NET_GIT_FETCH_WITH_CLI+x}"
+test "$SCCACHE_DIR" = /cache
+test "$RUSTFLAGS" = "-C opt-level=1"
+printf '%s\\n' "$@"
+""")
+        env = {**self.env, "CARGO_TERM_COLOR": "always", "CARGO_NET_GIT_FETCH_WITH_CLI": "true",
+               "SCCACHE_DIR": "/cache", "RUSTFLAGS": "-C opt-level=1"}
+        for args in (["rustc", "input with spaces", "--crate-type=lib"], ["--show-stats"]):
+            result = subprocess.run([wrapper, *args], env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.splitlines(), args)
+
+    def test_missing_disk_wrapper_leaves_cargo_usable(self):
+        settings = self.start(LOCAL_CACHE="true", GITHUB_ACTION_PATH=str(self.root))
+        self.assertEqual(settings, "RUSTC_WRAPPER=\n")
+        self.assertFalse((self.root / "calls").exists())
+
     def test_unseeded_pull_requests_only_read(self):
         settings = self.start()
+        self.assertIn("RUSTC_WRAPPER=sccache\n", settings)
         self.assertIn("SCCACHE_GHA_RW_MODE=READ_ONLY", settings)
         self.assertIn("SCCACHE_IDLE_TIMEOUT=14400", settings)
         self.assertIn("--start-server true READ_ONLY", (self.root / "calls").read_text())

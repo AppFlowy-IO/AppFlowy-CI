@@ -450,9 +450,16 @@ separately and retain useful dependency snapshots when reclaiming disk space.
 The standard and commercial integration jobs use the same
 [compiler cache action](.github/actions/cloud-compiler-cache/action.yml). Prebuilt-only
 standard jobs skip it. A seeded private test guest uses its disposable local disk.
+The disk wrapper omits `CARGO_TERM_COLOR` and `CARGO_NET_GIT_FETCH_WITH_CLI`
+from the compiler environment to match the seed. Cargo keeps its own settings.
 Other guests use the private caller's GitHub cache v2 with sccache 0.20.1. The fallback
 is read-only except on a push building the exact `main` revision. Setup retries once
 and lets Cargo compile normally if caching is unavailable.
+
+Fixture pulls share a five-minute deadline per image. Recognized transient errors
+allow up to three attempts. An unclassified failure allows one retry. Login,
+access, throttling, image verification and storage errors fail immediately.
+The helper reports fixed categories and keeps raw registry responses private.
 
 Cloud compilation uses Cargo's locked protobuf compiler when both protobuf-generating
 crates provide it. For older sources CI checks an installed `protoc` and installs
