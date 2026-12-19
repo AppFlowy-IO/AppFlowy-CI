@@ -5,6 +5,10 @@ if [[ ${DESKTOP_WINDOW_MANAGER:-} != openbox ]]; then
   exec "$@"
 fi
 
+# Only the native resize suite needs to present frames while GTK changes
+# geometry under Xvfb. Use Flutter's software surfaces for that display.
+export FLUTTER_LINUX_RENDERER=software
+
 # This process runs inside xvfb-run. Do not let Flutter race the manager's
 # initial placement of existing windows, or leave a helper holding X open.
 openbox --sm-disable &

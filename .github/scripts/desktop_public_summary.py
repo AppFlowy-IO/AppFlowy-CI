@@ -9,7 +9,7 @@ def summarize(root):
     cases = {}
     failed = set()
     last_active = 0
-    complete = False
+    outcome = "missing"
     events = root / "desktop-events.jsonl"
     if events.is_file():
         with events.open("rb") as stream:
@@ -28,7 +28,8 @@ def summarize(root):
                             and not str(test.get("name")).startswith(("loading ", "(tearDownAll)", "(setUpAll)"))):
                         cases[test["id"]] = len(cases) + 1
                 elif kind == "done":
-                    complete = True
+                    success = event.get("success")
+                    outcome = "passed" if success is True else "failed" if success is False else "interrupted"
                 elif type(event.get("testID")) is int and event["testID"] in cases:
                     ordinal = cases[event["testID"]]
                     # Test names can be enumerated even after the app stops.
@@ -55,7 +56,7 @@ def summarize(root):
                 labels.update(label for marker, label in markers.items() if marker in line)
     return (f"Desktop cases enumerated={len(cases)}, last case with app phase={last_active}, "
             f"first failed case={min(failed, default=0)}, failed={len(failed)}, "
-            f"report ended={complete}, categories={', '.join(sorted(labels)) or 'unknown'}")
+            f"report={outcome}, categories={', '.join(sorted(labels)) or 'unknown'}")
 
 
 if __name__ == "__main__":

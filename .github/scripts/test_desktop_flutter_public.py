@@ -492,6 +492,8 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertIn("desktop/settings/settings_runner.dart", install)
         self.assertIn("packages+=(openbox x11-utils)", install)
         self.assertIn("DESKTOP_WINDOW_MANAGER=openbox", install)
+        self.stub("flutter", '[[ $FLUTTER_LINUX_RENDERER == software ]] || exit 1; '
+                             'echo started > "$RUNNER_TEMP/args"; exit "$RESULT"')
         self.stub("openbox", 'exec /bin/sleep 30')
         self.stub("xprop", 'echo "_NET_SUPPORTING_WM_CHECK(WINDOW): window id # 0x20008"')
         command = ["/bin/bash", ROOT / ".github/scripts/desktop_public_display.sh", "flutter", "test"]
@@ -516,6 +518,7 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
             {"type": "print", "testID": 7, "message": "[integration_test:phase] private"},
             {"type": "testDone", "testID": 7, "result": "error"},
             {"type": "testStart", "test": {"id": 8, "name": "private late test"}},
+            {"type": "done", "success": None},
         ]
         (self.root / "desktop-events.jsonl").write_text(
             "".join(json.dumps(e) + "\n" for e in events) + '{"private":')
@@ -524,7 +527,7 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
                                 env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(self.root)},
                                 text=True, capture_output=True, timeout=5)
         self.assertEqual(result.stdout.strip(), "Desktop cases enumerated=2, last case with app phase=1, "
-                         "first failed case=1, failed=1, report ended=False, categories=device disconnected")
+                         "first failed case=1, failed=1, report=interrupted, categories=device disconnected")
         self.assertEqual(result.stderr, "")
 
     def test_pdf_ui_gate_requires_the_actual_non_skipped_test(self):
