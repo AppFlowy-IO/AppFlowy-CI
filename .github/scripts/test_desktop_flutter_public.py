@@ -487,6 +487,46 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertEqual(self.step("Run the desktop integration tests", 12, 23), 23)
         self.assertIn("integration_test/desktop_runner_12.dart", (self.root / "args").read_text().split("\0"))
 
+    def test_window_manager_is_scoped_to_settings_and_preserves_flutter_exit_status(self):
+        install = STEPS["Install Linux dependencies"]["run"]
+        self.assertIn("desktop/settings/settings_runner.dart", install)
+        self.assertIn("packages+=(openbox x11-utils)", install)
+        self.assertIn("DESKTOP_WINDOW_MANAGER=openbox", install)
+        self.stub("openbox", 'exec /bin/sleep 30')
+        self.stub("xprop", 'echo "_NET_SUPPORTING_WM_CHECK(WINDOW): window id # 0x20008"')
+        command = ["/bin/bash", ROOT / ".github/scripts/desktop_public_display.sh", "flutter", "test"]
+        env = {"RUNNER_TEMP": str(self.root), "DESKTOP_WINDOW_MANAGER": "openbox",
+               "PATH": f"{self.root}:{os.environ['PATH']}", "RESULT": "23"}
+        result = subprocess.run(command, env=env, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 23)
+        (self.root / "args").unlink()
+        self.stub("xprop", "exit 1")
+        self.stub("sleep", "exit 0")
+        result = subprocess.run(command, env=env, capture_output=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "args").exists())
+
+    def test_desktop_failure_summary_does_not_publish_names_or_error_text(self):
+        step = STEPS["Summarize the failed desktop step without publishing test output"]
+        self.assertEqual(step["if"], "failure() && steps.desktop_tests.outcome == 'failure'")
+        self.assertIn("--file-reporter=json:", STEPS["Run the desktop integration tests"]["run"])
+        events = [
+            {"type": "testStart", "test": {"id": 2, "name": "loading /private/path"}},
+            {"type": "testStart", "test": {"id": 7, "name": "private test"}},
+            {"type": "print", "testID": 7, "message": "[integration_test:phase] private"},
+            {"type": "testDone", "testID": 7, "result": "error"},
+            {"type": "testStart", "test": {"id": 8, "name": "private late test"}},
+        ]
+        (self.root / "desktop-events.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in events) + '{"private":')
+        (self.root / "desktop.log").write_text("Lost connection to device /private/path\n::error::private")
+        result = subprocess.run(["/bin/bash", "-e", "-c", step["run"]], cwd=ROOT, check=True,
+                                env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(self.root)},
+                                text=True, capture_output=True, timeout=5)
+        self.assertEqual(result.stdout.strip(), "Desktop cases enumerated=2, last case with app phase=1, "
+                         "first failed case=1, failed=1, report ended=False, categories=device disconnected")
+        self.assertEqual(result.stderr, "")
+
     def test_pdf_ui_gate_requires_the_actual_non_skipped_test(self):
         gate = "Run the required Linux PDF UI tests"
         self.assertNotEqual(self.step(gate), 0)

@@ -88,6 +88,15 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - name: Verify the settings test window manager on the hosted Linux display
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          DESKTOP_WINDOW_MANAGER: openbox
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y openbox x11-utils xvfb xauth
+          xvfb-run -a -s "-screen 0 1280x1024x24" \
+            bash .github/scripts/desktop_public_display.sh xprop -root _NET_SUPPORTING_WM_CHECK
       - name: Verify video debugger prerequisites on relevant PRs
         if: github.event_name == 'pull_request'
         timeout-minutes: 2

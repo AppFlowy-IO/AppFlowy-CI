@@ -236,6 +236,7 @@ jobs:
         working-directory: .
         env:
           NEEDS_CLOUD: ${{ matrix.suite == 'cloud' }}
+          DESKTOP_SUITE: ${{ matrix.suite == 'desktop' }}
         run: |
           apt_tool() {
             sudo --preserve-env=GITHUB_ACTIONS,RUNNER_OS python3 -I -B \
@@ -253,6 +254,13 @@ jobs:
           )
           if [[ "$NEEDS_CLOUD" == true ]]; then
             packages+=(postgresql-client)
+          fi
+          # Follow the suite if it moves to another shard. Xvfb supplies a
+          # display but has no window manager to handle focus and placement.
+          if [[ "$DESKTOP_SUITE" == true ]] && grep -Fq 'desktop/settings/settings_runner.dart' \
+              "desktop/frontend/appflowy_flutter/integration_test/desktop_runner_$TEST_INDEX.dart"; then
+            packages+=(openbox x11-utils)
+            echo "DESKTOP_WINDOW_MANAGER=openbox" >> "$GITHUB_ENV"
           fi
           apt_tool --fetch install -y --download-only "${packages[@]}"
           sudo apt-get install -y "${packages[@]}"
@@ -369,6 +377,7 @@ jobs:
           fi
 
       - name: Run the desktop integration tests
+        id: desktop_tests
         if: matrix.suite == 'desktop'
         timeout-minutes: 45
         run: |
@@ -377,7 +386,16 @@ jobs:
           dart run pdfrx:remove_wasm_modules
           trap 'dart run pdfrx:remove_wasm_modules --revert' EXIT
           xvfb-run -a -s "-screen 0 1280x1024x24" \
-            flutter test "integration_test/desktop_runner_$TEST_INDEX.dart" -d linux --no-pub --coverage
+            bash "$GITHUB_WORKSPACE/.github/scripts/desktop_public_display.sh" \
+            flutter test "integration_test/desktop_runner_$TEST_INDEX.dart" -d linux --no-pub --coverage \
+              --file-reporter=json:"$RUNNER_TEMP/desktop-events.jsonl"
+
+      - name: Summarize the failed desktop step without publishing test output
+        if: failure() && steps.desktop_tests.outcome == 'failure'
+        working-directory: .
+        run: |
+          unset GITHUB_ENV
+          python3 -I -B .github/scripts/desktop_public_summary.py
 
       - name: Verify bundled media runtime
         if: matrix.suite == 'desktop'
