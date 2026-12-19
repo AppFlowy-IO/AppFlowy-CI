@@ -47,24 +47,33 @@ class RegistryError(RuntimeError):
 
 
 def registry_error(stderr):
+    """Return a fixed public diagnostic and the maximum number of pull attempts."""
     message = (stderr or "").lower()
     # A port, tag or path component can itself contain a three-digit number.
     status = re.search(r"(?:^|status(?: code)?[ :]+|http/[\d.]+ )([45]\d\d)\b", message, re.MULTILINE)
     code = int(status[1]) if status else None
     if code in (401, 403) or any(term in message for term in ("unauthorized", "denied", "authentication required")):
-        return "access denied", False
+        return "access denied", 1
     if code == 429 or any(term in message for term in ("too many requests", "toomanyrequests", "rate limit")):
-        return "rate limited", False
-    if any(term in message for term in ("manifest unknown", "no matching manifest", "name unknown")):
-        return "image unavailable", False
+        return "rate limited", 1
+    if code == 404 or any(term in message for term in (
+            "manifest unknown", "no matching manifest", "name unknown", "manifest not found")):
+        return "image unavailable", 1
     if "no space left on device" in message:
-        return "insufficient disk space", False
-    if code in (500, 502, 503, 504) or any(term in message for term in (
+        return "insufficient disk space", 1
+    if code is not None and 400 <= code < 500 and code != 408:
+        return "request rejected", 1
+    if any(term in message for term in (
+            "invalid reference format", "digest mismatch", "failed to verify", "x509:")):
+        return "image or registry verification failed", 1
+    eof = message.strip() == "eof" or message.strip().endswith((": eof", " eof"))
+    if code in (408, 500, 502, 503, 504) or eof or any(term in message for term in (
             "500 internal server error", "502 bad gateway", "503 service unavailable", "504 gateway timeout",
             "i/o timeout", "tls handshake timeout", "context deadline exceeded", "unexpected eof",
-            "connection reset by peer", "temporary failure in name resolution", "client.timeout exceeded")):
-        return "temporary network or registry failure", True
-    return "unclassified registry failure", False
+            "connection reset by peer", "temporary failure in name resolution", "client.timeout exceeded",
+            "connection timed out", "connection refused", "server misbehaving", "http2: stream closed")):
+        return "temporary network or registry failure", 3
+    return "unclassified registry failure", 2
 
 
 def registry_command(docker, command, env, stdin=None):
@@ -72,7 +81,8 @@ def registry_command(docker, command, env, stdin=None):
     # stderr, the command line or an image reference in an Actions annotation.
     operation = command[0]
     deadline = time.monotonic() + 300
-    for delay in (2, 5, 0):
+    limit = 3 if operation == "pull" else 1
+    for attempt, delay in enumerate((2, 5, 0), start=1):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
@@ -84,12 +94,15 @@ def registry_command(docker, command, env, stdin=None):
             break
         if result.returncode == 0:
             return
-        reason, transient = registry_error(result.stderr)
-        if operation != "pull" or not transient or not delay:
+        reason, attempts = registry_error(result.stderr)
+        # Docker sometimes drops the daemon diagnostic. Retry an opaque pull
+        # once without exposing the daemon response or repeating login.
+        limit = min(limit, attempts)
+        if attempt >= limit:
             raise RegistryError(f"Docker {operation} failed ({reason})")
         if time.monotonic() + delay >= deadline:
             break
-        print(f"::warning::Temporary Docker pull failure. Retrying in {delay} seconds.", flush=True)
+        print(f"::warning::Docker pull failed ({reason}). Retrying in {delay} seconds.", flush=True)
         time.sleep(delay)
     raise RegistryError(f"Docker {operation} reached its time limit")
 

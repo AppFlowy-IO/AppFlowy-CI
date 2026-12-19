@@ -197,7 +197,7 @@ class PublishedImageTests(unittest.TestCase):
                     self.assertIs(kwargs["stdout"], subprocess.DEVNULL)
                     self.assertIs(kwargs["stderr"], subprocess.DEVNULL if "logout" in cmd else subprocess.PIPE)
                     self.assertTrue(Path(cmd[2], "config.json").is_file())
-                    return subprocess.CompletedProcess(cmd, int(failure and "pull" in cmd))
+                    return subprocess.CompletedProcess(cmd, int(failure and "pull" in cmd), stderr="denied")
                 with patch.object(images.subprocess, "run", side_effect=run):
                     if failure:
                         with self.assertRaises(RuntimeError):
@@ -239,7 +239,10 @@ class PublishedImageTests(unittest.TestCase):
             ("pull", "HTTP/1.1 429", "rate limited"),
             ("pull", "no matching manifest", "image unavailable"),
             ("pull", "no space left on device", "insufficient disk space"),
-            ("pull", "opaque failure example.test:503/some/500", "unclassified registry failure"),
+            ("pull", "HTTP/1.1 404", "image unavailable"),
+            ("pull", "status code: 400", "request rejected"),
+            ("pull", "x509: certificate expired", "image or registry verification failed"),
+            ("login", "opaque failure", "unclassified registry failure"),
             ("login", "TLS handshake timeout", "temporary network or registry failure"),
         ]:
             failure = subprocess.CompletedProcess([], 1, stderr=f"{diagnostic} https://example.test/?key=secret")
@@ -251,6 +254,28 @@ class PublishedImageTests(unittest.TestCase):
                 run.assert_called_once()
                 sleep.assert_not_called()
 
+    def test_opaque_pulls_get_one_bounded_retry_with_redacted_diagnostics(self):
+        for diagnostic in (None, "", "opaque failure example.test:503/some/500?key=private"):
+            failure = subprocess.CompletedProcess([], 1, stderr=diagnostic)
+            success = subprocess.CompletedProcess([], 0)
+            for second in (failure, success):
+                output = io.StringIO()
+                with (self.subTest(diagnostic=diagnostic, code=second.returncode),
+                      patch.object(images.subprocess, "run", side_effect=[failure, second]) as run,
+                      patch.object(images.time, "monotonic", side_effect=[0, 0, 110, 112]),
+                      patch.object(images.time, "sleep") as sleep, redirect_stdout(output)):
+                    if second.returncode:
+                        with self.assertRaises(images.RegistryError) as caught:
+                            images.registry_command(["docker"], ["pull", "private"], {})
+                        self.assertEqual(str(caught.exception), "Docker pull failed (unclassified registry failure)")
+                    else:
+                        images.registry_command(["docker"], ["pull", "private"], {})
+                    self.assertEqual([c.kwargs["timeout"] for c in run.call_args_list], [300, 188])
+                    sleep.assert_called_once_with(2)
+                    self.assertIn("unclassified registry failure", output.getvalue())
+                    self.assertNotIn("private", output.getvalue())
+                    self.assertNotIn("example.test", output.getvalue())
+
     def test_registry_retries_share_one_deadline_and_stop_after_three_attempts(self):
         failure = subprocess.CompletedProcess([], 1, stderr="503 Service Unavailable")
         with (patch.object(images.subprocess, "run", return_value=failure) as run,
@@ -260,6 +285,15 @@ class PublishedImageTests(unittest.TestCase):
             images.registry_command(["docker"], ["pull", "fixture"], {})
         self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list], [300, 288, 280])
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 5])
+
+        # A different second failure cannot reset the budget established by the first.
+        opaque = subprocess.CompletedProcess([], 1, stderr="")
+        with (patch.object(images.subprocess, "run", side_effect=[opaque, failure]) as run,
+              patch.object(images.time, "sleep") as sleep, redirect_stdout(io.StringIO()),
+              self.assertRaisesRegex(images.RegistryError, "temporary network or registry failure")):
+            images.registry_command(["docker"], ["pull", "fixture"], {})
+        self.assertEqual(run.call_count, 2)
+        sleep.assert_called_once_with(2)
 
         for outcome in (failure, subprocess.TimeoutExpired(["docker", "secret"], 300)):
             with (patch.object(images.subprocess, "run", side_effect=[outcome]) as run,
