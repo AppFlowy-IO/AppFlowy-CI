@@ -204,6 +204,37 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         for result in (0, 42):
             self.assertEqual(self.step(LEAVE, result=result), result)
 
+    def test_hosted_mac_scopes_magic_dns_before_the_private_probe(self):
+        self.stub("sudo", """
+            echo "$*" >> "$RUNNER_TEMP/calls"
+            if [[ $1 == tee ]]; then
+                while read -r line; do echo "$line" >> "$RUNNER_TEMP/calls"; done
+            fi
+            [[ $1 != "$FAIL" ]]
+        """)
+        self.stub("networksetup", 'echo "$*" >> "$RUNNER_TEMP/calls"; [[ $1 != "$FAIL" ]]')
+        self.stub("curl", 'echo probe >> "$RUNNER_TEMP/calls"; echo 401')
+        calls = self.root / "calls"
+        for system, host in (("macOS", "github-hosted"), ("macOS", "self-hosted"), ("Linux", "github-hosted")):
+            expected = ["tailscale set --accept-routes=false"]
+            if system == "macOS" and host == "github-hosted":
+                expected += ["mkdir -p /etc/resolver", "tee /etc/resolver/appflowy-desktop-ci",
+                             "domain example.ts.net", "nameserver 100.100.100.100",
+                             "-setdnsservers Ethernet Empty", "-setsearchdomains Ethernet Empty"]
+            for fail in ("", "tee", "-setdnsservers", "-setsearchdomains"):
+                with self.subTest(system=system, host=host, fail=fail):
+                    calls.unlink(missing_ok=True)
+                    env = {"PATH": str(self.root), "RUNNER_TEMP": str(self.root), "RUNNER_OS": system,
+                           "RUNNER_ENVIRONMENT": host, "DESKTOP_BUNDLE_ORIGIN": ORIGIN, "FAIL": fail}
+                    result = subprocess.run(["/bin/bash", "-eo", "pipefail", "-c", STEPS[READY]["run"]],
+                                            cwd=ROOT, env=env, capture_output=True, timeout=5)
+                    if fail and any(call.startswith(fail) for call in expected):
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertNotIn("probe", calls.read_text())
+                    else:
+                        self.assertEqual(result.returncode, 0)
+                        self.assertEqual(calls.read_text().splitlines(), [*expected, "probe"])
+
     def test_mac_early_disconnect_restores_dns_and_always_attempts_logout(self):
         # No system tools on PATH, including when this test runs on a real Mac.
         self.stub("networksetup", 'echo "$*" >> "$RUNNER_TEMP/calls"; [[ $1 != "$FAIL" ]]')
@@ -212,14 +243,15 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         for system, host in (("macOS", "github-hosted"), ("macOS", "self-hosted"), ("Linux", "github-hosted")):
             expected = ["tailscale logout"]
             if system == "macOS" and host == "github-hosted":
-                expected = ["-setdnsservers Ethernet Empty", "-setsearchdomains Ethernet Empty", *expected]
-            for fail in ("", "-setdnsservers", "-setsearchdomains", "logout"):
+                expected = ["rm -f /etc/resolver/appflowy-desktop-ci",
+                            "-setdnsservers Ethernet Empty", "-setsearchdomains Ethernet Empty", *expected]
+            for fail in ("", "-f", "-setdnsservers", "-setsearchdomains", "logout"):
                 with self.subTest(system=system, host=host, fail=fail):
                     calls.unlink(missing_ok=True)
                     env = {"PATH": str(self.root), "RUNNER_TEMP": str(self.root), "RUNNER_OS": system,
                            "RUNNER_ENVIRONMENT": host, "FAIL": fail}
                     result = subprocess.run(["/bin/bash", "-eo", "pipefail", "-c", STEPS[LEAVE]["run"]],
-                                            cwd=self.root, env=env, capture_output=True, timeout=5)
+                                            cwd=ROOT, env=env, capture_output=True, timeout=5)
                     self.assertEqual(calls.read_text().splitlines(), expected)
                     self.assertEqual(result.returncode != 0, bool(fail) and fail in " ".join(expected))
 

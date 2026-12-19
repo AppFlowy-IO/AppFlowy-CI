@@ -79,6 +79,9 @@ jobs:
         run: |
           # The pinned action passes --accept-routes to up. Duplicate flags fail.
           sudo tailscale set --accept-routes=false
+          if [[ "$RUNNER_OS" == macOS && "$RUNNER_ENVIRONMENT" == github-hosted ]]; then
+            /bin/bash .github/scripts/desktop_macos_dns.sh split
+          fi
           for attempt in {1..15}; do
             if status=$(curl --disable --silent --noproxy '*' --proto '=https' --max-time 5 \
                 --output /dev/null --write-out '%{http_code}' "$DESKTOP_BUNDLE_ORIGIN/v1/") &&
@@ -151,12 +154,8 @@ jobs:
         timeout-minutes: 1
         run: |
           status=0
-          # The pinned action leaves MagicDNS configured until its post-job
-          # hook. Restore the hosted Mac's DHCP resolver before early logout
-          # so Flutter and CocoaPods can still reach their registries.
           if [[ "$RUNNER_OS" == macOS && "$RUNNER_ENVIRONMENT" == github-hosted ]]; then
-            networksetup -setdnsservers Ethernet Empty || status=$?
-            networksetup -setsearchdomains Ethernet Empty || status=$?
+            /bin/bash .github/scripts/desktop_macos_dns.sh cleanup || status=$?
           fi
           sudo tailscale logout || status=$?
           exit "$status"
