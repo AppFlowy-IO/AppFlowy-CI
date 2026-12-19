@@ -1,5 +1,6 @@
 """Exact-image orchestration checks without Docker, network or credentials."""
 
+import base64
 import hashlib
 import io
 import json
@@ -193,6 +194,62 @@ class RequestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "complete, unexpired"):
             runtime.prepare_request(SOURCE, "123", self.desktop, self.cloud, DESKTOP,
                                     self.manifest, self.run_command, ci_ref=CI, profile="web")
+
+    def test_only_verified_web_request_recovers_the_missing_snapshot(self):
+        snapshot = bytes(range(256))
+        digest = hashlib.sha256(snapshot).hexdigest()
+        env = self.root / "github_env"
+
+        def run(args, cwd=None, **kwargs):
+            if args[:2] == ["git", "show"]:
+                self.assertEqual(args[2], f"{SOURCE}:backup/README.md")
+                self.assertEqual(cwd, self.cloud)
+                return ("`af_server_20260101.zip` is a full local PostgreSQL and MinIO snapshot.\n"
+                        f"Its SHA-256 is `{digest}`.")
+            if args[:2] == ["gh", "api"] and "/git/blobs/" in args[2]:
+                self.assertEqual(args[2], f"repos/{runtime.REPOSITORY}/git/blobs/{runtime.WEB_SNAPSHOT_BLOB}")
+                return base64.encodebytes(snapshot).decode()
+            return self.run_command(args, cwd, **kwargs)
+
+        with patch.object(runtime, "WEB_SNAPSHOT_SOURCE", SOURCE), \
+                patch.dict(os.environ, GITHUB_ENV=str(env), SERVER_BACKUP_DIR=""):
+            self.assertTrue(self.prepare())
+            self.assertFalse(env.exists())
+            with self.assertRaisesRegex(ValueError, "complete, unexpired"):
+                runtime.prepare_request(SOURCE, "123", self.desktop, self.cloud, DESKTOP,
+                                        self.manifest, run, profile="web")
+            self.assertFalse(env.exists())
+            self.artifacts["artifacts"].append({"name": "docker-image-ai", "id": 5, "expired": False})
+            runtime.prepare_request(SOURCE, "123", self.desktop, self.cloud, DESKTOP,
+                                    self.manifest, run, profile="web")
+        key, path = env.read_text().strip().split("=", 1)
+        self.assertEqual(key, "SERVER_BACKUP_DIR")
+        self.assertEqual(Path(path).parent, self.root.resolve())
+        self.assertEqual((Path(path) / "af_server_20260101.zip").read_bytes(), snapshot)
+        self.assertEqual(json.loads(self.manifest.read_text())["cloud_source_sha"], SOURCE)
+
+    def test_web_snapshot_preserves_existing_inputs_and_other_revisions(self):
+        def unexpected(*args, **kwargs):
+            self.fail("Existing fixtures must not require another download")
+
+        source = runtime.WEB_SNAPSHOT_SOURCE
+        with patch.dict(os.environ, SERVER_BACKUP_DIR=""):
+            runtime.prepare_web_snapshot(self.cloud, SOURCE, self.root, unexpected)
+            with patch.dict(os.environ, SERVER_BACKUP_DIR="explicit"):
+                runtime.prepare_web_snapshot(self.cloud, source, self.root, unexpected)
+            (self.cloud / "backup").mkdir(parents=True)
+            (self.cloud / "backup/server_20260101.zip").touch()
+            runtime.prepare_web_snapshot(self.cloud, source, self.root, unexpected)
+
+    def test_web_snapshot_missing_or_mismatched_checksum_cannot_change_compose(self):
+        env = self.root / "github_env"
+        header = "`af_server_20260101.zip` is a full local PostgreSQL and MinIO snapshot."
+        for readme in (header, header + "\nIts SHA-256 is `" + "0" * 64 + "`."):
+            with patch.dict(os.environ, GITHUB_ENV=str(env), SERVER_BACKUP_DIR=""), self.assertRaises(ValueError):
+                runtime.prepare_web_snapshot(self.cloud, runtime.WEB_SNAPSHOT_SOURCE, self.root,
+                                             lambda args, **kw: readme if args[0] == "git" else "aGk=")
+            self.assertFalse(env.exists())
+            self.assertFalse(list(self.root.glob("web-snapshot-*")))
 
     def test_explicit_tools_ref_cannot_be_mutable_or_differ_from_checkout(self):
         for revision in ("main", "f" * 40):

@@ -6,6 +6,7 @@ provenance check stops the job; a registry image is never a recovery fallback.
 """
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -28,6 +29,11 @@ GENERATED_PROTOBUF = {
 }
 SERVER_URL = "https://github.com/appflowy-io/appflowy-cloud-premium"
 CLIENT_URL = "https://github.com/appflowy-io/appflowy-client"
+
+# This Cloud revision documented its Web fixture before the archive was
+# restored. Only the snapshot blob comes from the repair, never service code.
+WEB_SNAPSHOT_SOURCE = "b72f6958f1914705306b8e3a0b237f15d42df2a1"
+WEB_SNAPSHOT_BLOB = "a3628d8cf3a2e4f5532aa04b616d1eee5e5acb4d"
 
 
 def command(arguments, *, cwd=None, env=None, capture=True):
@@ -238,6 +244,33 @@ def select_prebuilt(desktop, source_sha="", image_run_id="", cloud_version="", *
     raise ValueError(f"No compatible unexpired Cloud image set for {source} among the latest 100 builds")
 
 
+def prepare_web_snapshot(cloud, source_sha, directory, run=command):
+    if source_sha != WEB_SNAPSHOT_SOURCE or os.environ.get("SERVER_BACKUP_DIR"):
+        return
+    if any((cloud / "backup").glob("*_" + "[0-9]" * 8 + ".zip")):
+        return
+
+    # Use the verified commit's declared name and SHA-256, not an arbitrary
+    # newer snapshot. Read the Git blob as base64 so gh never filters ZIP bytes.
+    readme = run(["git", "show", f"{source_sha}:backup/README.md"], cwd=cloud)
+    match = re.search(
+        r"^`(af_server_[0-9]{8}\.zip)` is a full local PostgreSQL and MinIO snapshot\.\n"
+        r"Its SHA-256 is `([a-f0-9]{64})`\.$", readme, re.MULTILINE)
+    if not match:
+        raise ValueError("Missing Web snapshot checksum in the verified Cloud revision")
+    name, expected = match.groups()
+    encoded = run(["gh", "api", f"repos/{REPOSITORY}/git/blobs/{WEB_SNAPSHOT_BLOB}", "--jq", ".content"])
+    snapshot = base64.b64decode(encoded.replace("\n", ""), validate=True)
+    if hashlib.sha256(snapshot).hexdigest() != expected:
+        raise ValueError("Web snapshot differs from the verified Cloud revision")
+
+    # Keep the fixture out of the workspace and any uploaded job diagnostics.
+    backup = Path(tempfile.mkdtemp(prefix="web-snapshot-", dir=directory))
+    (backup / name).write_bytes(snapshot)
+    with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+        print(f"SERVER_BACKUP_DIR={backup.resolve()}", file=env)
+
+
 def prepare_request(source_sha, image_run_id, desktop, cloud, desktop_ref, manifest, run=command, *,
                     client=None, ci_ref="", profile="desktop"):
     if not validate_pair(source_sha, image_run_id):
@@ -258,6 +291,8 @@ def prepare_request(source_sha, image_run_id, desktop, cloud, desktop_ref, manif
         "gh", "api", f"repos/{REPOSITORY}/actions/runs/{image_run_id}/artifacts?per_page=100",
     ]))
     image_artifacts = verified_artifacts(artifacts, profile)
+    if profile == "web":
+        prepare_web_snapshot(cloud, source_sha, manifest.parent, run)
     write_manifest(manifest, {
         "desktop_source_sha": desktop_sha,
         "ci_source_sha": ci_sha,
