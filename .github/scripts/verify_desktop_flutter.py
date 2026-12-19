@@ -218,6 +218,8 @@ class Client:
         if (parsed.scheme != "https" or parsed.fragment
                 or not re.fullmatch(r"[a-z0-9.-]+\.actions\.githubusercontent\.com(?::443)?", parsed.netloc)):
             raise ValueError("Invalid Actions identity endpoint")
+        # Match the canonical HTTPS authority used by the Actions toolkit.
+        url = parsed._replace(netloc=parsed.hostname).geturl()
         query = urllib.parse.urlencode({"audience": self.audience})
         auth = "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
         self.phase = "GitHub identity request"
