@@ -277,6 +277,7 @@ jobs:
 
       # Job conclusions are public. Keep application output and exported files on this VM only.
       - name: Resolve Flutter dependencies
+        timeout-minutes: 13
         run: |
           exec >"$RUNNER_TEMP/pub.log" 2>&1
           unset GITHUB_ENV
@@ -284,7 +285,7 @@ jobs:
           if [[ "$GITHUB_REF" == refs/heads/ci/desktop-synthetic ]]; then
             flutter pub get
           else
-            flutter pub get --enforce-lockfile
+            bash "$GITHUB_WORKSPACE/.github/scripts/desktop_public_pub.sh"
           fi
 
       - name: Run calendar package tests

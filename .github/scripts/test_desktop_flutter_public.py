@@ -350,6 +350,21 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
             args = (self.root / "args").read_text().split("\0")[:-1]
             self.assertEqual(args, ["pub", "get"] + ([] if ref == SYNTHETIC else ["--enforce-lockfile"]))
 
+    def test_locked_dependencies_retry_unavailable_once_only(self):
+        self.stub("sleep", '[[ "$1" == 10 ]]')
+        self.stub("flutter", """
+            if [[ $1 == config ]]; then exit 0; fi
+            echo "$*" >> "$RUNNER_TEMP/calls"
+            if [[ $RESULT == 0 && $(wc -l < "$RUNNER_TEMP/calls") -eq 1 ]]; then exit 69; fi
+            exit "$RESULT"
+        """)
+        calls = self.root / "calls"
+        for result, attempts in ((0, 2), (69, 2), (65, 1)):
+            with self.subTest(result=result):
+                self.assertEqual(self.step("Resolve Flutter dependencies", result=result), result)
+                self.assertEqual(calls.read_text().splitlines(), ["pub get --enforce-lockfile"] * attempts)
+                calls.unlink()
+
     def plan_client(self, plan):
         verifier = self.root / ".github/scripts/verify_desktop_flutter.py"
         verifier.parent.mkdir(parents=True, exist_ok=True)

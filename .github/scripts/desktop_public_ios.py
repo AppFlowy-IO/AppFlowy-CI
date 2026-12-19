@@ -110,7 +110,7 @@ def simulator(stage, index, app, temp):
             with override.open("x") as out:
                 out.write("ARCHS[sdk=iphonesimulator*] = x86_64\n"
                           "EXCLUDED_ARCHS[sdk=iphonesimulator*] = i386 arm64\n")
-        run("flutter", "pub", "get", "--enforce-lockfile", cwd=app, timeout=600)
+        run("bash", Path(__file__).with_name("desktop_public_pub.sh"), cwd=app, timeout=13 * 60)
         return
 
     device = os.environ["DEVICE_UDID"]
