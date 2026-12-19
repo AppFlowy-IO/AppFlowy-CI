@@ -10,18 +10,8 @@ runs:
         unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STEP_SUMMARY
         python3 -I -B "$GITHUB_WORKSPACE/.github/scripts/desktop_public_ios.py" prepare
 
-    - name: Boot iOS simulator
-      id: device
-      uses: futureware-tech/simulator-action@dab10d813144ef59b48d401cd95da151222ef8cd # v4
-      with:
-        model: ${{ env.TEST_INDEX == '4' && 'iPhone 16 Pro' || 'iPhone 17 Pro' }}
-        shutdown_after_job: false
-        wait_for_boot: true
-
     - name: Pre-build iOS app for simulator
       shell: bash
-      env:
-        DEVICE_UDID: ${{ steps.device.outputs.udid }}
       run: |
         exec >/dev/null 2>&1
         unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STEP_SUMMARY
@@ -30,8 +20,6 @@ runs:
     - name: Run local mobile integration tests
       id: local
       shell: bash
-      env:
-        DEVICE_UDID: ${{ steps.device.outputs.udid }}
       run: |
         exec >/dev/null 2>&1
         unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STEP_SUMMARY
@@ -50,8 +38,6 @@ runs:
     - name: Run Cloud row-page tests on iOS
       if: ${{ !cancelled() && env.TEST_INDEX == '4' && steps.services.outcome == 'success' }}
       shell: bash
-      env:
-        DEVICE_UDID: ${{ steps.device.outputs.udid }}
       run: |
         exec >/dev/null 2>&1
         unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STEP_SUMMARY

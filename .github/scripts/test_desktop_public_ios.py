@@ -7,14 +7,61 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
+import boot_ios_simulator
 from test_pr_cleanup_workflows import render_expression
 
 
 SCRIPT = Path(__file__).resolve().with_name("desktop_public_ios.py")
 ACTION = SCRIPT.parents[1] / "actions/desktop-public-ios/action.yml"
+
+
+class SimulatorBootTest(unittest.TestCase):
+    device = "FDBCA79A-8A44-4802-AC6C-4E574CCB166E"
+
+    def test_selects_the_requested_model_and_publishes_the_booted_device(self):
+        arm = "6BBA3B37-EF94-4083-B703-8E8563A44920"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tool = root / "xcrun"
+            tool.write_text("""#!/bin/sh
+case "$1 $2" in
+  "simctl list") echo "$DEVICES" ;;
+  "simctl bootstatus") test "$3" = "$EXPECTED" && test "$4" = "-b" ;;
+  *) exit 1 ;;
+esac
+""")
+            tool.chmod(0o700)
+            devices = {"devices": {"iOS-18": [{"name": "iPhone 16 Pro", "udid": self.device}],
+                                   "iOS-26": [{"name": "iPhone 16 Pro", "udid": arm},
+                                              {"name": "iPhone 17 Pro", "udid": arm}]}}
+            for index, expected in (("1", arm), ("4", self.device)):
+                output = root / index
+                env = dict(PATH=temporary, GITHUB_ENV=str(output), TEST_INDEX=index, DEVICES=json.dumps(devices),
+                           EXPECTED=expected, RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="macOS")
+                subprocess.run([sys.executable, "-I", "-B", boot_ios_simulator.__file__], check=True,
+                               env=env, capture_output=True)
+                self.assertEqual(output.read_text(), f"DEVICE_UDID={expected}\n")
+
+    def test_retries_one_boot_and_propagates_a_second_failure(self):
+        devices = {"devices": {"iOS": [{"name": "iPhone 16 Pro", "udid": self.device}]}}
+        failure = subprocess.CalledProcessError(60, "bootstatus")
+        before = ["xcrun", "simctl"]
+        boot = [*before, "bootstatus", self.device, "-b"]
+        for last in (None, subprocess.TimeoutExpired("bootstatus", 330)):
+            with patch("builtins.print"), patch("subprocess.check_output", return_value=json.dumps(devices)), \
+                    patch("subprocess.run", side_effect=[failure, None, last]) as run:
+                if last:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        boot_ios_simulator.boot("iPhone 16 Pro")
+                else:
+                    self.assertEqual(boot_ios_simulator.boot("iPhone 16 Pro"), self.device)
+                self.assertEqual([c.args[0] for c in run.call_args_list],
+                                 [boot, [*before, "shutdown", self.device], boot])
+                self.assertTrue(all(c.kwargs["timeout"] > 0 for c in run.call_args_list))
 
 
 class PublicIosTest(unittest.TestCase):
@@ -162,7 +209,7 @@ if [[ -n $FAIL && "$*" == *"$FAIL"* ]]; then exit 7; fi
     def test_no_project_output_or_secrets_and_cloud_follows_failed_local(self):
         action = yaml.safe_load(ACTION.read_text())
         steps = action["runs"]["steps"]
-        for value in ("secrets.", "upload-artifact", "checkout@", "continue-on-error", "cargo "):
+        for value in ("secrets.", "upload-artifact", "checkout@", "continue-on-error", "cargo ", "DEVICE_UDID"):
             self.assertNotIn(value, str(steps))
         for step in steps:
             if "run" in step:
@@ -170,8 +217,6 @@ if [[ -n $FAIL && "$*" == *"$FAIL"* ]]; then exit 7; fi
                 self.assertIn("unset ACTIONS_ID_TOKEN_REQUEST_TOKEN", step["run"])
         for i in range(1, 5):
             ctx = {"env": {"TEST_INDEX": str(i)}, "steps": {}}
-            self.assertEqual(render_expression(steps[1]["with"]["model"], ctx),
-                             "iPhone 16 Pro" if i == 4 else "iPhone 17 Pro")
             for status in ("success", "failure", "skipped", "cancelled"):
                 ctx["steps"] = {"local": {"outcome": status}, "services": {"outcome": status}}
                 self.assertEqual(render_expression(steps[-2]["if"], ctx),

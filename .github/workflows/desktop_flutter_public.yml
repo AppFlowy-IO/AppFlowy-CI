@@ -440,6 +440,11 @@ jobs:
       - *leave_tailnet
       - *install_flutter
 
+      # Start CoreSimulator before the Intel Docker VM reserves memory.
+      - name: Boot iOS simulator
+        timeout-minutes: 15
+        run: python3 -I -B .github/scripts/boot_ios_simulator.py
+
       # Only Intel supports the Docker VM needed by the fourth simulator.
       - name: Start the iOS Docker runtime
         if: matrix.index == 4

@@ -130,7 +130,9 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertEqual(steps[4]["with"]["python-version"], "3.12")
         self.assertEqual(steps[5:7], JOBS["test"]["steps"][4:6])
         self.assertEqual(steps[7], STEPS["Install Flutter"])
-        runtime, images, test, cleanup = steps[8:]
+        boot, runtime, images, test, cleanup = steps[8:]
+        self.assertEqual(boot, {"name": "Boot iOS simulator", "timeout-minutes": 15,
+                                "run": "python3 -I -B .github/scripts/boot_ios_simulator.py"})
         self.assertEqual(runtime["uses"], "./.github/actions/macos-docker")
         self.assertEqual(test["uses"], "./.github/actions/desktop-public-ios")
         self.assertNotIn("if", test)
@@ -162,6 +164,17 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
                                  intel and tag == FULL and transfer == disconnect == "success")
                 self.assertEqual(evaluate_expression(cleanup["if"], ctx), intel and transfer == "success")
         self.assertIn("always()", cleanup["if"])
+
+    def test_manual_macos_probe_boots_the_same_simulators_as_the_public_workers(self):
+        checks = yaml.safe_load((WORKFLOW.parent / "workflow_checks.yaml").read_text())
+        job = checks["jobs"]["macos-transfer-check"]
+        self.assertIn("github.event_name == 'workflow_dispatch'", job["if"])
+        probe = job["steps"][-1]
+        self.assertEqual(probe["run"], STEPS["Boot iOS simulator"]["run"])
+        for os_name, index in (("macos-15-intel", "4"), ("macos-latest", "1")):
+            self.assertIn(os_name, job["strategy"]["matrix"]["os"])
+            self.assertEqual(evaluate_expression(probe["env"]["TEST_INDEX"][3:-2], {"matrix": {"os": os_name}}),
+                             index)
 
     def test_tag_jobs_use_scoped_federation_before_contacting_the_service(self):
         for job in JOBS.values():
