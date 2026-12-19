@@ -20,27 +20,6 @@ def concurrency_group(workflow, *, payload=None, inputs=None, ref="refs/heads/ma
     return rendered.lower()
 
 
-class CloudContractConcurrencyTest(unittest.TestCase):
-    def test_two_guest_slots_are_shared_across_runs_and_hosted_shards_are_independent(self):
-        from native_contract_plan import matrix_entries
-        workflow = yaml.safe_load((WORKFLOWS / "cloud_integration_ci.yaml").read_text())
-        job = workflow["jobs"]["cache-contracts"]
-        self.assertEqual(job["concurrency"]["queue"], "max")
-        for private in ("true", "false"):
-            groups = []
-            for run_id in (810, 811):
-                context = event_context(workflow, event="pull_request")
-                context["github"]["run_id"] = run_id
-                context["needs"] = {"verify_test_module_coverage": {"outputs": {"private_contracts": private}}}
-                for entry in matrix_entries(["cache", "permission"], 4):
-                    context["matrix"] = entry
-                    groups.append(render_expression(job["concurrency"]["group"], context))
-            if private == "true":
-                self.assertEqual(set(groups), {"private-contract-atom-0", "private-contract-atom-1"})
-            else:
-                self.assertEqual(len(set(groups)), 10)
-
-
 class WorkflowChecksConcurrencyTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

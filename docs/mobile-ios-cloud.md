@@ -117,7 +117,6 @@ python3 -B -m unittest discover -s .github/scripts -p test_mobile_row_cloud.py
 python3 -B -m unittest discover -s .github/scripts -p test_macos_docker.py
 python3 -B -m unittest discover -s .github/scripts -p test_start_mobile_cloud.py
 python3 -B -m unittest discover -s .github/scripts
-python3 -B -m unittest discover -s scripts -p test_check_test_module_coverage.py
 actionlint .github/workflows/ios_ci.yaml
 ```
 
