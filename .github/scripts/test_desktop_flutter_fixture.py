@@ -20,7 +20,7 @@ ELF = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\x00\x3e\x00" + bytes(44)
 
 class DesktopFlutterFixtureTest(unittest.TestCase):
     def setUp(self):
-        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.archive = self.directory / "desktop.tar.gz"
         self.version = "3.44.9"
         self.elf = ELF
@@ -63,6 +63,26 @@ class DesktopFlutterFixtureTest(unittest.TestCase):
             self.assertEqual(bundle.extractfile(APP + "pubspec.lock").read(), b"packages: {}")
         with consume(self.archive) as stream:
             self.assertEqual(Bundle(stream, smoke=True).plan, {"flutter": "3.44.9", "runners": []})
+
+    def test_loopback_binds_both_sides_to_the_same_audience_and_retires_archive(self):
+        target = self.directory / "desktop"
+
+        def verifier(*, audience, **kwargs):
+            def verify(token):
+                if token != audience:
+                    raise ValueError("Wrong test audience")
+                return "123"
+            return verify
+
+        with patch.dict(os.environ, GITHUB_REF="refs/heads/ci/desktop-synthetic", GITHUB_SHA="a" * 40,
+                        GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1"), \
+                patch("desktop_bundle_oidc.GitHubIdentity", side_effect=verifier), \
+                patch.object(fixture.Probe, "_identity", lambda client, deadline: client.audience):
+            fixture.build_archive(self.archive)
+            with patch.object(subprocess, "run"):
+                fixture.transfer(self.archive, target)
+        self.assertTrue((target / FFI).is_file())
+        self.assertFalse(self.archive.exists())
 
     def test_loopback_transfers_without_flutter_installed(self):
         def transfer(archive, target):

@@ -64,6 +64,15 @@ class DesktopBundleTest(unittest.TestCase):
             action(*args)
         self.assertEqual(error.exception.args, (status,))
 
+    def test_only_authenticated_streams_extend_the_socket_timeout(self):
+        handler = Mock()
+        server.Handler.reply(handler, 401)
+        server.Handler.reply(handler, 200, 42)
+        server.Handler.reply(handler, 204)
+        handler.connection.settimeout.assert_not_called()
+        server.Handler.reply(handler, 200, 42, "a" * 64)
+        handler.connection.settimeout.assert_called_once_with(verify.TRANSFER_IDLE_SECONDS)
+
     def test_consumes_only_an_owner_private_single_link(self):
         target = self.archive.with_name("original")
         target.write_bytes(b"private")

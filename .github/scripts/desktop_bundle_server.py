@@ -21,7 +21,7 @@ if __name__ == "__main__":
 
 from desktop_public_fixture import verify_delivery
 from desktop_bundle_oidc import GitHubIdentity, REPOSITORY
-from verify_desktop_flutter import APP, Client, MAX_DOWNLOAD, MAX_EXPANDED, NoRedirect
+from verify_desktop_flutter import APP, Client, MAX_DOWNLOAD, MAX_EXPANDED, NoRedirect, TRANSFER_IDLE_SECONDS
 
 
 SMOKE_TTL = 30 * 60
@@ -264,6 +264,8 @@ class Handler(BaseHTTPRequestHandler):
         if status != 204:
             self.send_header("Content-Length", str(size))
         if receipt:
+            # Keep the short header timeout until a worker owns this stream.
+            self.connection.settimeout(TRANSFER_IDLE_SECONDS)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("X-Bundle-Receipt", receipt)
         self.end_headers()

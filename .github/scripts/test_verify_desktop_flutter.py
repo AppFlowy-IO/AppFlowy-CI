@@ -90,6 +90,8 @@ class VerifyDesktopFlutterTest(unittest.TestCase):
             with self.subTest(mode=mode), patch.dict(os.environ, env):
                 verify.Client.from_env().install(target)
                 initial, get, fresh, ack = [call.args[0] for call in self.request.call_args_list]
+                self.assertEqual([call.kwargs["timeout"] for call in self.request.call_args_list],
+                                 [15, verify.TRANSFER_IDLE_SECONDS, 15, 90])
                 for auth in (initial, fresh):
                     self.assertEqual(parse_qs(urlsplit(auth.full_url).query), {
                         "api-version": ["2.0"], "audience": [audience]})

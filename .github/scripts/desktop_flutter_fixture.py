@@ -30,8 +30,8 @@ class Probe(Client):
             if error.code != status:
                 raise RuntimeError(f"Expected refusal {status}, received {error.code}") from None
 
-    def _download(self, archive):
-        receipt = super()._download(archive)
+    def _download(self, archive, *, ios=False):
+        receipt = super()._download(archive, ios=ios)
         self.expect_refusal(409)
         print("A fresh GitHub token from the same job cannot replay its download.")
         return receipt
@@ -50,7 +50,7 @@ def transfer(archive, destination):
         bundle.discover("synthetic-discovery")
 
         def identity(port):
-            return GitHubIdentity(audience=f"http://127.0.0.1:{port}{bundle.path}",
+            return GitHubIdentity(audience=Client(f"http://127.0.0.1:{port}", bundle.digest).audience,
                                   ref=ref, sha=os.environ["GITHUB_SHA"],
                                   run_id=os.environ["GITHUB_RUN_ID"], attempt=os.environ["GITHUB_RUN_ATTEMPT"])
 

@@ -37,6 +37,9 @@ IMPORT_FIXTURES = {
 }
 MAX_DOWNLOAD = 512 << 20
 MAX_EXPANDED = 2 << 30
+# An archive can stall while other workers share the same uplink. Allow
+# progress on the original connection only. Never replay a consumed claim.
+TRANSFER_IDLE_SECONDS = 180
 
 
 def allowed(name, *, ios=False):
@@ -245,7 +248,8 @@ class Client:
             headers["X-Bundle-Receipt"] = receipt
         request = urllib.request.Request(f"{self.endpoint}/{operation}", headers=headers,
                                          data=b"" if receipt else None)
-        return self._open(request, 90, deadline)
+        timeout = TRANSFER_IDLE_SECONDS if operation in {"ios", "bundle", "fixture"} else 90
+        return self._open(request, timeout, deadline)
 
     def plan(self):
         # The private controller learns the run ID after the tag push. Only this
