@@ -1,16 +1,39 @@
 """Emit only counters and fixed labels. Flutter's raw output stays on the VM."""
 
+from collections import Counter
 import json
 import os
 from pathlib import Path
 
 
-def summarize(root):
+def unit_files(root):
+    manifest = root / "unit-files.json"
+    files = {}
+    if manifest.is_file():
+        project = Path(os.environ["GITHUB_WORKSPACE"]) / "desktop/frontend/appflowy_flutter"
+        for number, relative in enumerate(json.loads(manifest.read_bytes()), 1):
+            absolute = project / relative
+            files[relative] = files[str(absolute)] = files[absolute.as_uri()] = number
+    return files
+
+
+def summarize(root, suite):
+    label = {"desktop": "Desktop", "unit": "Unit", "cloud": "Cloud"}[suite]
+    if suite == "cloud":
+        results = root / "desktop-cloud/results"
+        events, log = results / "test-events.jsonl", results / "test.log"
+    else:
+        events, log = root / f"{suite}-events.jsonl", root / f"{suite}.log"
+
+    files = unit_files(root) if suite == "unit" else {}
+    suites = {}
+    positions = {}
+    counts = Counter()
+    failed_positions = set()
     cases = {}
     failed = set()
     last_active = 0
     outcome = "missing"
-    events = root / "desktop-events.jsonl"
     if events.is_file():
         with events.open("rb") as stream:
             for line in stream:
@@ -22,22 +45,41 @@ def summarize(root):
                 if not isinstance(event, dict):
                     continue
                 kind = event.get("type")
-                if kind == "testStart":
+                if kind == "suite" and files:
+                    entry = event.get("suite", {})
+                    if isinstance(entry, dict) and type(entry.get("id")) is int:
+                        suites[entry["id"]] = files.get(entry.get("path"))
+                elif kind == "testStart":
                     test = event.get("test", {})
-                    if (isinstance(test, dict) and type(test.get("id")) is int
-                            and not str(test.get("name")).startswith(("loading ", "(tearDownAll)", "(setUpAll)"))):
-                        cases[test["id"]] = len(cases) + 1
+                    if not isinstance(test, dict) or type(test.get("id")) is not int:
+                        continue
+                    key = test["id"]
+                    name = str(test.get("name"))
+                    file = suites.get(test.get("suiteID"))
+                    # Report a failed suite load or hook as case zero. Neither
+                    # should shift the ordinal of an actual test in that file.
+                    loading = name.startswith("loading ") and not test.get("groupIDs")
+                    hidden = loading or name.endswith(("(tearDownAll)", "(setUpAll)"))
+                    if not hidden and key not in cases:
+                        cases[key] = len(cases) + 1
+                        counts[file] += 1
+                    if file:
+                        positions[key] = (file, 0 if hidden else counts[file])
                 elif kind == "done":
                     success = event.get("success")
                     outcome = "passed" if success is True else "failed" if success is False else "interrupted"
-                elif type(event.get("testID")) is int and event["testID"] in cases:
-                    ordinal = cases[event["testID"]]
+                elif type(event.get("testID")) is int:
+                    key = event["testID"]
                     # Test names can be enumerated even after the app stops.
                     # Phase output proves a case actually started in the app.
-                    if kind == "print" and "[integration_test:phase]" in str(event.get("message")):
-                        last_active = ordinal
-                    if kind == "testDone" and event.get("result") in ("failure", "error"):
-                        failed.add(ordinal)
+                    if kind == "print" and key in cases and "[integration_test:phase]" in str(event.get("message")):
+                        last_active = cases[key]
+                    # Crashes can truncate a report between error and testDone.
+                    if kind == "error" or (kind == "testDone" and event.get("result") in ("failure", "error")):
+                        if key in cases:
+                            failed.add(cases[key])
+                        if key in positions:
+                            failed_positions.add(positions[key])
 
     markers = {
         b"Desktop window manager unavailable": "window manager",
@@ -47,21 +89,30 @@ def summarize(root):
         b"EXCEPTION CAUGHT BY FLUTTER TEST FRAMEWORK": "test exception",
         b"TimeoutException": "timeout",
         b"Build process failed": "build",
+        b"Failed to load": "load",
+        b"Expected:": "assertion",
+        b"A RenderFlex overflowed": "layout overflow",
     }
     labels = set()
-    log = root / "desktop.log"
     if log.is_file():
         with log.open("rb") as stream:
             for line in stream:
                 labels.update(label for marker, label in markers.items() if marker in line)
-    return (f"Desktop cases enumerated={len(cases)}, last case with app phase={last_active}, "
+    # Only emit indices we computed, never IDs, titles, file paths or messages from the report.
+    if suite == "unit":
+        pairs = ",".join(f"{f}:{c}" for f, c in sorted(failed_positions)[:12])
+        detail = f"failed file:case={pairs or 'unknown'}"
+    else:
+        numbers = ",".join(map(str, sorted(failed)[:12]))
+        detail = f"last case with app phase={last_active}, failed ordinals={numbers or 'unknown'}"
+    return (f"{label} cases enumerated={len(cases)}, {detail}, "
             f"first failed case={min(failed, default=0)}, failed={len(failed)}, "
             f"report={outcome}, categories={', '.join(sorted(labels)) or 'unknown'}")
 
 
 if __name__ == "__main__":
     try:
-        print(summarize(Path(os.environ["RUNNER_TEMP"])))
+        print(summarize(Path(os.environ["RUNNER_TEMP"]), os.environ["TEST_SUITE"]))
     except Exception:
         # Exceptions can include paths and excerpts of the input file.
-        print("Desktop diagnostics unavailable")
+        print("Test diagnostics unavailable")

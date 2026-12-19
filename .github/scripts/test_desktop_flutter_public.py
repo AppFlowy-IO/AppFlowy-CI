@@ -33,6 +33,7 @@ READY = "Wait for private HTTPS"
 LEAVE = "Disconnect from the private Desktop network"
 START = "Prepare Cloud services"
 CLOUD = "Run Cloud integration tests"
+SUMMARY = "Summarize failed tests without publishing test output"
 CLEANUP = "Clean up Cloud services"
 IOS_IMAGES = "Prepare iOS Cloud images"
 IOS_CLEANUP = "Clean up iOS Cloud services"
@@ -316,7 +317,7 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertEqual(STEPS[START]["id"], "cloud")
         order = [steps.index(STEPS[name]) for name in (
             DOWNLOAD, LEAVE, "Make space for Cloud images", "Install Linux dependencies", START, "Resolve Flutter dependencies",
-            "Prepare PDFium", CLOUD, CLEANUP)]
+            "Prepare PDFium", CLOUD, SUMMARY, CLEANUP)]
         self.assertEqual(order, sorted(order))
         self.assertIn("postgresql-client", STEPS["Install Linux dependencies"]["run"])
         self.assertIn("always()", STEPS[CLEANUP]["if"])
@@ -489,8 +490,10 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         for index in range(4):
             self.assertEqual(self.step("Run unit tests", index, 17), 17)
             args = (self.root / "args").read_text().split("\0")
-            self.assertEqual([a for a in args if a.startswith("test/")],
-                             [p for p in sorted(files)[index::4] if p not in omitted])
+            selected = [p for p in sorted(files)[index::4] if p not in omitted]
+            self.assertEqual([a for a in args if a.startswith("test/")], selected)
+            self.assertEqual(json.loads((self.root / "unit-files.json").read_text()), selected)
+            self.assertIn(f"--file-reporter=json:{self.root}/unit-events.jsonl", args)
         for invalid in ([], omitted[:4], omitted[:4] + ["../other_test.dart"], [omitted[0]] * 5):
             private.write_text(json.dumps(invalid))
             self.assertNotEqual(self.step("Run unit tests"), 0)
@@ -521,12 +524,22 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / "args").exists())
 
+    def summary(self, suite):
+        step = STEPS[SUMMARY]
+        self.assertEqual(step["env"], {"TEST_SUITE": "${{ matrix.suite }}"})
+        self.assertIn(f"steps.{suite}_tests.outcome == 'failure'", step["if"])
+        result = subprocess.run(["/bin/bash", "-e", "-c", step["run"]], cwd=ROOT, check=True,
+                                env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(self.root),
+                                     "GITHUB_WORKSPACE": str(self.root), "TEST_SUITE": suite},
+                                text=True, capture_output=True, timeout=5)
+        self.assertEqual(result.stderr, "")
+        return result.stdout.strip()
+
     def test_desktop_failure_summary_does_not_publish_names_or_error_text(self):
-        step = STEPS["Summarize the failed desktop step without publishing test output"]
-        self.assertEqual(step["if"], "failure() && steps.desktop_tests.outcome == 'failure'")
         self.assertIn("--file-reporter=json:", STEPS["Run the desktop integration tests"]["run"])
         events = [
             {"type": "testStart", "test": {"id": 2, "name": "loading /private/path"}},
+            {"type": "testStart", "test": {"id": 6, "name": "private group (setUpAll)"}},
             {"type": "testStart", "test": {"id": 7, "name": "private test"}},
             {"type": "print", "testID": 7, "message": "[integration_test:phase] private"},
             {"type": "testDone", "testID": 7, "result": "error"},
@@ -536,12 +549,42 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         (self.root / "desktop-events.jsonl").write_text(
             "".join(json.dumps(e) + "\n" for e in events) + '{"private":')
         (self.root / "desktop.log").write_text("Lost connection to device /private/path\n::error::private")
-        result = subprocess.run(["/bin/bash", "-e", "-c", step["run"]], cwd=ROOT, check=True,
-                                env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(self.root)},
-                                text=True, capture_output=True, timeout=5)
-        self.assertEqual(result.stdout.strip(), "Desktop cases enumerated=2, last case with app phase=1, "
-                         "first failed case=1, failed=1, report=interrupted, categories=device disconnected")
-        self.assertEqual(result.stderr, "")
+        self.assertEqual(self.summary("desktop"), "Desktop cases enumerated=2, last case with app phase=1, "
+                         "failed ordinals=1, first failed case=1, failed=1, report=interrupted, "
+                         "categories=device disconnected")
+
+    def test_unit_failure_summary_uses_shard_file_positions_and_case_numbers(self):
+        files = ["test/private_one.dart", "test/::warning::two.dart"]
+        (self.root / "unit-files.json").write_text(json.dumps(files))
+        events = [
+            {"type": "suite", "suite": {"id": 543, "path": str(self.app / files[1])}},
+            {"type": "testStart", "test": {"id": 77, "suiteID": 543, "name": "loading /private"}},
+            {"type": "testStart", "test": {"id": 78, "suiteID": 543, "name": "loading content", "groupIDs": [465]}},
+            {"type": "testStart", "test": {"id": 79, "suiteID": 543, "name": "::warning::private"}},
+            {"type": "error", "testID": 79, "error": "private"},
+            {"type": "testDone", "testID": 79, "result": "error"},
+            {"type": "suite", "suite": {"id": 842, "path": files[0]}},
+            {"type": "testStart", "test": {"id": 80, "suiteID": 842, "name": "loading /private"}},
+            {"type": "testDone", "testID": 80, "result": "failure"},
+            {"type": "done", "success": False},
+        ]
+        (self.root / "unit-events.jsonl").write_text("\n".join(map(json.dumps, events)))
+        (self.root / "unit.log").write_text("Expected: private\n::error::private")
+        self.assertEqual(self.summary("unit"), "Unit cases enumerated=2, failed file:case=1:0,2:2, "
+                         "first failed case=2, failed=1, report=failed, categories=assertion")
+
+    def test_cloud_summary_bounds_output_even_for_truncated_events(self):
+        results = self.root / "desktop-cloud/results"
+        results.mkdir(parents=True)
+        events = []
+        for key in range(100, 114):
+            events.extend([{"type": "testStart", "test": {"id": key, "name": "private"}},
+                           {"type": "error", "testID": key, "error": "::error::private"}])
+        (results / "test-events.jsonl").write_text("\n".join(map(json.dumps, events)) + '\n{"private":')
+        (results / "test.log").write_text("TimeoutException: private\n::error::private")
+        self.assertEqual(self.summary("cloud"), "Cloud cases enumerated=14, last case with app phase=0, "
+                         "failed ordinals=1,2,3,4,5,6,7,8,9,10,11,12, first failed case=1, failed=14, "
+                         "report=missing, categories=timeout")
 
     def test_pdf_ui_gate_requires_the_actual_non_skipped_test(self):
         gate = "Run the required Linux PDF UI tests"

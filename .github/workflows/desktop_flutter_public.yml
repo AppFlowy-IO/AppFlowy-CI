@@ -304,6 +304,7 @@ jobs:
           flutter test --concurrency=1
 
       - name: Run unit tests
+        id: unit_tests
         if: matrix.suite == 'unit'
         timeout-minutes: 45
         run: |
@@ -327,7 +328,12 @@ jobs:
           selected = [p for p in sorted(files.union(omitted))[index::count] if p not in omitted]
           if not 0 <= index < count or not selected:
               raise SystemExit("Invalid or empty unit shard")
-          os.execvp("flutter", ["flutter", "test", "--no-pub", "--concurrency=1", "--coverage", *selected])
+          # The reporter can load suites in a different order. Keep this shard's
+          # original positions on the disposable worker for numeric diagnostics.
+          temp = Path(os.environ["RUNNER_TEMP"])
+          (temp / "unit-files.json").write_text(json.dumps(selected))
+          os.execvp("flutter", ["flutter", "test", "--no-pub", "--concurrency=1", "--coverage",
+                                f"--file-reporter=json:{temp}/unit-events.jsonl", *selected])
           PY
 
       - name: Prepare PDFium
@@ -351,20 +357,13 @@ jobs:
           jq -e '.status == "passed" and .runnable_count > 0' "$RUNNER_TEMP/pdf/gate-result.json"
 
       - name: Run Cloud integration tests
+        id: cloud_tests
         if: matrix.suite == 'cloud' && steps.cloud.outcome == 'success'
         timeout-minutes: 45
         run: |
           exec >"$RUNNER_TEMP/cloud-test.log" 2>&1
           unset GITHUB_ENV
           bash "$GITHUB_WORKSPACE/.github/scripts/desktop_public_cloud.sh" test
-
-      - name: Clean up Cloud services
-        if: always() && matrix.suite == 'cloud' && steps.transfer.outcome == 'success'
-        timeout-minutes: 5
-        run: |
-          exec >"$RUNNER_TEMP/cloud-cleanup.log" 2>&1
-          unset GITHUB_ENV
-          bash "$GITHUB_WORKSPACE/.github/scripts/desktop_public_cloud.sh" cleanup
 
       - name: Build fixed libmpv for media tests
         if: matrix.suite == 'desktop'
@@ -390,12 +389,25 @@ jobs:
             flutter test "integration_test/desktop_runner_$TEST_INDEX.dart" -d linux --no-pub --coverage \
               --file-reporter=json:"$RUNNER_TEMP/desktop-events.jsonl"
 
-      - name: Summarize the failed desktop step without publishing test output
-        if: failure() && steps.desktop_tests.outcome == 'failure'
+      - name: Summarize failed tests without publishing test output
+        if: >-
+          failure() && (steps.unit_tests.outcome == 'failure' || steps.cloud_tests.outcome == 'failure' ||
+          steps.desktop_tests.outcome == 'failure')
         working-directory: .
+        timeout-minutes: 1
+        env:
+          TEST_SUITE: ${{ matrix.suite }}
         run: |
           unset GITHUB_ENV
           python3 -I -B .github/scripts/desktop_public_summary.py
+
+      - name: Clean up Cloud services
+        if: always() && matrix.suite == 'cloud' && steps.transfer.outcome == 'success'
+        timeout-minutes: 5
+        run: |
+          exec >"$RUNNER_TEMP/cloud-cleanup.log" 2>&1
+          unset GITHUB_ENV
+          bash "$GITHUB_WORKSPACE/.github/scripts/desktop_public_cloud.sh" cleanup
 
       - name: Verify bundled media runtime
         if: matrix.suite == 'desktop'
