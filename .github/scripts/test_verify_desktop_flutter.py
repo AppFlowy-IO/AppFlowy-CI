@@ -76,7 +76,11 @@ class VerifyDesktopFlutterTest(unittest.TestCase):
 
     def test_matching_tags_verify_files_before_sending_receipt_with_fresh_identity(self):
         digest = self.bundle()
-        audience = f"{ORIGIN}/v1/{digest}"
+        endpoint = f"{ORIGIN}/v1/{digest}"
+        audience = verify.Client(ORIGIN, digest).audience
+        self.assertRegex(audience, r"^appflowy-ci-[a-zA-Z0-9_-]{43}$")
+        self.assertNotEqual(audience, verify.Client(ORIGIN, "1" * 64).audience)
+        self.assertNotEqual(audience, verify.Client("https://another.example.org", digest).audience)
         for mode in ("test", "smoke"):
             env = {"GITHUB_REF": f"refs/tags/desktop_flutter_{mode}_{digest}"}
             self.request.reset_mock()
@@ -92,9 +96,9 @@ class VerifyDesktopFlutterTest(unittest.TestCase):
                     self.assertEqual(auth.get_header("Authorization"), "Bearer test-runner")
                     self.assertEqual(auth.get_header("Accept"), "application/json")
                     self.assertEqual(auth.get_header("User-agent"), "AppFlowy-CI")
-                self.assertEqual((get.get_method(), get.full_url), ("GET", audience + "/bundle"))
+                self.assertEqual((get.get_method(), get.full_url), ("GET", endpoint + "/bundle"))
                 self.assertEqual(get.get_header("Authorization"), "Bearer first")
-                self.assertEqual((ack.get_method(), ack.full_url), ("POST", audience + "/verified"))
+                self.assertEqual((ack.get_method(), ack.full_url), ("POST", endpoint + "/verified"))
                 self.assertEqual(ack.data, b"")
                 self.assertEqual(ack.get_header("Authorization"), "Bearer second")
                 self.assertEqual(ack.get_header("X-bundle-receipt"), RECEIPT)
@@ -292,7 +296,7 @@ class VerifyDesktopFlutterTest(unittest.TestCase):
         self.assertEqual(sleep.call_count, 2)
         sleep.assert_called_with(3)
         request = self.request.call_args.args[0]
-        self.assertEqual(request.full_url, client.audience + "/plan")
+        self.assertEqual(request.full_url, client.endpoint + "/plan")
         self.assertEqual(request.get_header("Authorization"), "Bearer new")
 
     def test_plan_is_bounded_and_does_not_retry_invalid_responses(self):

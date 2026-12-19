@@ -1,5 +1,6 @@
 """Unpack a digest-bound Flutter test bundle without trusting its paths or metadata."""
 
+import base64
 import hashlib
 import json
 import os
@@ -192,7 +193,11 @@ class Client:
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise ValueError("Invalid archive digest")
         self.digest = digest
-        self.audience = f"{origin}/v1/{digest}"
+        self.endpoint = f"{origin}/v1/{digest}"
+        # Bind the audience to the exact origin and archive without putting
+        # a long, percent-encoded URL in the Actions identity request.
+        key = hashlib.sha256(self.endpoint.encode("ascii")).digest()
+        self.audience = "appflowy-ci-" + base64.urlsafe_b64encode(key).decode("ascii").rstrip("=")
         self.phase = "project metadata"
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
 
@@ -238,7 +243,7 @@ class Client:
                       "fixture": "fixture download", "verified": "receipt"}[operation]
         if receipt:
             headers["X-Bundle-Receipt"] = receipt
-        request = urllib.request.Request(f"{self.audience}/{operation}", headers=headers,
+        request = urllib.request.Request(f"{self.endpoint}/{operation}", headers=headers,
                                          data=b"" if receipt else None)
         return self._open(request, 90, deadline)
 
