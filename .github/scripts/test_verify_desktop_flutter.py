@@ -90,6 +90,8 @@ class VerifyDesktopFlutterTest(unittest.TestCase):
                     self.assertEqual(parse_qs(urlsplit(auth.full_url).query), {
                         "api-version": ["2.0"], "audience": [audience]})
                     self.assertEqual(auth.get_header("Authorization"), "Bearer test-runner")
+                    self.assertEqual(auth.get_header("Accept"), "application/json")
+                    self.assertEqual(auth.get_header("User-agent"), "AppFlowy-CI")
                 self.assertEqual((get.get_method(), get.full_url), ("GET", audience + "/bundle"))
                 self.assertEqual(get.get_header("Authorization"), "Bearer first")
                 self.assertEqual((ack.get_method(), ack.full_url), ("POST", audience + "/verified"))
@@ -320,17 +322,6 @@ class VerifyDesktopFlutterTest(unittest.TestCase):
         self.assertIn("Linux download (unexpected error)", str(error.exception))
         self.assertNotRegex(output.getvalue() + str(error.exception), r"https?://|test-runner|test-job|" + RECEIPT)
         self.assertFalse(self.destination.exists())
-
-    def test_mac_adds_system_roots_with_certificate_and_host_verification(self):
-        with patch.object(verify.sys, "platform", "darwin"), patch.object(Path, "is_file", return_value=True), \
-                patch.object(ssl.SSLContext, "load_verify_locations", autospec=True) as load, \
-                patch.object(verify.urllib.request, "HTTPSHandler") as https:
-            verify.Client(ORIGIN, "a" * 64)
-        load.assert_called_once_with(cafile="/etc/ssl/cert.pem")
-        context = https.call_args.kwargs["context"]
-        self.assertTrue(context.check_hostname)
-        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
-        self.assertIn(https.return_value, self.opener.call_args.args)
 
     def test_identity_and_ios_failures_report_only_safe_categories(self):
         pair = "a" * 128

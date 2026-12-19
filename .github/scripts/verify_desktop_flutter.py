@@ -194,14 +194,7 @@ class Client:
         self.digest = digest
         self.audience = f"{origin}/v1/{digest}"
         self.phase = "project metadata"
-        handlers = [urllib.request.ProxyHandler({}), NoRedirect]
-        # setup-python's OpenSSL may have a different trust store from the
-        # system curl used for the HTTPS readiness check on hosted Macs.
-        if sys.platform == "darwin" and Path("/etc/ssl/cert.pem").is_file():
-            context = ssl.create_default_context()
-            context.load_verify_locations(cafile="/etc/ssl/cert.pem")
-            handlers.append(urllib.request.HTTPSHandler(context=context))
-        self.opener = urllib.request.build_opener(*handlers)
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
 
     @classmethod
     def from_env(cls):
@@ -228,7 +221,9 @@ class Client:
         query = urllib.parse.urlencode({"audience": self.audience})
         auth = "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
         self.phase = "GitHub identity request"
-        request = urllib.request.Request(url + ("&" if parsed.query else "?") + query, headers={"Authorization": auth})
+        # Request JSON explicitly, as the Actions toolkit's OIDC client does.
+        headers = {"Authorization": auth, "Accept": "application/json", "User-Agent": "AppFlowy-CI"}
+        request = urllib.request.Request(url + ("&" if parsed.query else "?") + query, headers=headers)
         with self._open(request, 15, deadline) as response:
             token = read_json(response)["value"]
         if not isinstance(token, str) or not token or any(c.isspace() for c in token):
