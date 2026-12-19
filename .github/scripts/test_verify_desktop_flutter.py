@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import ssl
 import struct
 import sys
 import tarfile
@@ -316,8 +317,35 @@ class VerifyDesktopFlutterTest(unittest.TestCase):
                 self.assertRaises(SystemExit) as error:
             runpy.run_path(verify.__file__, run_name="__main__")
         self.assertEqual(self.request.call_count, 2)
+        self.assertIn("Linux download (unexpected error)", str(error.exception))
         self.assertNotRegex(output.getvalue() + str(error.exception), r"https?://|test-runner|test-job|" + RECEIPT)
         self.assertFalse(self.destination.exists())
+
+    def test_mac_adds_system_roots_with_certificate_and_host_verification(self):
+        with patch.object(verify.sys, "platform", "darwin"), patch.object(Path, "is_file", return_value=True), \
+                patch.object(ssl.SSLContext, "load_verify_locations", autospec=True) as load, \
+                patch.object(verify.urllib.request, "HTTPSHandler") as https:
+            verify.Client(ORIGIN, "a" * 64)
+        load.assert_called_once_with(cafile="/etc/ssl/cert.pem")
+        context = https.call_args.kwargs["context"]
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertIn(https.return_value, self.opener.call_args.args)
+
+    def test_identity_and_ios_failures_report_only_safe_categories(self):
+        pair = "a" * 128
+        digest = hashlib.sha256(bytes.fromhex(pair)).hexdigest()
+        env = dict(RUNNER_OS="macOS", PROJECT_DIGESTS=pair, GITHUB_REF="refs/tags/desktop_flutter_test_" + digest)
+        for replies, expected in (
+            ([URLError(ssl.SSLCertVerificationError(IDENTITY))], "GitHub identity request (TLS certificate)"),
+            ([identity(), HTTPError(ORIGIN, 403, RECEIPT, {}, None)], "iOS download (HTTP 403)"),
+            ([identity(), download(b"invalid")], "project verification (validation)"),
+        ):
+            self.request.side_effect = replies
+            with self.subTest(expected=expected), patch.dict(os.environ, env), \
+                    patch.object(sys, "argv", ["verify", str(self.destination)]), self.assertRaises(SystemExit) as error:
+                runpy.run_path(verify.__file__, run_name="__main__")
+            self.assertEqual(str(error.exception), f"Desktop transfer failed at {expected}.")
 
 
 if __name__ == "__main__":

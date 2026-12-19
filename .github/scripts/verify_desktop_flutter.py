@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -157,6 +158,27 @@ def read_json(response):
     return result
 
 
+def failure_category(error):
+    """Only fixed labels and HTTP status codes can reach public logs."""
+    if isinstance(error, urllib.error.HTTPError) and type(error.code) is int and 100 <= error.code <= 599:
+        return f"HTTP {error.code}"
+    if isinstance(error, urllib.error.URLError):
+        error = error.reason
+    for kind, label in (
+        (ssl.SSLCertVerificationError, "TLS certificate"),
+        (ssl.SSLError, "TLS connection"),
+        (socket.gaierror, "DNS"),
+        (TimeoutError, "timeout"),
+        (ConnectionError, "connection"),
+        (OSError, "I/O"),
+        (ValueError, "validation"),
+        (KeyError, "missing field"),
+    ):
+        if isinstance(error, kind):
+            return label
+    return "unexpected error"
+
+
 class Client:
     """Use a fresh job identity for each operation. Never follow bearer redirects."""
 
@@ -171,7 +193,15 @@ class Client:
             raise ValueError("Invalid archive digest")
         self.digest = digest
         self.audience = f"{origin}/v1/{digest}"
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+        self.phase = "project metadata"
+        handlers = [urllib.request.ProxyHandler({}), NoRedirect]
+        # setup-python's OpenSSL may have a different trust store from the
+        # system curl used for the HTTPS readiness check on hosted Macs.
+        if sys.platform == "darwin" and Path("/etc/ssl/cert.pem").is_file():
+            context = ssl.create_default_context()
+            context.load_verify_locations(cafile="/etc/ssl/cert.pem")
+            handlers.append(urllib.request.HTTPSHandler(context=context))
+        self.opener = urllib.request.build_opener(*handlers)
 
     @classmethod
     def from_env(cls):
@@ -189,6 +219,7 @@ class Client:
         return self.opener.open(request, timeout=timeout)
 
     def _identity(self, deadline):
+        self.phase = "GitHub identity endpoint"
         url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
         parsed = urllib.parse.urlsplit(url)
         if (parsed.scheme != "https" or parsed.fragment
@@ -196,6 +227,7 @@ class Client:
             raise ValueError("Invalid Actions identity endpoint")
         query = urllib.parse.urlencode({"audience": self.audience})
         auth = "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+        self.phase = "GitHub identity request"
         request = urllib.request.Request(url + ("&" if parsed.query else "?") + query, headers={"Authorization": auth})
         with self._open(request, 15, deadline) as response:
             token = read_json(response)["value"]
@@ -205,6 +237,8 @@ class Client:
 
     def _request(self, operation, receipt=None, deadline=None):
         headers = {"Authorization": "Bearer " + self._identity(deadline)}
+        self.phase = {"plan": "plan", "ios": "iOS download", "bundle": "Linux download",
+                      "fixture": "fixture download", "verified": "receipt"}[operation]
         if receipt:
             headers["X-Bundle-Receipt"] = receipt
         request = urllib.request.Request(f"{self.audience}/{operation}", headers=headers,
@@ -258,6 +292,7 @@ class Client:
         # separate stream. The replacement receipt covers both digests.
         payload = temp / "cloud"
         receipt = self._download(payload, receipt=receipt)
+        self.phase = "fixture verification"
         archive, template = temp / "fixture.tar", temp / "template"
         with payload.open("rb") as stream, archive.open("xb") as target:
             template.write_bytes(stream.read(TEMPLATE_SIZE))
@@ -279,6 +314,7 @@ class Client:
         with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
             archive = Path(temp) / "desktop.tar.gz"
             receipt = self._download(archive, ios=ios)
+            self.phase = "project verification"
             project = Path(temp) / "verified"
             unpack(archive, project, digest, ios=ios)
             archive.unlink()
@@ -290,16 +326,19 @@ class Client:
             with self._request("verified", receipt) as response:
                 if response.status != 204:
                     raise ValueError("Bundle acknowledgement failed")
+            self.phase = "project installation"
             project.rename(destination)
 
 
 if __name__ == "__main__":
+    client = None
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         cloud = Path(os.environ["RUNNER_TEMP"]) / "cloud" if os.environ.get("CLOUD_TEST_SUITE") else None
-        Client.from_env().install(Path(sys.argv[1]), cloud=cloud,
-                                  ios=os.environ.get("RUNNER_OS") == "macOS",
-                                  digests=os.environ.get("PROJECT_DIGESTS", ""))
-    except Exception:
+        client = Client.from_env()
+        client.install(Path(sys.argv[1]), cloud=cloud, ios=os.environ.get("RUNNER_OS") == "macOS",
+                       digests=os.environ.get("PROJECT_DIGESTS", ""))
+    except Exception as error:
         # Identity URLs, bearer tokens, receipts and archive paths must stay out of public logs.
-        sys.exit("Could not retrieve or verify the temporary Desktop test project.")
+        phase = client.phase if client else "client configuration"
+        sys.exit(f"Desktop transfer failed at {phase} ({failure_category(error)}).")

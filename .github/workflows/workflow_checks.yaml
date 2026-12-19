@@ -23,6 +23,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Exercise the same Python installation and identity endpoint as the
+  # simulator jobs before promoting a new workflow revision. This check
+  # has no bundle tag, Tailscale access, application data or saved secrets.
+  macos-transfer-check:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'AppFlowy-IO/AppFlowy-CI'
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Verify the hosted Mac can obtain an Actions identity
+        run: |
+          python3 -I -B - <<'PY'
+          import runpy, sys
+          module = runpy.run_path(".github/scripts/verify_desktop_flutter.py")
+          client = module["Client"]("https://github.com", "0" * 64)
+          try:
+              client._identity(None)
+          except Exception as error:
+              sys.exit(f"Failed at {client.phase} ({module['failure_category'](error)}).")
+          PY
+
   workflow-tests:
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
