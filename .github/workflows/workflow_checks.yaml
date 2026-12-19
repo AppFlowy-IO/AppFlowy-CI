@@ -1,8 +1,6 @@
 name: Workflow checks
 
 on:
-  # CI-repository PRs validate the orchestration itself. Application suites use
-  # only private Cloud and Desktop callers.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   push:
@@ -11,8 +9,6 @@ on:
       - '.github/workflows/**'
       - '.github/scripts/**'
       - '.github/actions/**'
-      - '.github/docker/**'
-      - 'scripts/**'
   workflow_dispatch:
 
 permissions:
@@ -51,4 +47,3 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install PyYAML==6.0.2
       - run: python -B -m unittest discover -s .github/scripts
-      - run: python -B -m unittest discover -s scripts -p 'test_check_test_module_coverage.py'

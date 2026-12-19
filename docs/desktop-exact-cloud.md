@@ -146,7 +146,6 @@ Local checks:
 
 ```bash
 python3 -B -m unittest discover -s .github/scripts
-python3 -B -m unittest discover -s scripts -p 'test_check_test_module_coverage.py'
 ```
 
 The receiver tests execute the workflow's Bash parser. Startup tests execute the

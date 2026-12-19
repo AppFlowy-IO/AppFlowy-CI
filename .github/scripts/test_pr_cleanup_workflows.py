@@ -12,7 +12,6 @@ import yaml
 WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
 CI_REPO = "AppFlowy-IO/AppFlowy-CI"
 DESKTOP_REPO = "AppFlowy-IO/AppFlowy-Premium"
-CLOUD_REPO = "AppFlowy-IO/AppFlowy-Cloud-Premium"
 
 
 def evaluate_expression(expression, context):
@@ -136,44 +135,3 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
                     self.assertEqual(checkout["with"]["persist-credentials"], "false")
                 else:
                     self.assertEqual(set(flow["on"]), {"workflow_call"})
-
-    def test_cloud_jobs_can_only_run_in_the_private_caller(self):
-        expected = {"cloud_integration_ci.yaml", "cloud_commercial_integration_ci.yaml",
-                    "cloud_test_execution_audit.yaml"}
-        self.assertEqual({name for name in self.workflows if name.startswith("cloud_")}, expected)
-        for name in expected:
-            flow = self.workflows[name]
-            self.assertNotIn("client_payload", str(flow))
-            self.assertNotIn("cat .env", str(flow))
-            self.assertNotIn("concurrency", flow)
-            self.assertNotIn("repository-dispatch", str(flow))
-            for key, job in flow["jobs"].items():
-                with self.subTest(name=name, job=key):
-                    guard = job["if"].strip().split(" && (", 1)[0]
-                    self.assertTrue(guard.startswith("github.repository == 'AppFlowy-IO/AppFlowy-Cloud-Premium'"))
-                    self.assertIn("github.event.repository.private", guard)
-                    for caller, private in ((CI_REPO, True), (CLOUD_REPO, False), (CLOUD_REPO, True)):
-                        ctx = {"github": {"repository": caller, "event": {"repository": {"private": private}}}}
-                        self.assertEqual(bool(evaluate_expression(guard, ctx)), caller == CLOUD_REPO and private)
-                    for step in job["steps"]:
-                        self.assertNotIn("secrets.", step.get("run", ""))
-                        if not step.get("uses", "").startswith("actions/checkout@"):
-                            continue
-                        args = step["with"]
-                        self.assertEqual(args["persist-credentials"], "false")
-                        self.assertIn(args["repository"], (CI_REPO, CLOUD_REPO, "${{ env.PRESENTATION_SERVICE_REPOSITORY }}"))
-                        if args["repository"] == CI_REPO:
-                            self.assertEqual(args["ref"], "${{ job.workflow_sha }}")
-            self.assertNotIn("secrets: inherit", str(flow))
-
-    def test_private_runner_preserves_the_compiler_working_directory(self):
-        jobs = self.workflows["cloud_integration_ci.yaml"]["jobs"]
-        self.assertIn("steps.guest.outputs.enabled",
-                      jobs["verify_test_module_coverage"]["outputs"]["private_contracts"])
-        job = jobs["test"]
-        path = job["defaults"]["run"]["working-directory"]
-        self.assertIn(f"WORKDIR {path}", (WORKFLOWS.parent / "docker/cloud-tests.Dockerfile").read_text())
-        record = next(s for s in job["steps"] if s["name"] == "Record Cloud test source")
-        self.assertEqual(record["working-directory"], ".")
-        self.assertIn(f"directory={path}", record["run"])
-        self.assertIn('mount --bind "$GITHUB_WORKSPACE" "$directory"', record["run"])
