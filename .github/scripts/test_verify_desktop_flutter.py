@@ -1,4 +1,4 @@
-"""Exercise the desktop bundle boundary with in-memory downloads and mock ELF headers."""
+"""Exercise the Flutter bundle boundary with in-memory downloads and native headers."""
 
 import contextlib
 from email.message import Message
@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import struct
 import sys
 import tarfile
 import tempfile
@@ -116,6 +117,45 @@ class VerifyDesktopFlutterTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             verify.unpack(self.archive, self.destination, digest)
         self.assertEqual(list(self.destination.iterdir()), [])
+
+    def test_ios_requires_exactly_the_two_universal_libraries_and_no_linux_artifacts(self):
+        for name in (verify.FFI, verify.PLUGIN):
+            self.assertFalse(verify.allowed(name, ios=True))
+            del self.files[name]
+        for path in ("Package.a", "ios/Runner/GoogleService-Info.plist", "ios/Cert.p8", "ios/profile.mobileprovision",
+                     "ios/Cert.pfx", "ios/Runner/Signing.CER", "ios/Key.keychain-db", "Rust/file.swift"):
+            self.assertFalse(verify.allowed(verify.APP + path, ios=True))
+        libraries = {verify.APP + "packages/appflowy_backend/ios/libdart_ffi.a",
+                     verify.APP + "packages/super_native_extensions/ios/libsuper_native_extensions.a"}
+        header = struct.pack(">II", 0xCAFEBABE, 2)
+        arm = struct.pack(">IIIII", 0x0100000C, 0, 48, 16, 3)
+        intel = struct.pack(">IIIII", 0x01000007, 3, 64, 16, 3)
+        overlap = struct.pack(">IIIII", 0x01000007, 3, 56, 16, 3)
+        duplicate = struct.pack(">IIIII", 0x0100000C, 0, 64, 16, 3)
+        slices = b"!<arch>\n" + bytes(8)
+        universal = header + arm + intel + slices * 2
+        for name in libraries:
+            self.assertFalse(verify.allowed(name))
+            with self.assertRaisesRegex(ValueError, "Incomplete project"):
+                verify.unpack(self.archive, self.destination, self.bundle(), ios=True)
+            self.files[name] = universal
+        for invalid in (ELF, slices, header, header + arm + duplicate + slices * 2, universal[:-1],
+                        header + arm + intel + bytes(32), header + arm + overlap + slices * 2):
+            self.files[name] = invalid
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                verify.unpack(self.archive, self.destination, self.bundle(), ios=True)
+            self.assertFalse(self.destination.exists())
+        self.files[name] = universal
+        digests = "0" * 64 + self.bundle()
+        combined = hashlib.sha256(bytes.fromhex(digests)).hexdigest()
+        self.request.side_effect = [identity(), download(self.archive.read_bytes()), identity(), response(status=204)]
+        verify.Client(ORIGIN, combined).install(self.destination, ios=True, digests=digests)
+        get, ack = [call.args[0] for call in self.request.call_args_list[1::2]]
+        self.assertEqual(get.full_url, f"{ORIGIN}/v1/{combined}/ios")
+        self.assertEqual(ack.get_header("X-bundle-receipt"), RECEIPT)
+        self.openssl.assert_not_called()
+        for name in libraries:
+            self.assertEqual((self.destination / name).read_bytes(), universal)
 
     def test_rejects_traversal_links_duplicate_members_and_forbidden_inputs(self):
         paths = ["../../escape", str(self.root / "escape"), verify.FFI] + [

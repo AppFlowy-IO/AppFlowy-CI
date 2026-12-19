@@ -8,7 +8,7 @@ and only suitable for reviewed bundles approved for public-runner processing.
 
 ## Access and deletion
 
-The URL identifies an archive by SHA-256. Possession of the URL grants no
+The URL identifies the approved package set by SHA-256. Knowing it grants no
 access. Each request needs a GitHub Actions OIDC token issued within five
 minutes. The service checks GitHub's signature, issuer, audience, repository
 and owner IDs, visibility, event, runner type, ref, workflow path, pinned
@@ -16,13 +16,13 @@ commit, run ID and attempt. GitHub's signed `check_run_id` identifies each
 job across token refreshes. See the [OIDC claims](https://docs.github.com/en/actions/reference/security/oidc).
 
 1. The service unlinks the owner-only archive at startup and holds its open
-   file descriptor. Only the discovery job receives the Flutter version and
-   runner IDs. It cannot download the archive.
+   file descriptor for each input. Only the discovery job receives the plan.
+   It cannot download either project.
 2. Each matrix job consumes one claim before the first byte is sent. An
    interrupted request cannot be retried using another token. A new run
    requires a new delivery. The service streams without redirecting clients.
 3. Each worker validates the digest, extracts the allowed files, checks
-   both ELF libraries and deletes its compressed copy. It then returns a
+   both ELF or universal Mach-O libraries and deletes its compressed copy. It then returns a
    random receipt bound to its own signed job ID. Duplicate acknowledgments
    never advance the count.
 4. The last receipt closes the service's file descriptor immediately. This
@@ -38,15 +38,24 @@ matrix can start in waves. Both deadlines apply even without incoming traffic.
 Workers still queued at expiry fail closed. Removal of an unlinked file is
 ordinary filesystem deletion and does not guarantee secure physical erasure.
 
-## Full Linux test matrix
+## Full desktop and iOS test matrix
+
+The tag suffix binds both archives. It is the SHA-256 of the two raw
+32-byte SHA-256 digests concatenated in Linux then iOS order. A worker
+checks the pair against the tag before it claims its own archive. The
+service releases each archive independently after its last verified use.
 
 The controller reads the Flutter version, numbered desktop runners and
 Cloud manifest from the archive. The current plan contains four unit
-shards, 26 desktop runners, one PDF UI worker and 24 Cloud workers. The
-controller requires signed receipts, expected step results and a successful
+shards, 26 desktop runners, one PDF UI worker, 24 Cloud workers and four
+iOS simulator workers. Only the four signed simulator jobs can request the
+iOS archive. Each simulator links the matching slice of each universal
+library. Runners 1–3 use Apple Silicon. Runner 4 uses Intel for its Docker
+VM and runs the focused Cloud row-page suite in addition to local tests.
+The controller requires signed receipts, expected step results and a successful
 conclusion for every worker. A reduced or partially skipped matrix fails.
 
-Cloud workers need a second one-use download. The controller checks each
+The 24 Cloud workers and iOS runner 4 need a second one-use download. The controller checks each
 signed job ID against the exact GitHub Actions attempt before sending
 the reviewed snapshot. Only the pinned seed layer and test environment
 template are accepted. The final Cloud receipt closes the snapshot even
@@ -63,7 +72,7 @@ and refs starting with `refs/tags/desktop_flutter_test_`. Grant only
 `DESKTOP_TS_FULL_CLIENT_ID`, `DESKTOP_TS_FULL_AUDIENCE` and the private HTTPS
 `DESKTOP_BUNDLE_ORIGIN`. Smoke tags keep using `DESKTOP_TS_CLIENT_ID` and
 `DESKTOP_TS_AUDIENCE`. The workflow logs out before executing project
-code. Only the Cloud startup step can use the Docker Hub pull credentials.
+code. Only the Cloud image setup steps can use the Docker Hub pull credentials.
 The package reader and dispatch token stay on the private controller.
 
 ## Optional smoke run

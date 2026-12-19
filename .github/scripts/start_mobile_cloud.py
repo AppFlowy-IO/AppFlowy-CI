@@ -88,7 +88,7 @@ def _command(cloud: Path, output: Path, name: str, arguments: list, timeout: flo
     }, stdout
 
 
-def start(cloud: Path, output: Path) -> int:
+def start(cloud: Path, output: Path, *, pull_only: bool = False) -> int:
     deadline = _monotonic() + STARTUP_BUDGET
     output.mkdir(parents=True, exist_ok=True)
     environment = dict(os.environ, COMPOSE_PARALLEL_LIMIT="2")
@@ -138,6 +138,13 @@ def start(cloud: Path, output: Path) -> int:
             return exhausted()
         print(f"Transient Cloud image transfer failure; retrying in {delay} seconds.", flush=True)
         sleep(delay)
+
+    # Public machines must discard registry credentials before package hooks run.
+    # Delay container startup until after Xcode and the local simulator tests.
+    if pull_only:
+        report.update(stage="pulled", exit_code=0)
+        save()
+        return 0
 
     # A successful pull must be the only image acquisition phase. In particular,
     # startup must not silently fetch another mutable tag after that validation.

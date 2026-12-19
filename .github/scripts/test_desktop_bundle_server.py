@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import tarfile
 import tempfile
 import threading
@@ -35,7 +36,7 @@ class DesktopBundleTest(unittest.TestCase):
         self.archive = Path(temp.name) / "desktop.tar.gz"
         self.now = 0
 
-    def bundle(self, runners=(), *, cloud=None, fixture=None, template=None):
+    def bundle(self, runners=(), *, cloud=None, fixture=None, template=None, ios=None):
         with tarfile.open(self.archive, "w:gz") as tar:
             files = [(".fvmrc", b'{"flutter":"3.44.9"}')]
             if cloud is not None:
@@ -56,7 +57,7 @@ class DesktopBundleTest(unittest.TestCase):
         stream = self.enterContext(server.consume(self.archive))
         self.assertFalse(self.archive.exists())
         self.assertEqual(os.fstat(stream.fileno()).st_nlink, 0)
-        return server.Bundle(stream, smoke=not runners, fixture=fixture, template=template, clock=lambda: self.now)
+        return server.Bundle(stream, smoke=not runners, fixture=fixture, template=template, ios=ios, clock=lambda: self.now)
 
     def denied(self, status, action, *args):
         with self.assertRaises(server.Denied) as error:
@@ -124,7 +125,7 @@ class DesktopBundleTest(unittest.TestCase):
         self.assertEqual(bundle.reason, "verified")
         self.denied(410, bundle.claim, job)
 
-    def cloud_bundle(self):
+    def cloud_bundle(self, ios=None):
         self.suites = ["pdf_export", *(f"case_{n}" for n in range(23))]
         seed = self.archive.with_name("fixture.tar")
         with tarfile.open(seed, "w") as tar:
@@ -139,7 +140,7 @@ class DesktopBundleTest(unittest.TestCase):
         self.enterContext(patch.object(runtime, "TEMPLATE", hashlib.sha256(template).hexdigest()))
         fixture = self.enterContext(server.consume(seed))
         self.assertFalse(seed.exists())
-        return self.bundle(range(1, 27), cloud=self.suites, fixture=fixture, template=template)
+        return self.bundle(range(1, 27), cloud=self.suites, fixture=fixture, template=template, ios=ios)
 
     def test_cloud_rejects_substitutions_and_partial_inventories(self):
         bundle = self.cloud_bundle()
@@ -207,6 +208,71 @@ class DesktopBundleTest(unittest.TestCase):
             self.assertTrue(bundle.stream.closed)
             self.assertEqual(bundle.reason, "verified")
             self.assertEqual(len(bundle.verified), 55)
+
+    def simulator_archive(self):
+        path = self.archive.with_name("ios.tar.gz")
+        library = (struct.pack(">II", 0xCAFEBABE, 2)
+                   + struct.pack(">IIIII", 0x0100000C, 0, 48, 16, 3)
+                   + struct.pack(">IIIII", 0x01000007, 3, 64, 16, 3)
+                   + (b"!<arch>\n" + bytes(8)) * 2)
+        files = {name: library for name in verify.IOS_LIBRARIES}
+        files.update({server.APP + ".fvmrc": b'{"flutter":"3.44.9"}',
+                      server.APP + "pubspec.yaml": b"name: fixture", "private-tests.json": b"[]"})
+        with tarfile.open(path, "w:gz") as tar:
+            for name, data in files.items():
+                entry = tarfile.TarInfo(name)
+                entry.size = len(data)
+                tar.addfile(entry, io.BytesIO(data))
+        path.chmod(0o600)
+        return self.enterContext(server.consume(path))
+
+    @patch.dict(os.environ, GITHUB_REF="refs/heads/ci/desktop-synthetic", no_proxy="127.0.0.1")
+    def test_all_59_jobs_verify_disjoint_archives_and_only_runner_four_gets_an_extra_snapshot(self):
+        bundle = self.cloud_bundle(self.simulator_archive())
+        self.assertEqual(bundle.expected, 59)
+        ios = {str(i): i for i in range(1, 5)}
+        allowed = {"4": "ios-4", **dict(zip(map(str, range(5, 29)), self.suites, strict=True))}
+        bundle.authorize_cloud = lambda job: allowed.get(job, "not-a-suite")
+        bundle.authorize_ios = lambda job: ios.get(job, 0)
+        with server.serving(bundle, 0, lambda port: lambda token: token) as port:
+            def worker(index):
+                client = verify.Client(f"http://127.0.0.1:{port}", bundle.digest)
+                client._identity = lambda deadline: str(index)
+                return client
+
+            pair = worker(60).plan()["digests"]
+            self.assertEqual(hashlib.sha256(bytes.fromhex(pair)).hexdigest(), bundle.digest)
+            self.assertEqual(pair[:64], hashlib.sha256(self.raw).hexdigest())
+            with self.assertRaises(ValueError):
+                worker(1).install(self.archive.parent / "wrong", ios=True, digests=pair[64:] + pair[:64])
+            with self.assertRaises(HTTPError):
+                worker(5).install(self.archive.parent / "wrong", ios=True, digests=pair)
+            self.assertFalse(bundle.claims)
+
+            def install(index):
+                directory = self.archive.parent / str(index)
+                directory.mkdir()
+                app = directory / "app"
+                cloud = directory / "cloud"
+                worker(index).install(app, cloud=cloud if str(index) in allowed else None,
+                                      ios=index <= 4, digests=pair)
+                self.assertEqual((cloud / "deploy.env").exists(), str(index) in allowed)
+                self.assertEqual((app / verify.FFI).exists(), index > 4)
+                for name in verify.IOS_LIBRARIES:
+                    self.assertEqual((app / name).exists(), index <= 4)
+
+            with patch.object(verify.subprocess, "run"), ThreadPoolExecutor(max_workers=6) as pool:
+                list(pool.map(install, range(1, 5)))
+                self.assertTrue(bundle.ios.closed)
+                self.assertFalse(bundle.stream.closed)
+                self.assertFalse(bundle.fixture.closed)
+                list(pool.map(install, range(5, 60)))
+            self.assertTrue(bundle.fixture.closed)
+            self.assertTrue(bundle.stream.closed)
+            self.assertEqual(bundle.reason, "verified")
+            self.assertEqual(bundle.ios_claims, ios)
+            self.assertEqual(bundle.cloud_verified, allowed)
+            self.assertEqual(len(bundle.verified), 59)
 
     def test_simultaneous_claims_have_one_winner(self):
         bundle = self.bundle()

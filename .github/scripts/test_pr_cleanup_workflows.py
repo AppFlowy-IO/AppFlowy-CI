@@ -151,7 +151,10 @@ class CleanupWorkflowPolicyTests(unittest.TestCase):
                         name: "${{ secrets." + name + " }}"
                         for name in ("DOCKER_HUB_USERNAME", "DOCKER_HUB_ACCESS_TOKEN")
                     })
-                    self.assertEqual(str(flow).count("secrets"), len(startup["env"]))
+                    mobile = next(s for s in flow["jobs"]["ios"]["steps"]
+                                  if s.get("name") == "Prepare iOS Cloud images")
+                    self.assertEqual(mobile["env"], startup["env"])
+                    self.assertEqual(str(flow).count("secrets"), 2 * len(startup["env"]))
                 else:
                     self.assertEqual(set(flow["on"]), {"workflow_call"})
 

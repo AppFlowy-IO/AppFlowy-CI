@@ -1,4 +1,4 @@
-"""Unpack a digest-bound Linux test bundle without trusting its paths or metadata."""
+"""Unpack a digest-bound Flutter test bundle without trusting its paths or metadata."""
 
 import hashlib
 import json
@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tarfile
@@ -20,6 +21,10 @@ import urllib.request
 APP = "frontend/appflowy_flutter/"
 FFI = APP + "linux/flutter/dart_ffi/libdart_ffi.so"
 PLUGIN = APP + "packages/super_native_extensions/linux/libsuper_native_extensions.so"
+IOS_LIBRARIES = {
+    APP + "packages/appflowy_backend/ios/libdart_ffi.a",
+    APP + "packages/super_native_extensions/ios/libsuper_native_extensions.a",
+}
 CONTRACT = "frontend/rust-lib/integration-test/pdf_export_contract.json"
 # The workspace import tests load ZIPs through rootBundle. Accept only the two
 # normalized Markdown/CSV fixtures, independently of the outer bundle digest.
@@ -32,7 +37,7 @@ MAX_DOWNLOAD = 512 << 20
 MAX_EXPANDED = 2 << 30
 
 
-def allowed(name):
+def allowed(name, *, ios=False):
     path = Path(name)
     if (not name or "\\" in name or path.is_absolute() or ".." in path.parts
             or path.as_posix() != name or any(ord(c) < 32 for c in name)):
@@ -42,18 +47,59 @@ def allowed(name):
         return True
     if not name.startswith((APP, "frontend/resources/")):
         return False
-    if name in (FFI, PLUGIN) or name in IMPORT_FIXTURES:
+    if name in (IOS_LIBRARIES if ios else (FFI, PLUGIN)) or name in IMPORT_FIXTURES:
         return True
+    # Apple runners can have case-insensitive filesystems.
     return (not any(p.startswith(".") and p != ".fvmrc" for p in path.parts)
-            and not {"rust", "cargokit", "target", "rust-lib", "build"}.intersection(path.parts)
+            and not {"rust", "cargokit", "target", "rust-lib", "build"}.intersection(p.lower() for p in path.parts)
             and path.name.lower() not in {"cargo.toml", "cargo.lock", "credentials.json", "id_rsa",
-                                          "service-account.json", "google-services.json", "firebase.json"}
+                                          "service-account.json", "google-services.json", "firebase.json",
+                                          "googleservice-info.plist"}
             and ".so." not in path.name.lower()
             and path.suffix.lower() not in {".rs", ".rlib", ".a", ".so", ".dylib", ".exe",
-                                            ".dll", ".pem", ".env", ".key", ".p12", ".zip", ".jks"})
+                                            ".dll", ".pem", ".env", ".key", ".p12", ".zip", ".jks",
+                                            ".p8", ".mobileprovision", ".cer", ".pfx", ".keychain-db"})
 
 
-def unpack(archive, destination, digest):
+def check_simulator_library(path):
+    # The Linux controller runs this check before delivery without Apple's lipo tool.
+    size = path.stat().st_size
+    with path.open("rb") as lib:
+        if lib.read(8) != b"\xca\xfe\xba\xbe\x00\x00\x00\x02":
+            raise ValueError("Expected a universal simulator library")
+        table = lib.read(40)
+        if len(table) != 40:
+            raise ValueError("Incomplete universal library header")
+        arches = {0x0100000C, 0x01000007}  # CPU_TYPE_ARM64 and CPU_TYPE_X86_64
+        end = 48
+        for cpu, _, offset, length, _ in sorted(struct.iter_unpack(">IIIII", table), key=lambda row: row[2]):
+            if cpu not in arches or offset < end or length <= 8 or offset + length > size:
+                raise ValueError("Invalid simulator library architecture or bounds")
+            lib.seek(offset)
+            if lib.read(8) != b"!<arch>\n":
+                raise ValueError("Expected a static archive per architecture")
+            arches.remove(cpu)
+            end = offset + length
+
+
+def check_linux(root):
+    for name in (FFI, PLUGIN):
+        with (root / name).open("rb") as library:
+            header = library.read(64)
+        if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
+                or header[16:20] != b"\x03\x00\x3e\x00"):
+            raise ValueError("Invalid Linux x64 shared library")
+    # Never ship a private key. This test uses only a disposable loopback certificate.
+    tls = root / APP / "test/fixtures/database_recovery_proxy"
+    tls.mkdir(exist_ok=True, parents=True)
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", "loopback-key.pem", "-out", "loopback-cert.pem",
+                    "-days", "2", "-subj", "/CN=localhost/O=AppFlowy test fixture",
+                    "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1"],
+                   cwd=tls, check=True, stderr=subprocess.DEVNULL)
+
+
+def unpack(archive, destination, digest, *, ios=False):
     if archive.stat().st_size > MAX_DOWNLOAD:
         raise ValueError("Oversized archive")
     with archive.open("rb") as stream:
@@ -68,7 +114,7 @@ def unpack(archive, destination, digest):
             for member in bundle:
                 if (not member.isfile() or member.issparse() or member.size < 0
                         or member.size > remaining or len(seen) >= 40000
-                        or member.name in seen or not allowed(member.name)):
+                        or member.name in seen or not allowed(member.name, ios=ios)):
                     raise ValueError("Invalid archive member")
                 seen.add(member.name)
                 remaining -= member.size
@@ -80,24 +126,17 @@ def unpack(archive, destination, digest):
                     expected = IMPORT_FIXTURES[member.name]
                     if member.size > 16384 or hashlib.sha256(target.read_bytes()).hexdigest() != expected:
                         raise ValueError("Unreviewed workspace import fixture")
-        if not {FFI, PLUGIN, APP + "pubspec.yaml", APP + ".fvmrc", "private-tests.json"} <= seen:
+        required = {APP + "pubspec.yaml", APP + ".fvmrc", "private-tests.json"}
+        required.update(IOS_LIBRARIES if ios else (FFI, PLUGIN))
+        if not required <= seen:
             raise ValueError("Incomplete project")
         if os.environ.get("CLOUD_TEST_SUITE") == "workspace" and not IMPORT_FIXTURES.keys() <= seen:
             raise ValueError("Missing workspace import fixture")
-        for name in (FFI, PLUGIN):
-            with (root / name).open("rb") as library:
-                header = library.read(64)
-            if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
-                    or header[16:20] != b"\x03\x00\x3e\x00"):
-                raise ValueError("Invalid Linux x64 shared library")
-        # Never ship a private key. This test uses only a disposable loopback certificate.
-        tls = root / APP / "test/fixtures/database_recovery_proxy"
-        tls.mkdir(exist_ok=True, parents=True)
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                        "-keyout", "loopback-key.pem", "-out", "loopback-cert.pem",
-                        "-days", "2", "-subj", "/CN=localhost/O=AppFlowy test fixture",
-                        "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1"],
-                       cwd=tls, check=True, stderr=subprocess.DEVNULL)
+        if ios:
+            for name in IOS_LIBRARIES:
+                check_simulator_library(root / name)
+        else:
+            check_linux(root)
         if destination.exists() or destination.is_symlink():
             raise FileExistsError("Project already exists")
         root.rename(destination)
@@ -193,8 +232,8 @@ class Client:
                 raise TimeoutError("Bundle plan unavailable")
             time.sleep(3)
 
-    def _download(self, archive, *, receipt=None):
-        request = self._request("fixture", receipt) if receipt else self._request("bundle")
+    def _download(self, archive, *, receipt=None, ios=False):
+        request = self._request("fixture", receipt) if receipt else self._request("ios" if ios else "bundle")
         with request as response:
             sizes = response.headers.get_all("Content-Length", [])
             receipts = response.headers.get_all("X-Bundle-Receipt", [])
@@ -228,12 +267,20 @@ class Client:
         archive.unlink()
         return receipt
 
-    def install(self, destination, *, cloud=None):
+    def install(self, destination, *, cloud=None, ios=False, digests=""):
+        digest = self.digest
+        if ios or digests:
+            # Bind both platform downloads to the same immutable tag even
+            # though each VM gets just the package it needs.
+            if (not re.fullmatch("[a-f0-9]{128}", digests)
+                    or hashlib.sha256(bytes.fromhex(digests)).hexdigest() != self.digest):
+                raise ValueError("Invalid project digest pair")
+            digest = digests[64:] if ios else digests[:64]
         with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
             archive = Path(temp) / "desktop.tar.gz"
-            receipt = self._download(archive)
+            receipt = self._download(archive, ios=ios)
             project = Path(temp) / "verified"
-            unpack(archive, project, self.digest)
+            unpack(archive, project, digest, ios=ios)
             archive.unlink()
             if destination.exists() or destination.is_symlink():
                 raise FileExistsError("Project already exists")
@@ -250,7 +297,9 @@ if __name__ == "__main__":
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         cloud = Path(os.environ["RUNNER_TEMP"]) / "cloud" if os.environ.get("CLOUD_TEST_SUITE") else None
-        Client.from_env().install(Path(sys.argv[1]), cloud=cloud)
+        Client.from_env().install(Path(sys.argv[1]), cloud=cloud,
+                                  ios=os.environ.get("RUNNER_OS") == "macOS",
+                                  digests=os.environ.get("PROJECT_DIGESTS", ""))
     except Exception:
         # Identity URLs, bearer tokens, receipts and archive paths must stay out of public logs.
         sys.exit("Could not retrieve or verify the temporary Desktop test project.")

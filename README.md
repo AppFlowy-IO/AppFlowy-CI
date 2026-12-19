@@ -27,10 +27,10 @@ single suite. The `rust-coverage` and `ios-docker` diagnostics run only on reque
 Supply `pr_ref` to test a specific full Desktop SHA. Manual runs do not report PR
 commit statuses.
 
-### Prebuilt Linux Flutter tests
+### Prebuilt desktop and iOS Flutter tests
 
 The separate [Flutter bundle workflow](.github/workflows/desktop_flutter_public.yml)
-tests the Linux packaging contract. A push to `ci/desktop-synthetic` builds two
+tests generated Flutter projects with precompiled native libraries. A push to `ci/desktop-synthetic` builds two
 tiny example libraries from inline Rust and generates a Flutter fixture. It
 uses a real GitHub OIDC identity against a loopback service, checks that a
 second download is rejected, and checks deletion before running Flutter.
@@ -43,11 +43,13 @@ verified receipt, cancellation, or expiry. No shared release URL, draft
 release or public artifact is involved.
 
 For a full approved tag, this repository runs the four unit shards, all
-numbered desktop tests, the PDF UI check and all 24 Cloud suites. The
-controller verifies each Cloud job before issuing a separate, single-use
-snapshot download. Only the controller reads the private registry package.
-The Linux workers receive generated Flutter files and two shared libraries.
-Each disconnects from the delivery network before running the tests.
+numbered desktop tests, the PDF UI check, all 24 desktop Cloud suites
+and four iOS simulator suites. Each worker disconnects from the delivery
+network before executing any project code. Linux receives two shared
+libraries. The Apple Silicon and Intel Macs build the Flutter app with
+two universal static libraries. The controller authorizes a separate
+snapshot download for each Cloud job and the fourth simulator. Only the
+controller reads the private registry package.
 
 ## Cloud workflows
 
