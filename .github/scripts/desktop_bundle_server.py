@@ -1,4 +1,4 @@
-"""Serve one private Desktop archive to one pinned Actions run over a loopback TLS proxy."""
+"""Serve each private test archive to its own pinned Actions run on the same loopback port."""
 
 import argparse
 from contextlib import contextmanager
@@ -21,7 +21,8 @@ if __name__ == "__main__":
 
 from desktop_public_fixture import verify_delivery
 from desktop_bundle_oidc import GitHubIdentity, REPOSITORY
-from verify_desktop_flutter import APP, Client, MAX_DOWNLOAD, MAX_EXPANDED, NoRedirect, TRANSFER_IDLE_SECONDS
+from verify_desktop_flutter import (APP, Client, FFI, IOS_LIBRARIES, MAX_DOWNLOAD, MAX_EXPANDED,
+                                    NoRedirect, PLUGIN, TRANSFER_IDLE_SECONDS)
 
 
 SMOKE_TTL = 30 * 60
@@ -48,9 +49,10 @@ def consume(path):
         raise
 
 
-def read_plan(stream, *, cloud=False):
+def read_plan(stream, *, cloud=False, platform="linux"):
     version = suites = None
     runners = []
+    libraries = set()
     remaining = MAX_EXPANDED
     stream.seek(0)
     with tarfile.open(fileobj=stream, mode="r|gz") as archive:
@@ -68,8 +70,14 @@ def read_plan(stream, *, cloud=False):
                 suites = json.load(archive.extractfile(member))
             if match := RUNNER.fullmatch(member.name):
                 runners.append(int(match[1]))
+            if member.name in IOS_LIBRARIES or member.name in (FFI, PLUGIN):
+                libraries.add(member.name)
+    if libraries != (IOS_LIBRARIES if platform == "ios" else {FFI, PLUGIN}):
+        raise ValueError("Archive does not match its target platform")
     if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("Missing Flutter version")
+    if platform == "ios":
+        return {"flutter": version}
     if len(runners) > 200 or len(set(runners)) != len(runners):
         raise ValueError("Invalid runner selection")
     plan = {"flutter": version, "runners": sorted(runners)}
@@ -85,25 +93,22 @@ class Denied(Exception):
 class Bundle:
     """Claim before sending any bytes. Count each signed check once, even across new JWTs."""
 
-    def __init__(self, stream, *, smoke, fixture=None, template=None, ios=None, clock=time.monotonic):
+    def __init__(self, stream, *, smoke, fixture=None, template=None, platform="linux",
+                 cloud_suites=None, clock=time.monotonic):
+        if platform not in ("linux", "ios") or (platform == "ios" and (smoke or fixture is None)):
+            raise ValueError("Expected Linux or a full iOS delivery")
+        self.platform = platform
         self.stream = stream
         self.clock = clock
         self.deadline = clock() + (SMOKE_TTL if smoke else FULL_TTL)
         self.size = os.fstat(stream.fileno()).st_size
         stream.seek(0)
         self.digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        self.plan = read_plan(stream, cloud=fixture is not None)
-        self.ios = ios
+        self.plan = read_plan(stream, platform=platform, cloud=fixture is not None and platform == "linux")
+        if not smoke:
+            self.plan["platform"] = platform
         self.ios_claims = {}
         self.authorize_ios = None
-        if ios is not None:
-            if smoke or fixture is None or read_plan(ios)["flutter"] != self.plan["flutter"]:
-                raise ValueError("Expected matching iOS and Linux projects for the full matrix")
-            ios.seek(0)
-            self.ios_size = os.fstat(ios.fileno()).st_size
-            pair = self.digest + hashlib.file_digest(ios, "sha256").hexdigest()
-            self.plan["digests"] = pair
-            self.digest = hashlib.sha256(bytes.fromhex(pair)).hexdigest()
         self.path = "/v1/" + self.digest
         self.authorize_cloud = None
         self.cloud_claims = {}
@@ -113,16 +118,17 @@ class Bundle:
         if fixture is not None:
             if smoke or not template:
                 raise ValueError("Cloud data requires a full matrix")
-            verify_delivery(fixture, template, self.plan["cloud"])
+            verify_delivery(fixture, template, cloud_suites if platform == "ios" else self.plan["cloud"])
             self.fixture_size = os.fstat(fixture.fileno()).st_size + len(template)
-        if not smoke and not self.plan["runners"]:
-            raise ValueError("No desktop runners")
-        # The full workflow adds four unit shards and a PDF UI job.
-        self.expected = 1 if smoke else 5 + len(self.plan["runners"]) + len(self.plan.get("cloud", []))
-        self.fixture_jobs = set(self.plan.get("cloud", []))
-        if self.ios is not None:
-            self.expected += 4
-            self.fixture_jobs.add("ios-4")
+        if platform == "ios":
+            self.expected = 4
+            self.fixture_jobs = {"ios-4"}
+        else:
+            if not smoke and not self.plan["runners"]:
+                raise ValueError("No desktop runners")
+            # Linux adds four unit shards and one PDF UI job.
+            self.fixture_jobs = set(self.plan.get("cloud", []))
+            self.expected = 1 if smoke else 5 + len(self.plan["runners"]) + len(self.fixture_jobs)
         self.discovery = None
         self.lock = threading.RLock()
         self.claims = {}
@@ -135,8 +141,6 @@ class Bundle:
         with self.lock:
             if self.reason is None:
                 self.stream.close()
-                if self.ios is not None:
-                    self.ios.close()
                 if self.fixture is not None:
                     self.fixture.close()
                 self.reason = reason
@@ -158,10 +162,12 @@ class Bundle:
             return self.plan
 
     def claim(self, job, *, ios=False):
+        if ios != (self.platform == "ios"):
+            raise Denied(403)
         # The signed identity has no matrix index. Check the four simulator
         # workers against the private dispatcher's live Actions inventory.
         if ios:
-            if self.ios is None or self.authorize_ios is None:
+            if self.authorize_ios is None:
                 raise Denied(403)
             try:
                 index = self.authorize_ios(job)
@@ -174,11 +180,9 @@ class Bundle:
             if job in self.claims or len(self.claims) >= self.expected:
                 raise Denied(409)
             if ios:
-                if index not in range(1, 5) or index in self.ios_claims.values():
+                if type(index) is not int or index not in range(1, 5) or index in self.ios_claims.values():
                     raise Denied(403)
                 self.ios_claims[job] = index
-            elif self.stream.closed:
-                raise Denied(410)
             receipt = secrets.token_hex(32)
             self.claims[job] = receipt
             return receipt
@@ -190,6 +194,8 @@ class Bundle:
             self._require_active()
             if self.authorize_cloud is None or self.fixture is None:
                 raise Denied(403)
+            if self.platform == "ios" and self.ios_claims.get(job) != 4:
+                raise Denied(403)
             if job in self.cloud_claims or job in self.verified:
                 raise Denied(409)
             self._check_receipt(job, receipt)
@@ -200,8 +206,7 @@ class Bundle:
         with self.lock:
             self._require_active()
             if (job in self.cloud_claims or job in self.verified or suite in self.cloud_claims.values()
-                    or suite not in self.fixture_jobs
-                    or (suite == "ios-4") != (self.ios_claims.get(job) == 4)):
+                    or suite not in self.fixture_jobs):
                 raise Denied(409)
             self.cloud_claims[job] = suite
             self.sent.remove(job)
@@ -210,8 +215,6 @@ class Bundle:
 
     def send(self, job, output, *, fixture=False):
         stream, size = self.stream, self.size
-        if job in self.ios_claims:
-            stream, size = self.ios, self.ios_size
         if fixture:
             stream, size = self.fixture, self.fixture_size - len(self.template)
             output.write(self.template)
@@ -241,11 +244,6 @@ class Bundle:
                 self.cloud_verified[job] = self.cloud_claims[job]
                 if len(self.cloud_verified) == len(self.fixture_jobs):
                     self.fixture.close()
-            if self.ios is not None:
-                if len(self.verified.intersection(self.ios_claims)) == 4:
-                    self.ios.close()
-                if len(self.verified.difference(self.ios_claims)) == self.expected - 4:
-                    self.stream.close()
             if len(self.verified) == self.expected:
                 complete = set(self.cloud_verified.values()) == self.fixture_jobs
                 self.close("verified" if complete else "missing fixture receipts")
@@ -271,12 +269,17 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        bundle = self.server.bundle
         headers = self.headers.get_all("Authorization", [])
         if len(headers) != 1 or not headers[0].startswith("Bearer "):
             return self.reply(401)
+        route = self.server.lookup(self.path.rpartition("/")[0])
+        if route is None:
+            # A second discovery can arrive while the controller is locating
+            # its run ID. Only a plan request may retry that startup race.
+            return self.reply(503 if self.path.endswith("/plan") else 404)
+        bundle, identity = route
         try:
-            job = self.server.identity(headers[0][7:])
+            job = identity(headers[0][7:])
         except ValueError:
             return self.reply(403)
         try:
@@ -287,7 +290,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.command == "GET" and self.path in (bundle.path + "/bundle", bundle.path + "/ios"):
                 ios = self.path.endswith("/ios")
                 receipt = bundle.claim(job, ios=ios)
-                self.reply(200, bundle.ios_size if ios else bundle.size, receipt)
+                self.reply(200, bundle.size, receipt)
                 try:
                     bundle.send(job, self.wfile)
                 except (Denied, OSError):
@@ -314,24 +317,52 @@ class Server(ThreadingHTTPServer):
     request_queue_size = 64
     daemon_threads = False
 
+    def __init__(self, port):
+        super().__init__(("127.0.0.1", port), Handler)
+        self.routes = {}
+        self.lock = threading.Lock()
+
+    @contextmanager
+    def register(self, bundle, identity):
+        # A route owns its OIDC verifier for its whole lifetime. Never try a
+        # different run's verifier after a mismatch or a route withdrawal.
+        with self.lock:
+            if bundle.path in self.routes:
+                raise ValueError("Archive already registered")
+            self.routes[bundle.path] = bundle, identity
+        try:
+            yield
+        finally:
+            with self.lock:
+                del self.routes[bundle.path]
+            bundle.close("stopped")
+
+    def lookup(self, path):
+        with self.lock:
+            return self.routes.get(path)
+
     def handle_error(self, *args):
         # Disconnects should never print a request or a stack containing credentials.
         pass
 
 
 @contextmanager
-def serving(bundle, port, identity_for_port):
-    with Server(("127.0.0.1", port), Handler) as http:
-        http.bundle = bundle
-        http.identity = identity_for_port(http.server_port)
+def serving_platforms(port):
+    with Server(port) as http:
         worker = threading.Thread(target=http.serve_forever, args=(0.1,), daemon=True)
         worker.start()
         try:
-            yield http.server_port
+            yield http
         finally:
-            bundle.close("stopped")
             http.shutdown()
             worker.join()
+
+
+@contextmanager
+def serving(bundle, port, identity_for_port):
+    with serving_platforms(port) as router:
+        with router.register(bundle, identity_for_port(router.server_port)):
+            yield router.server_port
 
 
 def run_active(run_id, attempt, sha):

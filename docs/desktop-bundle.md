@@ -40,26 +40,28 @@ ordinary filesystem deletion and does not guarantee secure physical erasure.
 
 ## Full desktop and iOS test matrix
 
-The tag suffix binds both archives. It is the SHA-256 of the two raw
-32-byte SHA-256 digests concatenated in Linux then iOS order. A worker
-checks the pair against the tag before it claims its own archive. The
-service releases each archive independently after its last verified use.
+Each platform uses its own `desktop_flutter_test_<sha256>` tag. The suffix
+is the SHA-256 of the compressed project that the worker verifies before
+extraction. Linux can start while the iOS libraries compile. Both runs can
+share a listener because each archive path selects its own OIDC verifier,
+job inventory and receipts. Removing one path leaves the other run active.
 
-The controller reads the Flutter version, numbered desktop runners and
-Cloud manifest from the archive. The current plan contains four unit
-shards, 26 desktop runners, one PDF UI worker, 24 Cloud workers and four
-iOS simulator workers. Only the four signed simulator jobs can request the
+Discovery reads the platform and Flutter version. The Linux run also
+reads the desktop runners and Cloud manifest. It schedules four unit
+shards, 26 desktop runners, one PDF UI worker and 24 Cloud workers.
+The iOS run starts four simulator workers. Only these jobs can request the
 iOS archive. Each simulator links the matching slice of each universal
 library. Runners 1–3 use Apple Silicon. Runner 4 uses Intel for its Docker
 VM and runs the focused Cloud row-page suite in addition to local tests.
 The controller requires signed receipts, expected step results and a successful
-conclusion for every worker. A reduced or partially skipped matrix fails.
+conclusion for every worker. Each run skips the other platform before
+expanding its matrix. Missing or skipped workers on the selected platform fail the run.
 
 The 24 Cloud workers and iOS runner 4 need a second one-use download. The controller checks each
 signed job ID against the exact GitHub Actions attempt before sending
 the reviewed snapshot. Only the pinned seed layer and test environment
-template are accepted. The final Cloud receipt closes the snapshot even
-if other workers are still queued. A replacement receipt covers both files.
+template are accepted. Each run closes its copy of the snapshot after its
+last authorized receipt. A replacement receipt covers both files.
 New fixture digests, templates or suite inventory changes require review.
 The workspace import tests also require two small Notion exports. Only their
 reviewed, metadata-free Markdown and CSV archives pass extraction. The worker
@@ -69,8 +71,9 @@ Use a separate Tailscale trust for full runs. Limit it to GitHub-hosted
 push jobs in this repository, the exact workflow file and SHA,
 and refs starting with `refs/tags/desktop_flutter_test_`. Grant only
 `tag:desktop-ci` access to the download service on TCP 443. Assign
-`DESKTOP_TS_FULL_CLIENT_ID`, `DESKTOP_TS_FULL_AUDIENCE` and the private HTTPS
-`DESKTOP_BUNDLE_ORIGIN`. Smoke tags keep using `DESKTOP_TS_CLIENT_ID` and
+`DESKTOP_TS_SPLIT_CLIENT_ID`, `DESKTOP_TS_SPLIT_AUDIENCE` and the private HTTPS
+`DESKTOP_BUNDLE_ORIGIN`. Existing workflows pinned to paired delivery use
+their original `DESKTOP_TS_FULL_*` values. Smoke tags keep using `DESKTOP_TS_CLIENT_ID` and
 `DESKTOP_TS_AUDIENCE`. The workflow logs out before executing project
 code. Only the Cloud image setup steps can use the Docker Hub pull credentials.
 The package reader and dispatch token stay on the private controller.

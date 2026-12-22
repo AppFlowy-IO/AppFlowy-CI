@@ -308,21 +308,13 @@ class Client:
         archive.unlink()
         return receipt
 
-    def install(self, destination, *, cloud=None, ios=False, digests=""):
-        digest = self.digest
-        if ios or digests:
-            # Bind both platform downloads to the same immutable tag even
-            # though each VM gets just the package it needs.
-            if (not re.fullmatch("[a-f0-9]{128}", digests)
-                    or hashlib.sha256(bytes.fromhex(digests)).hexdigest() != self.digest):
-                raise ValueError("Invalid project digest pair")
-            digest = digests[64:] if ios else digests[:64]
+    def install(self, destination, *, cloud=None, ios=False):
         with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
             archive = Path(temp) / "desktop.tar.gz"
             receipt = self._download(archive, ios=ios)
             self.phase = "project verification"
             project = Path(temp) / "verified"
-            unpack(archive, project, digest, ios=ios)
+            unpack(archive, project, self.digest, ios=ios)
             archive.unlink()
             if destination.exists() or destination.is_symlink():
                 raise FileExistsError("Project already exists")
@@ -342,8 +334,7 @@ if __name__ == "__main__":
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         cloud = Path(os.environ["RUNNER_TEMP"]) / "cloud" if os.environ.get("CLOUD_TEST_SUITE") else None
         client = Client.from_env()
-        client.install(Path(sys.argv[1]), cloud=cloud, ios=os.environ.get("RUNNER_OS") == "macOS",
-                       digests=os.environ.get("PROJECT_DIGESTS", ""))
+        client.install(Path(sys.argv[1]), cloud=cloud, ios=os.environ.get("RUNNER_OS") == "macOS")
     except Exception as error:
         # Identity URLs, bearer tokens, receipts and archive paths must stay out of public logs.
         phase = client.phase if client else "client configuration"

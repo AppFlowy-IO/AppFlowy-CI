@@ -19,7 +19,6 @@ FLOW = yaml.safe_load(WORKFLOW.read_text())
 JOBS = FLOW["jobs"]
 STEPS = {s.get("name"): s for job in JOBS.values() for s in job["steps"]}
 FULL = "desktop_flutter_test_" + "a" * 64
-DIGESTS = "1" * 64 + "b" * 64
 SMOKE = "desktop_flutter_smoke_" + "b" * 64
 SYNTHETIC = "ci/desktop-synthetic"
 ORIGIN = "https://ci.example.ts.net"
@@ -53,7 +52,6 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
             self.assertEqual(STEPS[name]["env"], {"DESKTOP_BUNDLE_ORIGIN": "${{ vars.DESKTOP_BUNDLE_ORIGIN }}"})
         self.assertEqual(STEPS[DOWNLOAD]["env"], {
             "DESKTOP_BUNDLE_ORIGIN": "${{ vars.DESKTOP_BUNDLE_ORIGIN }}",
-            "PROJECT_DIGESTS": "${{ needs.discover.outputs.digests }}",
             "CLOUD_TEST_SUITE": "${{ matrix.suite == 'cloud' && matrix.index || "
                                 "matrix.suite == 'ios' && matrix.index == 4 && 'ios-4' || '' }}",
         })
@@ -64,8 +62,8 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
                          [JOIN, READY, DOWNLOAD, LEAVE, FIXTURE, "Install Flutter"])
         self.assertEqual(JOBS["discover"]["outputs"], {
             key: "${{ steps.plan.outputs." + key + " || steps.synthetic.outputs." + key + " }}"
-            for key in ("flutter", "matrix")
-        } | {"digests": "${{ steps.plan.outputs.digests }}"})
+            for key in ("flutter", "matrix", "platform")
+        })
         for job_id, job in JOBS.items():
             self.assertEqual(job["permissions"], {"contents": "read", "id-token": "write"})
             if job_id != "ios":
@@ -85,7 +83,9 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
                 github = {"repository": repo, "ref": ref, "ref_type": "tag" if tag else "branch",
                           "event": {"deleted": deleted, "repository": {"private": private}}}
                 active = active and (job_id != "ios" or ref == "refs/tags/" + FULL)
-                self.assertEqual(evaluate_expression(job["if"], {"github": github}), active)
+                platform = "ios" if job_id == "ios" else "linux"
+                context = {"github": github, "needs": {"discover": {"outputs": {"platform": platform}}}}
+                self.assertEqual(evaluate_expression(job["if"], context), active)
                 if active:
                     self.assertEqual(evaluate_expression(validate["if"], {"github": github}), tag)
                     for step in job["steps"]:
@@ -117,6 +117,24 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertEqual(STEPS["Install Flutter"]["with"]["flutter-version"], "${{ needs.discover.outputs.flutter }}")
         for cache in ("cache", "pub-cache"):
             self.assertFalse(STEPS["Install Flutter"]["with"][cache])
+
+    def test_one_platform_per_tag_and_stable_names(self):
+        github = {"repository": CI_REPO, "ref": "refs/tags/" + FULL, "ref_type": "tag",
+                  "event": {"deleted": False, "repository": {"private": False}}}
+        for platform, expected in (("linux", ["test"]), ("ios", ["ios"]), ("invalid", []), ("", [])):
+            ctx = {"github": github, "needs": {"discover": {"outputs": {"platform": platform}}}}
+            self.assertEqual([name for name in ("test", "ios")
+                              if evaluate_expression(JOBS[name]["if"], ctx)], expected)
+        for job, matrix, name in (
+            ("test", {"suite": "unit", "index": 0}, "unit 0"),
+            ("test", {"suite": "cloud", "index": "pdf_export"}, "cloud pdf_export"),
+            ("test", {"suite": "PDF", "index": "UI"}, "PDF UI"),
+            ("test", {"suite": "desktop", "index": 4}, "desktop 4"),
+            ("ios", {"suite": "ios", "index": 4}, "Mobile integration tests (runner 4)"),
+            ("test", {}, "Linux tests"),
+            ("ios", {}, "iOS tests"),
+        ):
+            self.assertEqual(evaluate_expression(JOBS[job]["name"][3:-2], {"matrix": matrix}), name)
 
     def test_ios_only_runs_full_delivery_and_only_intel_gets_cloud_access(self):
         ios = JOBS["ios"]
@@ -190,7 +208,7 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
             for key, suffix in (("oauth-client-id", "CLIENT_ID"), ("audience", "AUDIENCE")):
                 self.assertEqual(join["with"][key],
                                  "${{ vars[startsWith(github.ref_name, 'desktop_flutter_test_') && "
-                                 f"'DESKTOP_TS_FULL_{suffix}' || 'DESKTOP_TS_{suffix}'" + "] }}")
+                                 f"'DESKTOP_TS_SPLIT_{suffix}' || 'DESKTOP_TS_{suffix}'" + "] }}")
             self.assertFalse(join["with"]["use-cache"])
             self.assertEqual(join["with"]["log-mode"], "quiet")
             self.assertEqual(ready["working-directory"], ".")
@@ -425,17 +443,18 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         outputs = dict(line.split("=", 1) for line in (self.root / "outputs").read_text().splitlines())
         self.assertEqual(json.loads(outputs["matrix"]), smoke_matrix)
         self.assertEqual(outputs["flutter"], "3.44.9")
+        self.assertEqual(outputs["platform"], "linux")
         self.plan_client({"flutter": "3.4.5", "runners": []})
         self.assertEqual(self.step(PLAN, tag=SMOKE), 0)
         outputs = dict(line.split("=", 1) for line in (self.root / "outputs").read_text().splitlines())
         self.assertEqual(json.loads(outputs["matrix"]), smoke_matrix)
         self.assertEqual(outputs["flutter"], "3.4.5")
-        self.assertNotIn("digests", outputs)
-        self.plan_client({"flutter": "3.4.5", "runners": [12, 2], "cloud": SUITES, "digests": DIGESTS})
+        self.assertEqual(outputs["platform"], "linux")
+        self.plan_client({"flutter": "3.4.5", "runners": [12, 2], "cloud": SUITES, "platform": "linux"})
         self.assertEqual(self.step(PLAN), 0)
         outputs = dict(line.split("=", 1) for line in (self.root / "outputs").read_text().splitlines())
         self.assertEqual(outputs["flutter"], "3.4.5")
-        self.assertEqual(outputs["digests"], DIGESTS)
+        self.assertEqual(outputs["platform"], "linux")
         cases = json.loads(outputs["matrix"])["include"]
         self.assertEqual([(case["suite"], case["index"]) for case in cases], [
             ("unit", 0), ("unit", 1), ("unit", 2), ("unit", 3), ("desktop", 2), ("desktop", 12), ("PDF", "UI"),
@@ -456,13 +475,19 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         for tag in (SMOKE, FULL):
             for plan in invalid:
                 with self.subTest(tag=tag, plan=plan):
-                    self.plan_client(plan)
+                    self.plan_client(plan if tag == SMOKE else {**plan, "platform": "linux", "cloud": SUITES})
                     self.assertNotEqual(self.step(PLAN, tag=tag), 0)
         self.assertFalse((self.root / "outputs").exists())
 
-    def test_full_dispatch_needs_both_platform_digests_before_scheduling(self):
-        for digests in ("", DIGESTS[:64], DIGESTS[:-1], DIGESTS.upper(), DIGESTS + "\n"):
-            self.plan_client({"flutter": "3.4.5", "runners": [1], "cloud": SUITES, "digests": digests})
+    def test_ios_plan_does_not_require_or_schedule_linux_jobs(self):
+        self.plan_client({"flutter": "3.4.5", "platform": "ios"})
+        self.assertEqual(self.step(PLAN), 0)
+        outputs = dict(line.split("=", 1) for line in (self.root / "outputs").read_text().splitlines())
+        self.assertEqual(outputs, {"platform": "ios", "flutter": "3.4.5"})
+
+    def test_full_dispatch_requires_one_platform_and_a_matching_plan(self):
+        for platform in ("", "ios", "macos", "linux\nplatform=ios", None):
+            self.plan_client({"flutter": "3.4.5", "runners": [1], "cloud": SUITES, "platform": platform})
             self.assertNotEqual(self.step(PLAN), 0)
         self.assertFalse((self.root / "outputs").exists())
 
@@ -471,7 +496,7 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
                       ["sidebar", "missing_pdf", *SUITES[2:]], [None, *SUITES[1:]], [["x"], *SUITES[1:]],
                       ["bad\nname", *SUITES[1:]], ["bad;cmd", *SUITES[1:]], ["x" * 65, *SUITES[1:]]):
             with self.subTest(cloud=cloud):
-                self.plan_client({"flutter": "3.4.5", "runners": [1], "cloud": cloud, "digests": DIGESTS})
+                self.plan_client({"flutter": "3.4.5", "runners": [1], "cloud": cloud, "platform": "linux"})
                 self.assertNotEqual(self.step(PLAN), 0)
         self.assertFalse((self.root / "outputs").exists())
 

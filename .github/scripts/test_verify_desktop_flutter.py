@@ -155,12 +155,16 @@ class VerifyDesktopFlutterTest(unittest.TestCase):
                 verify.unpack(self.archive, self.destination, self.bundle(), ios=True)
             self.assertFalse(self.destination.exists())
         self.files[name] = universal
-        digests = "0" * 64 + self.bundle()
-        combined = hashlib.sha256(bytes.fromhex(digests)).hexdigest()
+        digest = self.bundle()
+        self.request.side_effect = [identity(), download(self.archive.read_bytes())]
+        with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+            verify.Client(ORIGIN, "0" * 64).install(self.destination, ios=True)
+        self.assertFalse(self.destination.exists())
+        self.request.reset_mock()
         self.request.side_effect = [identity(), download(self.archive.read_bytes()), identity(), response(status=204)]
-        verify.Client(ORIGIN, combined).install(self.destination, ios=True, digests=digests)
+        verify.Client(ORIGIN, digest).install(self.destination, ios=True)
         get, ack = [call.args[0] for call in self.request.call_args_list[1::2]]
-        self.assertEqual(get.full_url, f"{ORIGIN}/v1/{combined}/ios")
+        self.assertEqual(get.full_url, f"{ORIGIN}/v1/{digest}/ios")
         self.assertEqual(ack.get_header("X-bundle-receipt"), RECEIPT)
         self.openssl.assert_not_called()
         for name in libraries:
@@ -330,9 +334,7 @@ class VerifyDesktopFlutterTest(unittest.TestCase):
         self.assertFalse(self.destination.exists())
 
     def test_identity_and_ios_failures_report_only_safe_categories(self):
-        pair = "a" * 128
-        digest = hashlib.sha256(bytes.fromhex(pair)).hexdigest()
-        env = dict(RUNNER_OS="macOS", PROJECT_DIGESTS=pair, GITHUB_REF="refs/tags/desktop_flutter_test_" + digest)
+        env = dict(RUNNER_OS="macOS", GITHUB_REF="refs/tags/desktop_flutter_test_" + "a" * 64)
         for replies, expected in (
             ([URLError(ssl.SSLCertVerificationError(IDENTITY))], "GitHub identity request (TLS certificate)"),
             ([identity(), HTTPError(ORIGIN, 403, RECEIPT, {}, None)], "iOS download (HTTP 403)"),

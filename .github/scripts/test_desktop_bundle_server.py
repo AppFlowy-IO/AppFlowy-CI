@@ -1,4 +1,4 @@
-"""Check the single-use archive lifecycle without opening a listener or contacting GitHub."""
+"""Check archive lifecycles and loopback transfers without contacting GitHub."""
 
 from concurrent.futures import ThreadPoolExecutor
 import io
@@ -36,7 +36,7 @@ class DesktopBundleTest(unittest.TestCase):
         self.archive = Path(temp.name) / "desktop.tar.gz"
         self.now = 0
 
-    def bundle(self, runners=(), *, cloud=None, fixture=None, template=None, ios=None):
+    def bundle(self, runners=(), *, cloud=None, fixture=None, template=None):
         with tarfile.open(self.archive, "w:gz") as tar:
             files = [(".fvmrc", b'{"flutter":"3.44.9"}')]
             if cloud is not None:
@@ -57,7 +57,7 @@ class DesktopBundleTest(unittest.TestCase):
         stream = self.enterContext(server.consume(self.archive))
         self.assertFalse(self.archive.exists())
         self.assertEqual(os.fstat(stream.fileno()).st_nlink, 0)
-        return server.Bundle(stream, smoke=not runners, fixture=fixture, template=template, ios=ios, clock=lambda: self.now)
+        return server.Bundle(stream, smoke=not runners, fixture=fixture, template=template, clock=lambda: self.now)
 
     def denied(self, status, action, *args):
         with self.assertRaises(server.Denied) as error:
@@ -106,7 +106,7 @@ class DesktopBundleTest(unittest.TestCase):
 
         self.denied(403, bundle.claim, signed(1, "before-plan"))
         plan = bundle.discover(signed(99, "plan"))
-        self.assertEqual(plan, {"flutter": "3.44.9", "runners": list(range(1, 27))})
+        self.assertEqual(plan, {"flutter": "3.44.9", "runners": list(range(1, 27)), "platform": "linux"})
         self.assertEqual(bundle.expected, 31)
         self.assertEqual(bundle.deadline, 90 * 60)
         self.denied(403, bundle.claim, signed(99, "download"))
@@ -134,7 +134,7 @@ class DesktopBundleTest(unittest.TestCase):
         self.assertEqual(bundle.reason, "verified")
         self.denied(410, bundle.claim, job)
 
-    def cloud_bundle(self, ios=None):
+    def cloud_bundle(self, *, ios=False):
         self.suites = ["pdf_export", *(f"case_{n}" for n in range(23))]
         seed = self.archive.with_name("fixture.tar")
         with tarfile.open(seed, "w") as tar:
@@ -149,7 +149,10 @@ class DesktopBundleTest(unittest.TestCase):
         self.enterContext(patch.object(runtime, "TEMPLATE", hashlib.sha256(template).hexdigest()))
         fixture = self.enterContext(server.consume(seed))
         self.assertFalse(seed.exists())
-        return self.bundle(range(1, 27), cloud=self.suites, fixture=fixture, template=template, ios=ios)
+        if ios:
+            return server.Bundle(self.simulator_archive(), smoke=False, fixture=fixture, template=template,
+                                 platform="ios", cloud_suites=self.suites, clock=lambda: self.now)
+        return self.bundle(range(1, 27), cloud=self.suites, fixture=fixture, template=template)
 
     def test_cloud_rejects_substitutions_and_partial_inventories(self):
         bundle = self.cloud_bundle()
@@ -236,52 +239,127 @@ class DesktopBundleTest(unittest.TestCase):
         return self.enterContext(server.consume(path))
 
     @patch.dict(os.environ, GITHUB_REF="refs/heads/ci/desktop-synthetic", no_proxy="127.0.0.1")
-    def test_all_59_jobs_verify_disjoint_archives_and_only_runner_four_gets_an_extra_snapshot(self):
-        bundle = self.cloud_bundle(self.simulator_archive())
-        self.assertEqual(bundle.expected, 59)
-        ios = {str(i): i for i in range(1, 5)}
-        allowed = {"4": "ios-4", **dict(zip(map(str, range(5, 29)), self.suites, strict=True))}
-        bundle.authorize_cloud = lambda job: allowed.get(job, "not-a-suite")
-        bundle.authorize_ios = lambda job: ios.get(job, 0)
-        with server.serving(bundle, 0, lambda port: lambda token: token) as port:
-            def worker(index):
-                client = verify.Client(f"http://127.0.0.1:{port}", bundle.digest)
-                client._identity = lambda deadline: str(index)
-                return client
+    def test_linux_starts_first_and_all_59_workers_verify_only_their_own_platform(self):
+        linux = self.cloud_bundle()
+        self.assertEqual(linux.digest, hashlib.sha256(self.raw).hexdigest())
+        allowed = dict(zip(map(str, range(5, 29)), self.suites, strict=True))
+        linux.authorize_cloud = lambda job: allowed[job]
 
-            pair = worker(60).plan()["digests"]
-            self.assertEqual(hashlib.sha256(bytes.fromhex(pair)).hexdigest(), bundle.digest)
-            self.assertEqual(pair[:64], hashlib.sha256(self.raw).hexdigest())
+        def identity(platform):
+            def check(token):
+                prefix, job = token.split(":")
+                if prefix != platform:
+                    raise ValueError("wrong audience")
+                return job
+            return check
+
+        def worker(bundle, index, *, token_platform=None):
+            client = verify.Client(f"http://127.0.0.1:{router.server_port}", bundle.digest)
+            client._identity = lambda deadline: f"{token_platform or bundle.platform}:{index}"
+            return client
+
+        def install(index):
+            mobile = index <= 4
+            bundle = ios if mobile else linux
+            directory = self.archive.parent / str(index)
+            directory.mkdir()
+            app = directory / "app"
+            cloud = directory / "cloud"
+            fixture = index == 4 or str(index) in allowed
+            worker(bundle, index).install(app, cloud=cloud if fixture else None, ios=mobile)
+            self.assertEqual((cloud / "deploy.env").exists(), fixture)
+            self.assertEqual((app / verify.FFI).exists(), not mobile)
+            for name in verify.IOS_LIBRARIES:
+                self.assertEqual((app / name).exists(), mobile)
+
+        with server.serving_platforms(0) as router, router.register(linux, identity("linux")), \
+                patch.object(verify.subprocess, "run"), ThreadPoolExecutor(max_workers=6) as pool:
+            self.assertEqual(worker(linux, 60).plan()["platform"], "linux")
+            install(5)
+            self.assertEqual(linux.verified, {"5"})
+            ios = self.cloud_bundle(ios=True)
+            self.assertEqual(ios.expected, 4)
+            # The iOS discovery request can race its registration. The Linux
+            # verifier must never process that request.
+            with self.assertRaises(HTTPError) as pending:
+                worker(ios, 61)._request("plan")
+            self.assertEqual(pending.exception.code, 503)
+            pending.exception.close()
+            ios.authorize_cloud = lambda job: "ios-4"
+            ios.authorize_ios = lambda job: int(job)
+            with router.register(ios, identity("ios")):
+                self.assertEqual(worker(ios, 61).plan(), {"flutter": "3.44.9", "platform": "ios"})
+                for bundle, index, route, platform in (
+                    (linux, 6, "ios", "linux"), (ios, 1, "bundle", "ios"),
+                    (ios, 1, "ios", "linux"), (linux, 6, "bundle", "ios"),
+                    (ios, 5, "ios", "ios"),
+                ):
+                    with self.subTest(platform=platform, route=route), self.assertRaises(HTTPError) as error:
+                        worker(bundle, index, token_platform=platform)._request(route)
+                    self.assertEqual(error.exception.code, 403)
+                    error.exception.close()
+                self.assertFalse(ios.claims)
+                self.assertEqual(set(linux.claims), {"5"})
+                list(pool.map(install, [1, 6, 2, 7, 4, 3]))
+                self.assertEqual(ios.reason, "verified")
+                self.assertTrue(ios.fixture.closed)
+                self.assertTrue(ios.stream.closed)
+                self.assertEqual(ios.ios_claims, {str(i): i for i in range(1, 5)})
+                self.assertEqual(ios.cloud_verified, {"4": "ios-4"})
+            self.assertFalse(linux.stream.closed)
+            self.assertFalse(linux.fixture.closed)
+            list(pool.map(install, range(8, 60)))
+            self.assertEqual(linux.reason, "verified")
+            self.assertTrue(linux.fixture.closed)
+            self.assertTrue(linux.stream.closed)
+            self.assertEqual(linux.cloud_verified, allowed)
+            self.assertEqual(len(linux.verified), 55)
+
+    def test_ios_cannot_lend_a_cloud_claim_to_another_simulator(self):
+        ios = self.cloud_bundle(ios=True)
+        self.addCleanup(ios.close, "stopped")
+        ios.authorize_ios = lambda job: 1
+        ios.authorize_cloud = lambda job: "ios-4"
+        ios.discover("5")
+        receipt = ios.claim("1", ios=True)
+        ios.send("1", io.BytesIO())
+        self.denied(403, ios.claim_fixture, "1", receipt)
+        with self.assertRaises(server.Denied):
+            ios.claim("2", ios=True)
+        self.assertFalse(ios.cloud_claims)
+
+    def test_mismatched_platform_and_incomplete_ios_plans_cannot_be_served(self):
+        ios = self.simulator_archive()
+        with self.assertRaisesRegex(ValueError, "target platform"):
+            server.Bundle(ios, smoke=False, platform="linux")
+        for invalid in ("unknown", "ios"):
             with self.assertRaises(ValueError):
-                worker(1).install(self.archive.parent / "wrong", ios=True, digests=pair[64:] + pair[:64])
-            with self.assertRaises(HTTPError):
-                worker(5).install(self.archive.parent / "wrong", ios=True, digests=pair)
-            self.assertFalse(bundle.claims)
+                server.Bundle(ios, smoke=False, platform=invalid)
+        bundle = self.cloud_bundle()
+        self.addCleanup(bundle.close, "stopped")
+        with self.assertRaisesRegex(ValueError, "target platform"):
+            server.Bundle(bundle.stream, smoke=False, platform="ios", cloud_suites=self.suites,
+                          fixture=bundle.fixture, template=bundle.template)
 
-            def install(index):
-                directory = self.archive.parent / str(index)
-                directory.mkdir()
-                app = directory / "app"
-                cloud = directory / "cloud"
-                worker(index).install(app, cloud=cloud if str(index) in allowed else None,
-                                      ios=index <= 4, digests=pair)
-                self.assertEqual((cloud / "deploy.env").exists(), str(index) in allowed)
-                self.assertEqual((app / verify.FFI).exists(), index > 4)
-                for name in verify.IOS_LIBRARIES:
-                    self.assertEqual((app / name).exists(), index <= 4)
-
-            with patch.object(verify.subprocess, "run"), ThreadPoolExecutor(max_workers=6) as pool:
-                list(pool.map(install, range(1, 5)))
-                self.assertTrue(bundle.ios.closed)
-                self.assertFalse(bundle.stream.closed)
-                self.assertFalse(bundle.fixture.closed)
-                list(pool.map(install, range(5, 60)))
-            self.assertTrue(bundle.fixture.closed)
-            self.assertTrue(bundle.stream.closed)
-            self.assertEqual(bundle.reason, "verified")
-            self.assertEqual(bundle.ios_claims, ios)
-            self.assertEqual(bundle.cloud_verified, allowed)
-            self.assertEqual(len(bundle.verified), 59)
+    def test_router_rejects_duplicate_paths_and_cancels_platforms_independently(self):
+        linux, ios = self.cloud_bundle(), self.cloud_bundle(ios=True)
+        with server.serving_platforms(0) as router, router.register(linux, str):
+            with self.assertRaises(ValueError):
+                with router.register(linux, str):
+                    self.fail("Duplicate registration")
+            self.assertEqual(router.lookup(linux.path), (linux, str))
+            with self.assertRaisesRegex(RuntimeError, "cancel"):
+                with router.register(ios, str):
+                    self.assertEqual(router.lookup(ios.path), (ios, str))
+                    raise RuntimeError("cancel")
+            self.assertIsNone(router.lookup(ios.path))
+            self.assertTrue(ios.stream.closed)
+            self.assertTrue(ios.fixture.closed)
+            self.assertFalse(linux.stream.closed)
+            self.assertFalse(linux.fixture.closed)
+        self.assertIsNone(router.lookup(linux.path))
+        self.assertTrue(linux.stream.closed)
+        self.assertTrue(linux.fixture.closed)
 
     def test_simultaneous_claims_have_one_winner(self):
         bundle = self.bundle()

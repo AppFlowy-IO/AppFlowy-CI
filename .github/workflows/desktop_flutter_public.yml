@@ -17,7 +17,7 @@ env:
 
 jobs:
   discover:
-    if: &public_project >-
+    if: >-
       github.repository == 'AppFlowy-IO/AppFlowy-CI' && !github.event.repository.private &&
       github.event.deleted == false &&
       (github.ref_type == 'tag' || github.ref == 'refs/heads/ci/desktop-synthetic')
@@ -27,7 +27,7 @@ jobs:
       contents: read
       id-token: write
     outputs:
-      digests: ${{ steps.plan.outputs.digests }}
+      platform: ${{ steps.plan.outputs.platform || steps.synthetic.outputs.platform }}
       matrix: ${{ steps.plan.outputs.matrix || steps.synthetic.outputs.matrix }}
       flutter: ${{ steps.plan.outputs.flutter || steps.synthetic.outputs.flutter }}
     steps:
@@ -62,8 +62,8 @@ jobs:
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
         with:
           # Keep the smoke credential on its own pinned workflow and tag.
-          oauth-client-id: ${{ vars[startsWith(github.ref_name, 'desktop_flutter_test_') && 'DESKTOP_TS_FULL_CLIENT_ID' || 'DESKTOP_TS_CLIENT_ID'] }}
-          audience: ${{ vars[startsWith(github.ref_name, 'desktop_flutter_test_') && 'DESKTOP_TS_FULL_AUDIENCE' || 'DESKTOP_TS_AUDIENCE'] }}
+          oauth-client-id: ${{ vars[startsWith(github.ref_name, 'desktop_flutter_test_') && 'DESKTOP_TS_SPLIT_CLIENT_ID' || 'DESKTOP_TS_CLIENT_ID'] }}
+          audience: ${{ vars[startsWith(github.ref_name, 'desktop_flutter_test_') && 'DESKTOP_TS_SPLIT_AUDIENCE' || 'DESKTOP_TS_AUDIENCE'] }}
           tags: tag:desktop-ci
           args: --shields-up
           use-cache: false
@@ -97,6 +97,7 @@ jobs:
         id: synthetic
         if: github.ref == 'refs/heads/ci/desktop-synthetic'
         run: |
+          echo 'platform=linux' >> "$GITHUB_OUTPUT"
           echo 'flutter=3.44.9' >> "$GITHUB_OUTPUT"
           echo 'matrix={"include":[{"suite":"unit","index":1}]}' >> "$GITHUB_OUTPUT"
 
@@ -112,19 +113,28 @@ jobs:
           try:
               client = runpy.run_path(".github/scripts/verify_desktop_flutter.py")["Client"]
               plan = client.from_env().plan()
-              version, runners = plan["flutter"], plan["runners"]
+              version = plan["flutter"]
           except Exception:
               raise SystemExit("Could not retrieve the authorized test plan") from None
           if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
               raise SystemExit("Expected a pinned Flutter version")
-          if (not isinstance(runners, list) or len(runners) > 200 or
-                  any(type(i) is not int or i <= 0 for i in runners) or len(set(runners)) != len(runners)):
-              raise SystemExit("Invalid desktop runner list")
-          if os.environ["GITHUB_REF_NAME"].startswith("desktop_flutter_smoke_"):
+          smoke = os.environ["GITHUB_REF_NAME"].startswith("desktop_flutter_smoke_")
+          platform = "linux" if smoke else plan.get("platform")
+          if platform not in ("linux", "ios"):
+              raise SystemExit("Expected one test platform")
+          if platform == "linux":
+              runners = plan.get("runners")
+              if (not isinstance(runners, list) or len(runners) > 200 or
+                      any(type(i) is not int or i <= 0 for i in runners) or len(set(runners)) != len(runners)):
+                  raise SystemExit("Invalid desktop runner list")
+          if smoke:
               tests = [{"suite": "unit", "index": 1}]
+          elif platform == "ios":
+              if set(plan) != {"flutter", "platform"}:
+                  raise SystemExit("Unexpected iOS test plan")
+              # The four iOS runners use a fixed matrix.
+              tests = []
           else:
-              if not re.fullmatch("[0-9a-f]{128}", plan.get("digests", "")):
-                  raise SystemExit("Missing Linux and iOS archive digests")
               if not runners:
                   raise SystemExit("No desktop test runners found")
               # The controller authorizes one fixture per reviewed Cloud suite.
@@ -138,10 +148,10 @@ jobs:
               tests.append({"suite": "PDF", "index": "UI"})
               tests.extend({"suite": "cloud", "index": name} for name in cloud)
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              if os.environ["GITHUB_REF_NAME"].startswith("desktop_flutter_test_"):
-                  print("digests=" + plan["digests"], file=output)
+              print("platform=" + platform, file=output)
               print("flutter=" + version, file=output)
-              print("matrix=" + json.dumps({"include": tests}), file=output)
+              if tests:
+                  print("matrix=" + json.dumps({"include": tests}), file=output)
           PY
 
       # Fail closed on logout errors. The action's post-job cleanup would leave
@@ -161,9 +171,12 @@ jobs:
           exit "$status"
 
   test:
-    name: ${{ matrix.suite }} ${{ matrix.index }}
+    name: ${{ matrix.suite && format('{0} {1}', matrix.suite, matrix.index) || 'Linux tests' }}
     needs: discover
-    if: *public_project
+    if: >-
+      github.repository == 'AppFlowy-IO/AppFlowy-CI' && !github.event.repository.private &&
+      github.event.deleted == false && needs.discover.outputs.platform == 'linux' &&
+      (github.ref_type == 'tag' || github.ref == 'refs/heads/ci/desktop-synthetic')
     permissions: *bundle_permissions
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.suite == 'cloud' && 90 || 70 }}
@@ -194,7 +207,6 @@ jobs:
         shell: bash
         env:
           DESKTOP_BUNDLE_ORIGIN: ${{ vars.DESKTOP_BUNDLE_ORIGIN }}
-          PROJECT_DIGESTS: ${{ needs.discover.outputs.digests }}
           CLOUD_TEST_SUITE: ${{ matrix.suite == 'cloud' && matrix.index || matrix.suite == 'ios' && matrix.index == 4 && 'ios-4' || '' }}
         run: python3 -I -B .github/scripts/verify_desktop_flutter.py desktop
 
@@ -420,11 +432,12 @@ jobs:
           fi
 
   ios:
-    name: Mobile integration tests (runner ${{ matrix.index }})
+    name: ${{ matrix.index && format('Mobile integration tests (runner {0})', matrix.index) || 'iOS tests' }}
     needs: discover
     if: >-
       github.repository == 'AppFlowy-IO/AppFlowy-CI' && !github.event.repository.private &&
-      github.event.deleted == false && startsWith(github.ref, 'refs/tags/desktop_flutter_test_')
+      github.event.deleted == false && needs.discover.outputs.platform == 'ios' &&
+      startsWith(github.ref, 'refs/tags/desktop_flutter_test_')
     permissions: *bundle_permissions
     runs-on: ${{ matrix.index == 4 && 'macos-15-intel' || 'macos-latest' }}
     timeout-minutes: ${{ matrix.index == 4 && 210 || 120 }}
