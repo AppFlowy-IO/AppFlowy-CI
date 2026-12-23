@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import stat
 import sys
 import tarfile
@@ -31,9 +32,8 @@ SMOKE_TTL = 30 * 60
 FULL_TTL = 90 * 60
 # All workers of a matrix ask at once. With 55 downloads at a time, the line carried
 # a third less than with fewer, and some connections got almost nothing for minutes.
-DOWNLOADS = 16
-# Workers behind a slow relay must not hold up the others for longer than this.
-PACE_SECONDS = 10
+# This leaves room for about ten slow workers behind a relay next to ten fast ones.
+DOWNLOADS = 20
 # A worker without a turn has to ask again. This does not consume its claim.
 TURN_SECONDS = 60
 # A worker notices a silent connection itself. This side only sees that 260 to 590 KB
@@ -145,7 +145,6 @@ class Bundle:
         self.lock = threading.RLock()
         self.counted = threading.Condition(self.lock)
         self.transfers = Counter()
-        self.started = 0
         self.claims = {}
         self.unread = {}
         self.unsent = {}
@@ -206,13 +205,12 @@ class Bundle:
         end = time.monotonic() + TURN_SECONDS
         while True:
             self._require_active()
-            now = time.monotonic()
-            if len(self.transfers) < DOWNLOADS or now - self.started >= PACE_SECONDS:
-                self.started = now
+            if len(self.transfers) < DOWNLOADS:
                 return
-            if now >= end:
+            left = end - time.monotonic()
+            if left <= 0:
                 raise Denied(429)
-            self.counted.wait(min(1, end - now))
+            self.counted.wait(min(1, left))
 
     def leave(self, job):
         """Count a finished or broken transfer. A job without any makes room for the next one."""
@@ -220,6 +218,7 @@ class Bundle:
             self.transfers[job] -= 1
             if not self.transfers[job]:
                 del self.transfers[job]
+                self.counted.notify_all()
 
     def _open(self, job):
         """The answer to a claim is part 0. The receipt opens each other part once."""
@@ -342,6 +341,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.reply(200, end - start, receipt)
             bundle.send(job, self.wfile, index)
+            # A slow worker has received only a part by now. On a closed connection, the system
+            # repeats lost packets for 100 seconds only. Wait until the other side has everything.
+            self.connection.shutdown(socket.SHUT_WR)
+            self.connection.recv(1)
         except (Denied, OSError):
             self.close_connection = True
         finally:
