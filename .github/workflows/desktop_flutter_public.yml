@@ -262,7 +262,7 @@ jobs:
             libwayland-cursor0 libwayland-client0 libwayland-egl1 unzip liblzma-dev
             libmpv-dev mpv libasound2-dev libunwind-dev libgstreamer1.0-dev
             libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
-            xvfb xauth network-manager meson
+            xvfb xauth dbus-daemon network-manager meson
           )
           if [[ "$NEEDS_CLOUD" == true ]]; then
             packages+=(postgresql-client)
@@ -403,15 +403,10 @@ jobs:
         if: matrix.suite == 'desktop'
         timeout-minutes: 45
         run: |
-          python3 -I -B "$GITHUB_WORKSPACE/.github/scripts/desktop_public_results.py" "$RUNNER_TEMP/desktop-events.jsonl" $$ &
+          python3 -I -B "$GITHUB_WORKSPACE/.github/scripts/desktop_public_results.py" "$RUNNER_TEMP/"desktop-events-{1,2}.jsonl $$ &
           exec >"$RUNNER_TEMP/desktop.log" 2>&1
           unset GITHUB_ENV
-          dart run pdfrx:remove_wasm_modules
-          trap 'dart run pdfrx:remove_wasm_modules --revert' EXIT
-          xvfb-run -a -s "-screen 0 1280x1024x24" \
-            bash "$GITHUB_WORKSPACE/.github/scripts/desktop_public_display.sh" \
-            flutter test "integration_test/desktop_runner_$TEST_INDEX.dart" -d linux --no-pub \
-              --file-reporter=json:"$RUNNER_TEMP/desktop-events.jsonl"
+          bash "$GITHUB_WORKSPACE/.github/scripts/desktop_public_halves.sh"
 
       - name: Summarize failed tests without publishing test output
         if: >-
@@ -438,9 +433,11 @@ jobs:
         run: |
           manifest="$RUNNER_TEMP/linux-media-runtime/manifest.json"
           if [[ -f "$manifest" ]]; then
-            cd build/linux/x64/debug/bundle/lib
-            test libmpv.so.2 -ef libmpv.so
-            test "$(sha256sum libmpv.so.2 | cut -d ' ' -f1)" = "$(jq -er .library_sha256 "$manifest")"
+            for app in . ../../frontend-2/appflowy_flutter; do
+              library="$app/build/linux/x64/debug/bundle/lib/libmpv.so"
+              test "$library.2" -ef "$library"
+              test "$(sha256sum "$library.2" | cut -d ' ' -f1)" = "$(jq -er .library_sha256 "$manifest")"
+            done
           fi
 
   ios:

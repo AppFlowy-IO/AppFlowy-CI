@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -322,7 +323,8 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
             if name in tests:
                 # Only the list of results starts before a step hides its output.
                 results, run = run.split("\n", 1)
-                self.assertTrue(results.startswith(RESULTS) and results.endswith('events.jsonl" $$ &'))
+                self.assertTrue(results.startswith(RESULTS))
+                self.assertRegex(results, r'events(\.jsonl"|-\{1,2\}\.jsonl) \$\$ &$')
             self.assertTrue(run.startswith('exec >"$RUNNER_TEMP/'))
         for step in JOBS["test"]["steps"]:
             if step.get("shell") == "bash":
@@ -396,7 +398,8 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.app = self.root / "desktop/frontend/appflowy_flutter"
         self.app.mkdir(parents=True)
         self.stub("flutter", 'printf "%s\\\\0" "$@" > "$RUNNER_TEMP/args"; echo diagnostic; exit "$RESULT"')
-        self.stub("xvfb-run", 'shift 3; exec "$@"')
+        self.stub("xvfb-run", 'while [[ $1 == -* ]]; do [[ $1 == -a ]] || shift; shift; done; exec "$@"')
+        self.stub("dbus-run-session", '[[ $1 == -- ]] && shift && BUS=$$ exec "$@"')
         self.stub("dart", "exit 0")
 
     def stub(self, name, script):
@@ -536,8 +539,49 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertEqual((self.app / ".sandbox/libdart_ffi.so").read_bytes(), b"fixture")
         (self.app / "packages/appflowy_calendar").mkdir(parents=True)
         self.assertEqual(self.step("Run calendar package tests", result=19), 19)
-        self.assertEqual(self.step("Run the desktop integration tests", 12, 23), 23)
-        self.assertIn("integration_test/desktop_runner_12.dart", (self.root / "args").read_text().split("\0"))
+
+    def test_desktop_tests_run_in_two_apps_at_a_time(self):
+        contract = "rust-lib/integration-test/pdf_export_contract.json"
+        (self.app.parent / contract).parent.mkdir(parents=True)
+        (self.app.parent / contract).touch()
+        self.stub("flutter", """
+            for argument in "$@"; do
+              if [[ $argument == --shard-index=* ]]; then half=$((${argument#*=} + 1)); fi
+            done
+            printf '%s\\n' "$PWD" "$BUS" "$TMPDIR" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$@" > "$RUNNER_TEMP/half-$half"
+            # Neither half can pass before the other one has started.
+            for _ in {1..80}; do [[ -e $RUNNER_TEMP/half-$((3 - half)) ]] && break; sleep 0.1; done
+            [[ -e $RUNNER_TEMP/half-$((3 - half)) ]] || exit 99
+            echo diagnostic
+            sleep "0.$half"
+            echo "half $half ended" >> "$RUNNER_TEMP/calls"
+            [[ $half != "$(cat "$RUNNER_TEMP/broken")" ]] || exit "$RESULT"
+        """)
+        self.stub("dart", 'echo "$*" >> "$RUNNER_TEMP/calls"')
+        other = self.root / "desktop/frontend-2/appflowy_flutter"
+        for broken in (0, 1, 2):
+            with self.subTest(broken=broken):
+                (self.root / "broken").write_text(str(broken))
+                self.assertEqual(self.step(DESKTOP, 12, 23), 23 if broken else 0)
+                halves = [(self.root / f"half-{half}").read_text().splitlines() for half in (1, 2)]
+                for half, (folder, app, lines) in enumerate(zip((self.app, other), ("1", "2"), halves), 1):
+                    self.assertEqual(Path(lines[0]), folder.resolve())
+                    self.assertTrue((folder.parent / contract).is_file())
+                    self.assertTrue(all(Path(path).is_dir() and f"desktop-app-{app}/" in path for path in lines[2:5]))
+                    self.assertEqual(lines[5:], [
+                        "test", "integration_test/desktop_runner_12.dart", "-d", "linux", "--no-pub",
+                        "--total-shards=2", f"--shard-index={half - 1}",
+                        f"--file-reporter=json:{self.root}/desktop-events-{half}.jsonl"])
+                # The app allows one instance per session bus.
+                self.assertNotEqual(halves[0][1], halves[1][1])
+                # Both apps use the package that this changes, so restore it after the last one.
+                self.assertEqual((self.root / "calls").read_text().splitlines(), [
+                    "run pdfrx:remove_wasm_modules", "half 1 ended", "half 2 ended",
+                    "run pdfrx:remove_wasm_modules --revert"])
+                (self.root / "calls").unlink()
+                shutil.rmtree(other.parent)
+                for half in (1, 2):
+                    (self.root / f"half-{half}").unlink()
 
     def test_each_test_step_lists_the_results_of_its_own_report(self):
         (self.app / "packages/appflowy_calendar").mkdir(parents=True)
@@ -562,14 +606,16 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         for number, name in enumerate((CALENDAR, UNIT, PDF, DESKTOP)):
             with self.subTest(step=name):
                 events = [{"type": "suite", "suite": {"id": 0, "path": "integration_test/runner.dart"}},
-                          {"type": "testStart", "test": {"id": 1, "name": f"test {number}", "suiteID": 0}},
+                          {"type": "testStart", "test": {"id": 1, "name": f"test {number}", "suiteID": 0}, "time": 0},
                           {"type": "print", "testID": 1, "message": "diagnostic"},
                           {"type": "testDone", "testID": 1, "result": "failure", "hidden": False, "skipped": False},
                           {"type": "done", "success": False}]
                 (self.root / "events").write_text("".join(json.dumps(event) + "\n" for event in events))
                 # The sixth unit test file belongs to shard 1.
                 self.assertNotEqual(self.step(name, index=1), 0)
-                self.assertEqual(self.output, f"❌ test {number} (failed)\n\n❌ Tests: 1 failed\n❌ test {number}\n")
+                count = 2 if name == DESKTOP else 1
+                self.assertEqual(self.output, f"❌ test {number} (failed)\n" * count +
+                                 f"\n❌ Tests: {count} failed\n" + f"❌ test {number}\n" * count)
 
     def test_window_manager_is_scoped_to_settings_and_preserves_flutter_exit_status(self):
         install = STEPS["Install Linux dependencies"]["run"]
@@ -605,7 +651,6 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         return result.stdout.strip()
 
     def test_desktop_failure_summary_does_not_publish_names_or_error_text(self):
-        self.assertIn("--file-reporter=json:", STEPS["Run the desktop integration tests"]["run"])
         events = [
             {"type": "testStart", "test": {"id": 2, "name": "loading /private/path"}},
             {"type": "testStart", "test": {"id": 6, "name": "private group (setUpAll)"}},
@@ -618,12 +663,21 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
             {"type": "testDone", "testID": 9, "result": "success"},
             {"type": "done", "success": None},
         ]
-        (self.root / "desktop-events.jsonl").write_text(
+        (self.root / "desktop-events-1.jsonl").write_text(
             "".join(json.dumps(e) + "\n" for e in events) + '{"private":')
-        (self.root / "desktop.log").write_text("Lost connection to device /private/path\n::error::private")
-        self.assertEqual(self.summary("desktop"), "Desktop cases enumerated=3, last case with app phase=1, "
-                         "failed ordinals=1, first failed case=1, failed=1, report=interrupted, "
+        (self.root / "desktop-1.log").write_text("Lost connection to device /private/path\n::error::private")
+        self.assertEqual(self.summary("desktop"), "Desktop cases enumerated=3, last case with app phase=1,0, "
+                         "failed ordinals=1, first failed case=1, failed=1, report=missing, "
                          "categories=device disconnected")
+        # The second app's report uses the same IDs. Its first test is number 4 of this runner.
+        events[4:5] = [{"type": "error", "testID": 7, "error": "private"},
+                       {"type": "testDone", "testID": 7, "result": "failure"}]
+        events[-1]["success"] = False
+        (self.root / "desktop-events-2.jsonl").write_text("\n".join(map(json.dumps, events)))
+        (self.root / "desktop-2.log").write_text("Expected: private")
+        self.assertEqual(self.summary("desktop"), "Desktop cases enumerated=6, last case with app phase=1,4, "
+                         "failed ordinals=1,4, first failed case=1, failed=2, report=interrupted, "
+                         "categories=assertion, device disconnected")
 
     def test_unit_failure_summary_uses_shard_file_positions_and_case_numbers(self):
         files = ["test/private_one.dart", "test/::warning::two.dart"]
@@ -664,7 +718,7 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertEqual(log["if"], "matrix.suite == 'cloud' || matrix.suite == 'desktop'")
         names = list(STEPS)
         self.assertLess(names.index("Let the kernel log crashes"), min(names.index(DESKTOP), names.index(CLOUD)))
-        (self.root / "desktop-events.jsonl").touch()
+        (self.root / "desktop-events-1.jsonl").touch()
         (self.root / "kernel").write_text("""\
 [    1.000000] systemd[1]: Started a service.
 [  486.035815] tokio-runtime-w[680911]: segfault at 8 ip 000079d22c982ac1 sp 00007ffe36d00898 error 6 in \
@@ -704,12 +758,13 @@ libc.so.6[185f3b,7f0c1a228000+195000] likely on CPU 1 (core 0, socket 0)
         manifest = self.root / "linux-media-runtime/manifest.json"
         manifest.parent.mkdir()
         manifest.write_text(json.dumps({"library_sha256": hashlib.sha256(b"fixture").hexdigest()}))
-        library = self.app / "build/linux/x64/debug/bundle/lib/libmpv.so.2"
-        library.parent.mkdir(parents=True)
-        library.write_bytes(b"fixture")
         gate = "Verify bundled media runtime"
-        self.assertNotEqual(self.step(gate), 0)
-        library.with_name("libmpv.so").symlink_to(library.name)
+        for app in (self.app, self.root / "desktop/frontend-2/appflowy_flutter"):
+            library = app / "build/linux/x64/debug/bundle/lib/libmpv.so.2"
+            library.parent.mkdir(parents=True)
+            library.write_bytes(b"fixture")
+            self.assertNotEqual(self.step(gate), 0)
+            library.with_name("libmpv.so").symlink_to(library.name)
         self.assertEqual(self.step(gate), 0)
         library.write_bytes(b"changed")
         self.assertNotEqual(self.step(gate), 0)

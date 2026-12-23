@@ -90,14 +90,18 @@ The package reader and dispatch token stay on the private controller.
 ## Test results in the public log
 
 Every step that runs tests prints the name and result of each test
-[while it runs](../.github/scripts/desktop_public_results.py). In the unit
-shards the name follows the test's file. At the end the step repeats the
-tests that failed.
+[while it runs](../.github/scripts/desktop_public_results.py), and how long a
+passed test took. In the unit shards the name follows the test's file. At the
+end the step repeats the tests that failed.
+
+The desktop runners test [two apps at a time](../.github/scripts/desktop_public_halves.sh):
+one runs the first half of the runner's tests, the other one runs the rest.
+Both print their results to the same list.
 
 | Sign | Result |
 | --- | --- |
 | ✅ | Passed. The line says so if this took more than one try. |
-| ❌ | Failed. `loading` and a file means that the file did not compile or start. After `the app ended`, no later test of the job could run. They are only counted. |
+| ❌ | Failed. `loading` and a file means that the file did not compile or start. After `the app ended`, no later test of that app could run. They are only counted. |
 | ⏳ | Still running when the step stopped, for example at its time limit. |
 | ⏭️ | Skipped |
 

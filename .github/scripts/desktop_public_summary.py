@@ -44,13 +44,31 @@ def unit_files(root):
     return files
 
 
+def records(events):
+    """Yield the records of a report. A process exit can leave a partial final one."""
+    if not events.is_file():
+        return
+    with events.open("rb") as stream:
+        for line in stream:
+            try:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(event, dict):
+                yield event
+
+
 def summarize(root, suite):
     label = {"desktop": "Desktop", "unit": "Unit", "cloud": "Cloud"}[suite]
     if suite == "cloud":
         results = root / "desktop-cloud/results"
-        events, log = results / "test-events.jsonl", results / "test.log"
+        reports, logs = [results / "test-events.jsonl"], [results / "test.log"]
+    elif suite == "desktop":
+        # Two apps share the tests of a runner. The second one continues the numbers of the first.
+        reports = [root / f"desktop-events-{half}.jsonl" for half in (1, 2)]
+        logs = [root / f"desktop-{half}.log" for half in (1, 2)]
     else:
-        events, log = root / f"{suite}-events.jsonl", root / f"{suite}.log"
+        reports, logs = [root / "unit-events.jsonl"], [root / "unit.log"]
 
     files = unit_files(root) if suite == "unit" else {}
     suites = {}
@@ -58,54 +76,46 @@ def summarize(root, suite):
     counts = Counter()
     cases = {}
     failed_tests = set()
-    last_active = 0
-    outcome = "missing"
-    if events.is_file():
-        with events.open("rb") as stream:
-            for line in stream:
-                try:
-                    event = json.loads(line)
-                except (ValueError, RecursionError):
-                    # A process exit can leave a partial final record.
+    last_active = [0] * len(reports)
+    outcomes = ["missing"] * len(reports)
+    for half, report in enumerate(reports):
+        for event in records(report):
+            kind = event.get("type")
+            if kind == "suite" and files:
+                entry = event.get("suite", {})
+                if isinstance(entry, dict) and type(entry.get("id")) is int:
+                    suites[entry["id"]] = files.get(entry.get("path"))
+            elif kind == "testStart":
+                test = event.get("test", {})
+                if not isinstance(test, dict) or type(test.get("id")) is not int:
                     continue
-                if not isinstance(event, dict):
-                    continue
-                kind = event.get("type")
-                if kind == "suite" and files:
-                    entry = event.get("suite", {})
-                    if isinstance(entry, dict) and type(entry.get("id")) is int:
-                        suites[entry["id"]] = files.get(entry.get("path"))
-                elif kind == "testStart":
-                    test = event.get("test", {})
-                    if not isinstance(test, dict) or type(test.get("id")) is not int:
-                        continue
-                    key = test["id"]
-                    name = str(test.get("name"))
-                    file = suites.get(test.get("suiteID"))
-                    # Report a failed suite load or hook as case zero. Neither
-                    # should shift the ordinal of an actual test in that file.
-                    loading = name.startswith("loading ") and not test.get("groupIDs")
-                    hidden = loading or name.endswith(("(tearDownAll)", "(setUpAll)"))
-                    if not hidden and key not in cases:
-                        cases[key] = len(cases) + 1
-                        counts[file] += 1
-                    if file:
-                        positions[key] = (file, 0 if hidden else counts[file])
-                elif kind == "done":
-                    success = event.get("success")
-                    outcome = "passed" if success is True else "failed" if success is False else "interrupted"
-                elif type(event.get("testID")) is int:
-                    key = event["testID"]
-                    # Test names can be enumerated even after the app stops.
-                    # Phase output proves a case actually started in the app.
-                    if kind == "print" and key in cases and "[integration_test:phase]" in str(event.get("message")):
-                        last_active = cases[key]
-                    # Crashes can truncate a report between error and testDone.
-                    if kind == "error" or (kind == "testDone" and event.get("result") in ("failure", "error")):
-                        failed_tests.add(key)
-                    elif kind == "testDone" and event.get("result") == "success":
-                        # The earlier errors belong to tries that Flutter repeated.
-                        failed_tests.discard(key)
+                key = half, test["id"]
+                name = str(test.get("name"))
+                file = suites.get(test.get("suiteID"))
+                # Report a failed suite load or hook as case zero. Neither
+                # should shift the ordinal of an actual test in that file.
+                loading = name.startswith("loading ") and not test.get("groupIDs")
+                hidden = loading or name.endswith(("(tearDownAll)", "(setUpAll)"))
+                if not hidden and key not in cases:
+                    cases[key] = len(cases) + 1
+                    counts[file] += 1
+                if file:
+                    positions[key] = (file, 0 if hidden else counts[file])
+            elif kind == "done":
+                success = event.get("success")
+                outcomes[half] = "passed" if success is True else "failed" if success is False else "interrupted"
+            elif type(event.get("testID")) is int:
+                key = half, event["testID"]
+                # Test names can be enumerated even after the app stops.
+                # Phase output proves a case actually started in the app.
+                if kind == "print" and key in cases and "[integration_test:phase]" in str(event.get("message")):
+                    last_active[half] = cases[key]
+                # Crashes can truncate a report between error and testDone.
+                if kind == "error" or (kind == "testDone" and event.get("result") in ("failure", "error")):
+                    failed_tests.add(key)
+                elif kind == "testDone" and event.get("result") == "success":
+                    # The earlier errors belong to tries that Flutter repeated.
+                    failed_tests.discard(key)
 
     markers = {
         b"Desktop window manager unavailable": "window manager",
@@ -120,7 +130,7 @@ def summarize(root, suite):
         b"A RenderFlex overflowed": "layout overflow",
     }
     labels = set()
-    if log.is_file():
+    for log in filter(Path.is_file, logs):
         with log.open("rb") as stream:
             for line in stream:
                 labels.update(label for marker, label in markers.items() if marker in line)
@@ -128,16 +138,18 @@ def summarize(root, suite):
         labels |= crashes()
     failed = {cases[key] for key in failed_tests if key in cases}
     failed_positions = {positions[key] for key in failed_tests if key in positions}
+    worst = next(o for o in ("missing", "interrupted", "failed", "passed") if o in outcomes)
     # Only emit indices we computed, never IDs, titles, file paths or messages from the report.
     if suite == "unit":
         pairs = ",".join(f"{f}:{c}" for f, c in sorted(failed_positions)[:12])
         detail = f"failed file:case={pairs or 'unknown'}"
     else:
         numbers = ",".join(map(str, sorted(failed)[:12]))
-        detail = f"last case with app phase={last_active}, failed ordinals={numbers or 'unknown'}"
+        active = ",".join(map(str, last_active))
+        detail = f"last case with app phase={active}, failed ordinals={numbers or 'unknown'}"
     return (f"{label} cases enumerated={len(cases)}, {detail}, "
             f"first failed case={min(failed, default=0)}, failed={len(failed)}, "
-            f"report={outcome}, categories={', '.join(sorted(labels)) or 'unknown'}")
+            f"report={worst}, categories={', '.join(sorted(labels)) or 'unknown'}")
 
 
 if __name__ == "__main__":
