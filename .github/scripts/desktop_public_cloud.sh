@@ -144,9 +144,11 @@ run_suite() {
     jq -e '.status == "passed" and .runnable_count > 0' "$output/gate-result.json"
   elif (( status != 0 )); then
     # Match the private workflow's one known post-success listener teardown error.
+    # When the app ends midway, Flutter's text calls the remaining tests passed. Its report doesn't.
     grep -Eq '🎉 [0-9]+ tests passed(, [0-9]+ skipped)?\.' "$output/test.log" &&
       grep -q 'unhandled error during finalization of test' "$output/test.log" &&
       grep -q 'PathNotFoundException: Deletion failed.*flutter_test_listener' "$output/test.log" &&
+      ! grep -Eqs '"result":"(error|failure)"' "$output/test-events.jsonl" &&
       ! grep -q '❌.*(failed)' "$output/test.log" || return "$status"
   fi
   if [[ $TEST_INDEX == database_automations ]]; then

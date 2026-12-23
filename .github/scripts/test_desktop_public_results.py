@@ -92,6 +92,19 @@ class PublicResultsTest(unittest.TestCase):
         ])
         self.assertEqual(step.wait(), 7)
 
+    def test_an_app_that_ends_midway_fails_only_its_current_test(self):
+        # Flutter 3.44 writes these records when the app crashes in the second test.
+        self.write(
+            suite(0, "integration_test/runner.dart"),
+            start(1, "first"), done(1),
+            start(2, "second"), message(2, "private output"), done(2, "error"),
+            start(3, "third"), done(3, "error"),
+            start(4, "fourth"), done(4, "error"),
+            {"type": "done", "success": False},
+        )
+        self.assertEqual(self.step("exit 1").stdout.read(), "✅ first\n❌ second (failed, the app ended)\n\n"
+                         "❌ Tests: 1 passed, 1 failed, 2 not run\n❌ second\n")
+
     def test_results_appear_at_once_and_a_stopped_step_names_the_running_test(self):
         step = self.step("while :; do sleep 0.1; done")
         self.write(suite(0, "integration_test/runner.dart"), start(1, "first"), done(1), start(2, "second"))

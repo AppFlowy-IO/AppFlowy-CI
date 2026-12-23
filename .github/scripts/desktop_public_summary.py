@@ -4,6 +4,31 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
+
+
+def crashes():
+    """Name the signals that ended programs on this worker, from the kernel's log.
+
+    It has the names of threads and libraries, but no data of the program.
+    """
+    try:
+        kernel = subprocess.run(["sudo", "-n", "dmesg"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                encoding="utf-8", errors="replace", timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    line, found = r"^\[[ .\d]+\] ", set()
+    for thread, address, library, start in re.findall(
+            line + r"(.+)\[\d+\]: segfault at \w+ ip (\w+) sp \w+ error \w+(?: in (\S+)\[(\w+)\+)?", kernel, re.M):
+        place = f"{library}+{int(address, 16) - int(start, 16):x}" if library else "unknown code"
+        found.add(f"segfault in {place} of {thread}")
+    for thread, number in re.findall(line + r".+: (.+): potentially unexpected fatal signal (\d+)\.", kernel, re.M):
+        if number != "11":
+            found.add(f"signal {number} in {thread}")
+    for program in re.findall(line + r"Out of memory: Killed process \d+ \((.+?)\)", kernel, re.M):
+        found.add(f"out of memory in {program}")
+    return {re.sub(r"[^\w.+ -]", "-", label)[:80] for label in sorted(found)[:5]}
 
 
 def unit_files(root):
@@ -97,6 +122,8 @@ def summarize(root, suite):
         with log.open("rb") as stream:
             for line in stream:
                 labels.update(label for marker, label in markers.items() if marker in line)
+    if suite != "unit":
+        labels |= crashes()
     failed = {cases[key] for key in failed_tests if key in cases}
     failed_positions = {positions[key] for key in failed_tests if key in positions}
     # Only emit indices we computed, never IDs, titles, file paths or messages from the report.

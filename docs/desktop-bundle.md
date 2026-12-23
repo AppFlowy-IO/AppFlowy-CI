@@ -97,7 +97,7 @@ tests that failed.
 | Sign | Result |
 | --- | --- |
 | ✅ | Passed. The line says so if this took more than one try. |
-| ❌ | Failed. `loading` and a file means that the file did not compile or start. |
+| ❌ | Failed. `loading` and a file means that the file did not compile or start. After `the app ended`, no later test of the job could run. They are only counted. |
 | ⏳ | Still running when the step stopped, for example at its time limit. |
 | ⏭️ | Skipped |
 

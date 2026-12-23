@@ -13,7 +13,7 @@ import sys
 import time
 
 
-SIGNS = {"passed": "✅", "failed": "❌", "unfinished": "⏳", "skipped": "⏭️"}
+SIGNS = {"passed": "✅", "failed": "❌", "unfinished": "⏳", "not run": "⏹️", "skipped": "⏭️"}
 
 
 def records(report, shell):
@@ -47,7 +47,7 @@ def title(test, paths):
 
 
 def main(report, shell):
-    paths, names, retries, states = {}, {}, Counter(), {}
+    paths, names, retries, states, errors, app_ended = {}, {}, Counter(), {}, set(), False
 
     def show(key, state, note=""):
         states[key] = state
@@ -61,8 +61,10 @@ def main(report, shell):
             names[record["test"]["id"]] = title(record["test"], paths)
         elif kind == "print" and record["message"].startswith("Retry: "):
             retries[key] += 1
-        elif kind == "error" and states.get(key) == "passed":
-            show(key, "failed", " (failed after its end)")
+        elif kind == "error":
+            errors.add(key)
+            if states.get(key) == "passed":
+                show(key, "failed", " (failed after its end)")
         elif kind == "testDone":
             if record.get("hidden"):
                 # Flutter loaded a file or ran a group's setup without a problem.
@@ -71,8 +73,14 @@ def main(report, shell):
                 show(key, "skipped", " (skipped)")
             elif record["result"] == "success":
                 show(key, "passed", f" (passed on try {retries[key] + 1})" if retries[key] else "")
-            else:
+            elif record["result"] != "error" or key in errors:
                 show(key, "failed", " (failed)")
+            # If the app ends, Flutter gives neither the current test nor the ones after it an error message.
+            elif app_ended:
+                states[key] = "not run"
+            else:
+                app_ended = True
+                show(key, "failed", " (failed, the app ended)")
     for key in names:
         if key not in states:
             show(key, "unfinished", " (did not finish)")
