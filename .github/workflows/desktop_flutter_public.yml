@@ -308,9 +308,10 @@ jobs:
           fi
 
       # The summary of failed tests reads from the kernel's log which signal ended an app.
+      # The tests don't need this.
       - name: Let the kernel log crashes
         if: matrix.suite == 'cloud' || matrix.suite == 'desktop'
-        run: sudo sysctl -q kernel.print-fatal-signals=1
+        run: sudo sysctl -q kernel.print-fatal-signals=1 || true
 
       # Each test step prints its tests' names and results. Their other output stays on this VM.
       - name: Run calendar package tests

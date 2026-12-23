@@ -660,7 +660,7 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
 
     def test_summary_names_the_signal_that_ended_an_app(self):
         log = STEPS["Let the kernel log crashes"]
-        self.assertEqual(log["run"], "sudo sysctl -q kernel.print-fatal-signals=1")
+        self.assertEqual(log["run"], "sudo sysctl -q kernel.print-fatal-signals=1 || true")
         self.assertEqual(log["if"], "matrix.suite == 'cloud' || matrix.suite == 'desktop'")
         names = list(STEPS)
         self.assertLess(names.index("Let the kernel log crashes"), min(names.index(DESKTOP), names.index(CLOUD)))
