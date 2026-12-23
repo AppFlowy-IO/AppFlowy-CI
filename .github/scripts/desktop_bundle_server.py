@@ -22,13 +22,14 @@ if __name__ == "__main__":
 from desktop_public_fixture import verify_delivery
 from desktop_bundle_oidc import GitHubIdentity, REPOSITORY
 from verify_desktop_flutter import (APP, Client, FFI, IOS_LIBRARIES, MAX_DOWNLOAD, MAX_EXPANDED,
-                                    NoRedirect, PLUGIN, TRANSFER_IDLE_SECONDS)
+                                    NoRedirect, PARTS, PLUGIN, TRANSFER_IDLE_SECONDS)
 
 
 SMOKE_TTL = 30 * 60
 # A full matrix may queue in waves. Each worker can still claim only once.
 FULL_TTL = 90 * 60
 RUNNER = re.compile(APP + r"integration_test/desktop_runner_([1-9][0-9]{0,3})\.dart")
+PART = re.compile(r"/part-([1-9][0-9]?)")
 
 
 def consume(path):
@@ -131,7 +132,10 @@ class Bundle:
             self.expected = 1 if smoke else 5 + len(self.plan["runners"]) + len(self.fixture_jobs)
         self.discovery = None
         self.lock = threading.RLock()
+        self.counted = threading.Condition(self.lock)
         self.claims = {}
+        self.unread = {}
+        self.unsent = {}
         self.sent = set()
         self.verified = set()
         self.closed = threading.Event()
@@ -183,9 +187,23 @@ class Bundle:
                 if type(index) is not int or index not in range(1, 5) or index in self.ios_claims.values():
                     raise Denied(403)
                 self.ios_claims[job] = index
-            receipt = secrets.token_hex(32)
-            self.claims[job] = receipt
-            return receipt
+            return self._open(job)
+
+    def _open(self, job):
+        """The answer to a claim is part 0. The receipt opens each other part once."""
+        self.unread[job] = set(range(1, PARTS))
+        self.unsent[job] = PARTS
+        self.claims[job] = secrets.token_hex(32)
+        return self.claims[job]
+
+    def claim_part(self, job, receipt, part):
+        with self.lock:
+            self._require_active()
+            if not self._owns(job, receipt):
+                raise Denied(403)
+            if part not in self.unread[job]:
+                raise Denied(409)
+            self.unread[job].remove(part)
 
     def claim_fixture(self, job, receipt):
         # The signed check ID must identify a Cloud worker in this exact
@@ -210,29 +228,46 @@ class Bundle:
                 raise Denied(409)
             self.cloud_claims[job] = suite
             self.sent.remove(job)
-            self.claims[job] = secrets.token_hex(32)
-            return self.claims[job]
+            return self._open(job)
 
-    def send(self, job, output, *, fixture=False):
-        stream, size = self.stream, self.size
-        if fixture:
-            stream, size = self.fixture, self.fixture_size - len(self.template)
-            output.write(self.template)
-        offset = 0
-        while offset < size:
+    def part(self, job, index):
+        """Return where a part starts and ends. All parts but the last have the same size."""
+        size = self.fixture_size if job in self.cloud_claims else self.size
+        step = -(-size // PARTS)
+        return index * step, min((index + 1) * step, size)
+
+    def _read(self, job, offset, size):
+        if job not in self.cloud_claims:
+            return os.pread(self.stream.fileno(), size, offset)
+        if offset < len(self.template):
+            return self.template[offset:offset + size]
+        return os.pread(self.fixture.fileno(), size, offset - len(self.template))
+
+    def send(self, job, output, index=0):
+        offset, end = self.part(job, index)
+        while offset < end:
             with self.lock:
                 self._require_active()
-                block = os.pread(stream.fileno(), 256 * 1024, offset)
+                block = self._read(job, offset, min(256 * 1024, end - offset))
             if not block:
                 raise OSError("Truncated archive")
             output.write(block)
             offset += len(block)
         with self.lock:
-            self.sent.add(job)
+            self.unsent[job] -= 1
+            if self.unsent[job] == 0:
+                self.sent.add(job)
+                self.counted.notify_all()
+
+    def _owns(self, job, receipt):
+        return (job in self.claims and re.fullmatch("[0-9a-f]{64}", receipt)
+                and secrets.compare_digest(self.claims[job], receipt))
 
     def _check_receipt(self, job, receipt):
-        if (job not in self.sent or not re.fullmatch("[0-9a-f]{64}", receipt)
-                or not secrets.compare_digest(self.claims[job], receipt)):
+        if not self._owns(job, receipt):
+            raise Denied(403)
+        # A worker can answer before the threads that served its last parts have counted them.
+        if self.unread[job] or not self.counted.wait_for(lambda: job in self.sent, timeout=5):
             raise Denied(403)
 
     def confirm(self, job, receipt):
@@ -268,6 +303,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("X-Bundle-Receipt", receipt)
         self.end_headers()
 
+    def transfer(self, bundle, job, receipt, index=0):
+        start, end = bundle.part(job, index)
+        self.reply(200, end - start, receipt)
+        try:
+            bundle.send(job, self.wfile, index)
+        except (Denied, OSError):
+            self.close_connection = True
+
     def do_GET(self):
         headers = self.headers.get_all("Authorization", [])
         if len(headers) != 1 or not headers[0].startswith("Bearer "):
@@ -282,28 +325,21 @@ class Handler(BaseHTTPRequestHandler):
             job = identity(headers[0][7:])
         except ValueError:
             return self.reply(403)
+        receipt = self.headers.get("X-Bundle-Receipt", "")
         try:
             if self.command == "GET" and self.path == bundle.path + "/plan":
                 data = json.dumps(bundle.discover(job)).encode()
                 self.reply(200, len(data))
                 self.wfile.write(data)
             elif self.command == "GET" and self.path in (bundle.path + "/bundle", bundle.path + "/ios"):
-                ios = self.path.endswith("/ios")
-                receipt = bundle.claim(job, ios=ios)
-                self.reply(200, bundle.size, receipt)
-                try:
-                    bundle.send(job, self.wfile)
-                except (Denied, OSError):
-                    self.close_connection = True
+                self.transfer(bundle, job, bundle.claim(job, ios=self.path.endswith("/ios")))
             elif self.command == "POST" and self.path == bundle.path + "/fixture":
-                receipt = bundle.claim_fixture(job, self.headers.get("X-Bundle-Receipt", ""))
-                self.reply(200, bundle.fixture_size, receipt)
-                try:
-                    bundle.send(job, self.wfile, fixture=True)
-                except (Denied, OSError):
-                    self.close_connection = True
+                self.transfer(bundle, job, bundle.claim_fixture(job, receipt))
+            elif self.command == "POST" and (part := PART.fullmatch(self.path.removeprefix(bundle.path))):
+                bundle.claim_part(job, receipt, int(part[1]))
+                self.transfer(bundle, job, receipt, int(part[1]))
             elif self.command == "POST" and self.path == bundle.path + "/verified":
-                bundle.confirm(job, self.headers.get("X-Bundle-Receipt", ""))
+                bundle.confirm(job, receipt)
                 self.reply(204)
             else:
                 self.reply(404)
@@ -314,7 +350,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Server(ThreadingHTTPServer):
-    request_queue_size = 64
+    # A full matrix opens all parts of its downloads within a few seconds.
+    request_queue_size = 512
     daemon_threads = False
 
     def __init__(self, port):

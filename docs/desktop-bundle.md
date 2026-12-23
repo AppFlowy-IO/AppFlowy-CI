@@ -18,7 +18,9 @@ job across token refreshes. See the [OIDC claims](https://docs.github.com/en/act
 1. The service unlinks the owner-only archive at startup and holds its open
    file descriptor for each input. Only the discovery job receives the plan.
    It cannot download either project.
-2. Each matrix job consumes one claim before the first byte is sent. An
+2. Each matrix job consumes one claim before the first byte is sent. The
+   answer is the first of eight equal parts. Its receipt opens each of the
+   other parts once, so a job can read them over parallel connections. An
    interrupted request cannot be retried using another token. A new run
    requires a new delivery. The service streams without redirecting clients.
 3. Each worker validates the digest, extracts the allowed files, checks

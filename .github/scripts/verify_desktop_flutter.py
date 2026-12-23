@@ -1,6 +1,7 @@
 """Unpack a digest-bound Flutter test bundle without trusting its paths or metadata."""
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -38,8 +40,11 @@ IMPORT_FIXTURES = {
 MAX_DOWNLOAD = 512 << 20
 MAX_EXPANDED = 2 << 30
 # An archive can stall while other workers share the same uplink. Allow
-# progress on the original connection only. Never replay a consumed claim.
+# progress on the original connections only. Never replay a consumed claim.
 TRANSFER_IDLE_SECONDS = 180
+# A connection sends slower after each lost packet. The service's uplink loses
+# some, so a worker reads its archive in equal parts over parallel connections.
+PARTS = 8
 
 
 def allowed(name, *, ios=False):
@@ -240,15 +245,16 @@ class Client:
             raise ValueError("Missing job identity")
         return token
 
-    def _request(self, operation, receipt=None, deadline=None):
-        headers = {"Authorization": "Bearer " + self._identity(deadline)}
-        self.phase = {"plan": "plan", "ios": "iOS download", "bundle": "Linux download",
-                      "fixture": "fixture download", "verified": "receipt"}[operation]
+    def _request(self, operation, receipt=None, deadline=None, token=None):
+        headers = {"Authorization": "Bearer " + (token or self._identity(deadline))}
+        if not operation.startswith("part-"):
+            self.phase = {"plan": "plan", "ios": "iOS download", "bundle": "Linux download",
+                          "fixture": "fixture download", "verified": "receipt"}[operation]
         if receipt:
             headers["X-Bundle-Receipt"] = receipt
         request = urllib.request.Request(f"{self.endpoint}/{operation}", headers=headers,
                                          data=b"" if receipt else None)
-        timeout = TRANSFER_IDLE_SECONDS if operation in {"ios", "bundle", "fixture"} else 90
+        timeout = 90 if operation in {"plan", "verified"} else TRANSFER_IDLE_SECONDS
         return self._open(request, timeout, deadline)
 
     def plan(self):
@@ -272,24 +278,53 @@ class Client:
                 raise TimeoutError("Bundle plan unavailable")
             time.sleep(3)
 
+    @staticmethod
+    def _accept(response, limit):
+        sizes = response.headers.get_all("Content-Length", [])
+        receipts = response.headers.get_all("X-Bundle-Receipt", [])
+        if (response.status != 200 or "Transfer-Encoding" in response.headers
+                or len(sizes) != 1 or not re.fullmatch(r"[1-9][0-9]{0,8}", sizes[0])
+                or int(sizes[0]) > limit or len(receipts) != 1
+                or not re.fullmatch(r"[0-9a-f]{64}", receipts[0])):
+            raise ValueError("Invalid bundle response")
+        return int(sizes[0]), receipts[0]
+
+    @staticmethod
+    def _save(response, output, offset, size, failed):
+        while chunk := response.read(256 * 1024):
+            if failed.is_set():
+                return  # Another part reports the reason.
+            if len(chunk) > size:
+                raise ValueError("Oversized download")
+            os.pwrite(output.fileno(), chunk, offset)
+            offset += len(chunk)
+            size -= len(chunk)
+        if size:
+            raise ValueError("Incomplete download")
+
     def _download(self, archive, *, receipt=None, ios=False):
-        request = self._request("fixture", receipt) if receipt else self._request("ios" if ios else "bundle")
-        with request as response:
-            sizes = response.headers.get_all("Content-Length", [])
-            receipts = response.headers.get_all("X-Bundle-Receipt", [])
-            if (response.status != 200 or "Transfer-Encoding" in response.headers
-                    or len(sizes) != 1 or not re.fullmatch(r"[1-9][0-9]{0,8}", sizes[0])
-                    or int(sizes[0]) > MAX_DOWNLOAD or len(receipts) != 1
-                    or not re.fullmatch(r"[0-9a-f]{64}", receipts[0])):
-                raise ValueError("Invalid bundle response")
-            with archive.open("xb") as output:
-                while chunk := response.read(1 << 20):
-                    if output.tell() + len(chunk) > int(sizes[0]):
-                        raise ValueError("Oversized download")
-                    output.write(chunk)
-                if output.tell() != int(sizes[0]):
-                    raise ValueError("Incomplete download")
-        return receipts[0]
+        # The claim answers with the first part. Its receipt opens each other part once.
+        token = self._identity(None)
+        operation = "fixture" if receipt else "ios" if ios else "bundle"
+        failed = threading.Event()
+        with self._request(operation, receipt, token=token) as first, archive.open("xb") as output:
+            step, receipt = self._accept(first, -(-MAX_DOWNLOAD // PARTS))
+
+            def fetch(part):
+                try:
+                    if part == 0:
+                        return self._save(first, output, 0, step, failed)
+                    with self._request(f"part-{part}", receipt, token=token) as response:
+                        size, _ = self._accept(response, step)
+                        self._save(response, output, part * step, size, failed)
+                except BaseException:
+                    failed.set()
+                    raise
+
+            with ThreadPoolExecutor(PARTS) as pool:
+                for transfer in [pool.submit(fetch, part) for part in range(PARTS)]:
+                    transfer.result()
+        return receipt
 
     def _install_cloud(self, temp, receipt, destination):
         from desktop_public_fixture import TEMPLATE_SIZE, prepare

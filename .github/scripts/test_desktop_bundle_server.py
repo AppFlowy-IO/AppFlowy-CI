@@ -59,6 +59,14 @@ class DesktopBundleTest(unittest.TestCase):
         self.assertEqual(os.fstat(stream.fileno()).st_nlink, 0)
         return server.Bundle(stream, smoke=not runners, fixture=fixture, template=template, clock=lambda: self.now)
 
+    def receive(self, bundle, job, receipt):
+        output = io.BytesIO()
+        bundle.send(job, output)
+        for part in range(1, server.PARTS):
+            bundle.claim_part(job, receipt, part)
+            bundle.send(job, output, part)
+        return output.getvalue()
+
     def denied(self, status, action, *args):
         with self.assertRaises(server.Denied) as error:
             action(*args)
@@ -120,9 +128,7 @@ class DesktopBundleTest(unittest.TestCase):
             receipt = bundle.claim(job)
             self.denied(409, bundle.claim, signed(check, "refreshed"))
             self.denied(403, bundle.confirm, job, receipt)
-            output = io.BytesIO()
-            bundle.send(job, output)
-            self.assertEqual(output.getvalue(), self.raw)
+            self.assertEqual(self.receive(bundle, job, receipt), self.raw)
             self.denied(403, bundle.confirm, job, "bad")
             if check > 1:
                 self.denied(403, bundle.confirm, job, previous)
@@ -173,7 +179,7 @@ class DesktopBundleTest(unittest.TestCase):
         bundle = self.cloud_bundle()
         bundle.discover("1")
         receipt = bundle.claim("2")
-        bundle.send("2", io.BytesIO())
+        self.receive(bundle, "2", receipt)
         self.denied(403, bundle.claim_fixture, "2", receipt)
         bundle.authorize_cloud = Mock(side_effect=ValueError())
         self.denied(403, bundle.claim_fixture, "2", receipt)
@@ -182,12 +188,14 @@ class DesktopBundleTest(unittest.TestCase):
         replacement = bundle.claim_fixture("2", receipt)
         self.denied(409, bundle.claim_fixture, "2", receipt)
         self.denied(403, bundle.confirm, "2", replacement)
-        bundle.send("2", io.BytesIO(), fixture=True)
+        self.denied(403, bundle.claim_part, "2", receipt, 1)
+        snapshot = bundle.template + os.pread(bundle.fixture.fileno(), bundle.fixture_size, 0)
+        self.assertEqual(self.receive(bundle, "2", replacement), snapshot)
         self.denied(403, bundle.confirm, "2", receipt)
         bundle.confirm("2", replacement)
         self.assertEqual(bundle.cloud_verified, {"2": "pdf_export"})
         second = bundle.claim("3")
-        bundle.send("3", io.BytesIO())
+        self.receive(bundle, "3", second)
         self.denied(409, bundle.claim_fixture, "3", second)
         bundle.close("cancelled")
         self.assertTrue(bundle.fixture.closed)
@@ -326,7 +334,7 @@ class DesktopBundleTest(unittest.TestCase):
         ios.authorize_cloud = lambda job: "ios-4"
         ios.discover("5")
         receipt = ios.claim("1", ios=True)
-        ios.send("1", io.BytesIO())
+        self.receive(ios, "1", receipt)
         self.denied(403, ios.claim_fixture, "1", receipt)
         with self.assertRaises(server.Denied):
             ios.claim("2", ios=True)
@@ -382,7 +390,7 @@ class DesktopBundleTest(unittest.TestCase):
             results = [future.result() for future in futures]
         self.assertEqual(results.count(409), 7)
         receipt, = [value for value in results if value != 409]
-        bundle.send("2", io.BytesIO())
+        self.receive(bundle, "2", receipt)
         bundle.confirm("2", receipt)
         self.assertTrue(bundle.stream.closed)
 
@@ -419,6 +427,28 @@ class DesktopBundleTest(unittest.TestCase):
                     worker(33).install(self.archive.parent / "again")
                 self.assertEqual(retired.exception.code, 410)
                 retired.exception.close()
+
+    def test_receipt_opens_each_part_once_and_every_part_counts(self):
+        bundle = self.bundle([1])
+        bundle.discover("1")
+        receipt, other = bundle.claim("2"), bundle.claim("3")
+        for job, wrong in (("2", ""), ("2", "0" * 64), ("2", other), ("4", receipt)):
+            self.denied(403, bundle.claim_part, job, wrong, 1)
+        for part in range(1, server.PARTS):
+            bundle.claim_part("2", receipt, part)
+            bundle.send("2", io.BytesIO(), part)
+            if part < server.PARTS - 1:
+                self.denied(403, bundle.confirm, "2", receipt)
+        for part in range(server.PARTS + 1):
+            self.denied(409, bundle.claim_part, "2", receipt, part)
+        with ThreadPoolExecutor() as pool:
+            early = pool.submit(bundle.confirm, "2", receipt)
+            time.sleep(0.1)
+            self.assertFalse(early.done())
+            bundle.send("2", io.BytesIO())
+            early.result(timeout=5)
+        bundle.close("cancelled")
+        self.denied(410, bundle.claim_part, "3", other, 1)
 
     def test_interrupted_transfer_cannot_confirm_or_replay(self):
         bundle = self.bundle()

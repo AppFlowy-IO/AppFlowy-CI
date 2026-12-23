@@ -25,6 +25,7 @@ ORIGIN = "https://broker.example.org"
 IDENTITY = "https://pipelines.actions.githubusercontent.com/demo/idtoken?api-version=2.0"
 RECEIPT = "c" * 64
 ELF = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\x00\x3e\x00" + bytes(44)
+PARTS = verify.PARTS
 
 
 def response(data=b"", status=200, **headers):
@@ -59,6 +60,7 @@ class VerifyDesktopFlutterTest(unittest.TestCase):
         self.opener = self.enterContext(patch.object(verify.urllib.request, "build_opener"))
         self.request = self.opener.return_value.open
         self.openssl = self.enterContext(patch.object(verify.subprocess, "run"))
+        self.enterContext(patch.object(verify, "PARTS", 1))
         self.enterContext(patch.dict(os.environ, DESKTOP_BUNDLE_ORIGIN=ORIGIN,
                                      ACTIONS_ID_TOKEN_REQUEST_URL=IDENTITY,
                                      ACTIONS_ID_TOKEN_REQUEST_TOKEN="test-runner"))
@@ -278,6 +280,40 @@ class VerifyDesktopFlutterTest(unittest.TestCase):
             self.assertFalse(self.destination.exists())
         self.openssl.assert_not_called()
 
+    def test_joins_the_parts_of_several_connections(self):
+        digest = self.bundle()
+        data = self.archive.read_bytes()
+        step = -(-len(data) // 3)
+
+        def serve(request, timeout):
+            operation = request.full_url.rpartition("/")[2]
+            part = {"bundle": 0, "part-1": 1, "part-2": 2}.get(operation)
+            if part is None:
+                return response(status=204) if operation == "verified" else identity(f"job-{len(calls)}")
+            calls.append((operation, request.get_header("Authorization"), request.get_header("X-bundle-receipt")))
+            if operation == broken:
+                raise HTTPError(ORIGIN, 409, "denied", {}, None)
+            return download(data[part * step:(part + 1) * step] + (b"x" * step if operation == oversized else b""))
+
+        self.request.side_effect = serve
+        for broken, oversized, error in (("part-2", None, HTTPError), (None, "part-1", ValueError), (None, None, None)):
+            calls = []
+            self.request.reset_mock()
+            with self.subTest(broken=broken, oversized=oversized), patch.object(verify, "PARTS", 3):
+                client = verify.Client(ORIGIN, digest)
+                if error:
+                    with self.assertRaises(error):
+                        client.install(self.destination)
+                    self.assertFalse(self.destination.exists())
+                    continue
+                client.install(self.destination)
+                # One identity covers the whole download. Only the receipt needs a fresh one.
+                self.assertEqual(sorted(calls), [("bundle", "Bearer job-0", None), ("part-1", "Bearer job-0", RECEIPT),
+                                                 ("part-2", "Bearer job-0", RECEIPT)])
+                self.assertEqual(self.request.call_args.args[0].get_header("Authorization"), "Bearer job-3")
+                for name, content in self.files.items():
+                    self.assertEqual((self.destination / name).read_bytes(), content)
+
     def test_expired_and_duplicate_claims_are_not_retried(self):
         for status in (401, 403, 409, 410, 502, 503, 504):
             self.request.reset_mock()
@@ -343,7 +379,7 @@ class VerifyDesktopFlutterTest(unittest.TestCase):
         for replies, expected in (
             ([URLError(ssl.SSLCertVerificationError(IDENTITY))], "GitHub identity request (TLS certificate)"),
             ([identity(), HTTPError(ORIGIN, 403, RECEIPT, {}, None)], "iOS download (HTTP 403)"),
-            ([identity(), download(b"invalid")], "project verification (validation)"),
+            ([identity(), *(download(b"invalid") for _ in range(PARTS))], "project verification (validation)"),
         ):
             self.request.side_effect = replies
             with self.subTest(expected=expected), patch.dict(os.environ, env), \
