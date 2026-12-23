@@ -115,7 +115,7 @@ def unpack(archive, destination, digest, *, ios=False):
     remaining = MAX_EXPANDED
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
         root = Path(temp) / "project"
-        with tarfile.open(archive, "r|gz") as bundle:
+        with tarfile.open(archive, "r|*") as bundle:
             for member in bundle:
                 if (not member.isfile() or member.issparse() or member.size < 0
                         or member.size > remaining or len(seen) >= 40000
@@ -310,7 +310,7 @@ class Client:
 
     def install(self, destination, *, cloud=None, ios=False):
         with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
-            archive = Path(temp) / "desktop.tar.gz"
+            archive = Path(temp) / "desktop.tar"
             receipt = self._download(archive, ios=ios)
             self.phase = "project verification"
             project = Path(temp) / "verified"

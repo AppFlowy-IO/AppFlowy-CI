@@ -63,8 +63,8 @@ class VerifyDesktopFlutterTest(unittest.TestCase):
                                      ACTIONS_ID_TOKEN_REQUEST_URL=IDENTITY,
                                      ACTIONS_ID_TOKEN_REQUEST_TOKEN="test-runner"))
 
-    def bundle(self, extra=None):
-        with tarfile.open(self.archive, "w:gz") as archive:
+    def bundle(self, extra=None, compression="gz"):
+        with tarfile.open(self.archive, "w:" + compression) as archive:
             for name, data in self.files.items():
                 entry = tarfile.TarInfo(name)
                 entry.size = len(data)
@@ -111,6 +111,11 @@ class VerifyDesktopFlutterTest(unittest.TestCase):
                 self.assertEqual(self.openssl.call_args.args[0][:2], ["openssl", "req"])
                 self.assertNotIn(RECEIPT, str(self.openssl.call_args))
         self.assertEqual(self.openssl.call_count, 2)
+
+    def test_unpacks_an_xz_package(self):
+        verify.unpack(self.archive, self.destination, self.bundle(compression="xz"))
+        for name, data in self.files.items():
+            self.assertEqual((self.destination / name).read_bytes(), data)
 
     def test_wrong_tag_checksum_and_existing_destination(self):
         digest = self.bundle()
