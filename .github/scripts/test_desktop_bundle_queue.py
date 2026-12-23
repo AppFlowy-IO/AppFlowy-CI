@@ -2,9 +2,11 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+from http.client import HTTPConnection
 import io
 import os
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -33,11 +35,25 @@ class DesktopBundleQueueTest(unittest.TestCase):
         self.denied(429, bundle.claim, "4")
         bundle.leave("2")
         self.assertTrue(bundle.claim("4"))
-        # Slow workers hold up the others only for a while.
-        with patch.object(server, "PACE_SECONDS", 0):
-            self.assertTrue(bundle.claim("5"))
-        self.denied(429, bundle.claim, "6")
-        self.assertEqual(set(bundle.transfers), {"3", "4", "5"})
+        self.denied(429, bundle.claim, "5")
+        self.assertEqual(set(bundle.transfers), {"3", "4"})
+
+    @patch.object(server, "DOWNLOADS", 1)
+    def test_connection_stays_until_a_slow_worker_has_everything(self):
+        bundle = self.bundle([1])
+        bundle.discover("1")
+        with server.serving(bundle, 0, lambda port: lambda token: token) as port:
+            worker = HTTPConnection("127.0.0.1", port, timeout=5)
+            worker.request("GET", bundle.path + "/bundle", headers={"Authorization": "Bearer 2"})
+            response = worker.getresponse()
+            while bundle.unsent["2"] == server.PARTS:
+                time.sleep(0.01)
+            # The system holds the whole part now. The worker still needs its turn to read it.
+            with patch.object(server, "TURN_SECONDS", 0.2):
+                self.denied(429, bundle.claim, "3")
+            self.assertEqual(len(response.read()), bundle.part("2", 0)[1])
+            worker.close()
+            self.assertTrue(bundle.claim("3"))
 
     @patch.object(server, "DOWNLOADS", 1)
     def test_waiting_ends_with_a_download_or_with_the_delivery(self):
