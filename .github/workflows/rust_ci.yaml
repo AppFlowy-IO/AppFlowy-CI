@@ -456,6 +456,22 @@ jobs:
             --workspace frontend/rust-lib \
             --output "$RUNNER_TEMP/pdf-regression" --build-only
 
+      - name: Build the tests
+        working-directory: frontend/rust-lib
+        run: |
+          if [ "${{ matrix.test_group }}" = "other_crates" ]; then
+            crates=(--workspace --exclude event-integration-test)
+          else
+            crates=(-p event-integration-test)
+          fi
+          cargo test --no-run "${crates[@]}" --no-default-features --features="dart"
+
+      # The machine also packs the Flutter project for the public tests. Next to that,
+      # these tests are up to ten times slower and miss their time limits.
+      - name: Wait until YOGA has packed the Flutter project
+        if: runner.environment == 'self-hosted'
+        run: flock --shared --timeout 900 /usr/local/lib/desktop-rust true || true
+
       - name: Run the complete PDF export regression targets
         id: pdf-regression
         if: matrix.test_group == 'integration_group2'
