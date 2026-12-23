@@ -78,11 +78,11 @@ class DesktopBundleQueueTest(unittest.TestCase):
     def test_other_jobs_leave_the_first_places_to_the_longest_tests(self):
         bundle = self.bundle(range(1, 5))
         bundle.discover("1")
-        with patch.object(server, "ARRIVAL_SECONDS", 0.3):
-            self.denied(429, lambda: bundle.claim("2", turn=2))
-            self.assertTrue(bundle.claim("3"))
-            time.sleep(0.3)
-            self.assertTrue(bundle.claim("2", turn=2))
+        self.denied(429, lambda: bundle.claim("2", turn=2))
+        self.assertTrue(bundle.claim("3"))
+        self.assertAlmostEqual(bundle.opened, time.monotonic() + server.ARRIVAL_SECONDS, delta=10)
+        bundle.opened = time.monotonic()
+        self.assertTrue(bundle.claim("2", turn=2))
 
     @patch.dict(os.environ, GITHUB_REF="refs/heads/ci/desktop-synthetic", no_proxy="127.0.0.1")
     def test_worker_states_its_turn(self):

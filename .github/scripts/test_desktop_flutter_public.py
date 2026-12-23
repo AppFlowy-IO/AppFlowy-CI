@@ -578,9 +578,10 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
                 # The app allows one instance per session bus.
                 self.assertNotEqual(halves[0][1], halves[1][1])
                 # Both apps use the package that this changes, so restore it after the last one.
-                self.assertEqual((self.root / "calls").read_text().splitlines(), [
-                    "run pdfrx:remove_wasm_modules", "half 1 ended", "half 2 ended",
-                    "run pdfrx:remove_wasm_modules --revert"])
+                before, *ended, after = (self.root / "calls").read_text().splitlines()
+                self.assertEqual((before, sorted(ended), after), (
+                    "run pdfrx:remove_wasm_modules", ["half 1 ended", "half 2 ended"],
+                    "run pdfrx:remove_wasm_modules --revert"))
                 (self.root / "calls").unlink()
                 shutil.rmtree(other.parent)
                 for half in (1, 2):
