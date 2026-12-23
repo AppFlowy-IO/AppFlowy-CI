@@ -61,10 +61,11 @@ class DesktopBundleTest(unittest.TestCase):
 
     def receive(self, bundle, job, receipt):
         output = io.BytesIO()
-        bundle.send(job, output)
-        for part in range(1, server.PARTS):
-            bundle.claim_part(job, receipt, part)
+        for part in range(server.PARTS):
+            if part:
+                bundle.claim_part(job, receipt, part)
             bundle.send(job, output, part)
+            bundle.leave(job)
         return output.getvalue()
 
     def denied(self, status, action, *args):
@@ -79,7 +80,7 @@ class DesktopBundleTest(unittest.TestCase):
         server.Handler.reply(handler, 204)
         handler.connection.settimeout.assert_not_called()
         server.Handler.reply(handler, 200, 42, "a" * 64)
-        handler.connection.settimeout.assert_called_once_with(verify.TRANSFER_IDLE_SECONDS)
+        handler.connection.settimeout.assert_called_once_with(server.SEND_SECONDS)
 
     def test_consumes_only_an_owner_private_single_link(self):
         target = self.archive.with_name("original")

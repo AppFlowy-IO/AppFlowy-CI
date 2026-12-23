@@ -23,6 +23,11 @@ job across token refreshes. See the [OIDC claims](https://docs.github.com/en/act
    other parts once, so a job can read them over parallel connections. An
    interrupted request cannot be retried using another token. A new run
    requires a new delivery. The service streams without redirecting clients.
+   Up to 16 jobs download at the same time, because many more connections slow
+   each other down until some stand still. If none of them finishes, one more
+   starts every ten seconds. The others get status 429 after a minute without
+   a turn and ask again. This does not consume their claim. A Cloud job gets
+   its database snapshot without waiting again.
 3. Each worker validates the digest, extracts the allowed files, checks
    both ELF or universal Mach-O libraries and deletes its compressed copy. It then returns a
    random receipt bound to its own signed job ID. Duplicate acknowledgments

@@ -1,6 +1,7 @@
 """Serve each private test archive to its own pinned Actions run on the same loopback port."""
 
 import argparse
+from collections import Counter
 from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,6 +29,16 @@ from verify_desktop_flutter import (APP, Client, FFI, IOS_LIBRARIES, MAX_DOWNLOA
 SMOKE_TTL = 30 * 60
 # A full matrix may queue in waves. Each worker can still claim only once.
 FULL_TTL = 90 * 60
+# All workers of a matrix ask at once. With 55 downloads at a time, the line carried
+# a third less than with fewer, and some connections got almost nothing for minutes.
+DOWNLOADS = 16
+# Workers behind a slow relay must not hold up the others for longer than this.
+PACE_SECONDS = 10
+# A worker without a turn has to ask again. This does not consume its claim.
+TURN_SECONDS = 60
+# A worker notices a silent connection itself. This side only sees that 260 to 590 KB
+# have left the buffers, so a slow connection would look silent much earlier.
+SEND_SECONDS = 2 * TRANSFER_IDLE_SECONDS
 RUNNER = re.compile(APP + r"integration_test/desktop_runner_([1-9][0-9]{0,3})\.dart")
 PART = re.compile(r"/part-([1-9][0-9]?)")
 
@@ -133,6 +144,8 @@ class Bundle:
         self.discovery = None
         self.lock = threading.RLock()
         self.counted = threading.Condition(self.lock)
+        self.transfers = Counter()
+        self.started = 0
         self.claims = {}
         self.unread = {}
         self.unsent = {}
@@ -178,7 +191,7 @@ class Bundle:
             except ValueError:
                 raise Denied(403) from None
         with self.lock:
-            self._require_active()
+            self._wait_for_turn()
             if self.discovery in (None, job):
                 raise Denied(403)
             if job in self.claims or len(self.claims) >= self.expected:
@@ -189,8 +202,28 @@ class Bundle:
                 self.ios_claims[job] = index
             return self._open(job)
 
+    def _wait_for_turn(self):
+        end = time.monotonic() + TURN_SECONDS
+        while True:
+            self._require_active()
+            now = time.monotonic()
+            if len(self.transfers) < DOWNLOADS or now - self.started >= PACE_SECONDS:
+                self.started = now
+                return
+            if now >= end:
+                raise Denied(429)
+            self.counted.wait(min(1, end - now))
+
+    def leave(self, job):
+        """Count a finished or broken transfer. A job without any makes room for the next one."""
+        with self.lock:
+            self.transfers[job] -= 1
+            if not self.transfers[job]:
+                del self.transfers[job]
+
     def _open(self, job):
         """The answer to a claim is part 0. The receipt opens each other part once."""
+        self.transfers[job] += 1
         self.unread[job] = set(range(1, PARTS))
         self.unsent[job] = PARTS
         self.claims[job] = secrets.token_hex(32)
@@ -204,6 +237,7 @@ class Bundle:
             if part not in self.unread[job]:
                 raise Denied(409)
             self.unread[job].remove(part)
+            self.transfers[job] += 1
 
     def claim_fixture(self, job, receipt):
         # The signed check ID must identify a Cloud worker in this exact
@@ -298,18 +332,20 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(size))
         if receipt:
             # Keep the short header timeout until a worker owns this stream.
-            self.connection.settimeout(TRANSFER_IDLE_SECONDS)
+            self.connection.settimeout(SEND_SECONDS)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("X-Bundle-Receipt", receipt)
         self.end_headers()
 
     def transfer(self, bundle, job, receipt, index=0):
         start, end = bundle.part(job, index)
-        self.reply(200, end - start, receipt)
         try:
+            self.reply(200, end - start, receipt)
             bundle.send(job, self.wfile, index)
         except (Denied, OSError):
             self.close_connection = True
+        finally:
+            bundle.leave(job)
 
     def do_GET(self):
         headers = self.headers.get_all("Authorization", [])

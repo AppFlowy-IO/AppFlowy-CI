@@ -41,7 +41,8 @@ MAX_DOWNLOAD = 512 << 20
 MAX_EXPANDED = 2 << 30
 # An archive can stall while other workers share the same uplink. Allow
 # progress on the original connections only. Never replay a consumed claim.
-TRANSFER_IDLE_SECONDS = 180
+# A connection that loses the same packet again doubles its pause each time.
+TRANSFER_IDLE_SECONDS = 300
 # A connection sends slower after each lost packet. The service's uplink loses
 # some, so a worker reads its archive in equal parts over parallel connections.
 PARTS = 8
@@ -302,12 +303,27 @@ class Client:
         if size:
             raise ValueError("Incomplete download")
 
+    def _claim(self, operation, receipt):
+        """Return the first part and the identity for the others. 429 means that other workers go first."""
+        waiting = False
+        while True:
+            token = self._identity(None)
+            try:
+                return self._request(operation, receipt, token=token), token
+            except urllib.error.HTTPError as error:
+                if error.code != 429:
+                    raise
+                error.close()
+            if not waiting:
+                waiting = True
+                print("Waiting for other workers to finish their downloads.", flush=True)
+            time.sleep(1)
+
     def _download(self, archive, *, receipt=None, ios=False):
         # The claim answers with the first part. Its receipt opens each other part once.
-        token = self._identity(None)
-        operation = "fixture" if receipt else "ios" if ios else "bundle"
+        first, token = self._claim("fixture" if receipt else "ios" if ios else "bundle", receipt)
         failed = threading.Event()
-        with self._request(operation, receipt, token=token) as first, archive.open("xb") as output:
+        with first, archive.open("xb") as output:
             step, receipt = self._accept(first, -(-MAX_DOWNLOAD // PARTS))
 
             def fetch(part):
