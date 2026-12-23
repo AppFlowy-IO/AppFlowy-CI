@@ -179,15 +179,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Integration test group 1
+          # Integration tests of the modules folder and user
           - test_group: "integration_group1"
-            test_modules: "folder user"
-          # Integration test group 2
+          # All other integration tests
           - test_group: "integration_group2"
-            test_modules: "database document sql_test chat search"
           # All other rust-lib crate tests
           - test_group: "other_crates"
-            test_modules: ""
     steps:
       - name: Maximize build space
         if: runner.environment == 'github-hosted'
@@ -519,14 +516,27 @@ jobs:
                 --no-default-features --features="dart" workspace_plan::tests \
                 -- --include-ignored
             fi
-            # Run integration tests module by module
-            for module in ${{ matrix.test_modules }}; do
-              echo "==> Testing module: ${module}"
-              DISABLE_CI_TEST_LOG="true" cargo test \
-                -p event-integration-test \
-                --no-default-features --features="dart" "${module}" \
-                -- --skip local_ai_test --test-threads=2
-            done
+            # The start of its name puts each test into exactly one group. A plain
+            # filter such as "database" also matches names in other modules, and
+            # tests that match no filter would never run.
+            cargo test -p event-integration-test --no-default-features --features="dart" \
+              -- --list --format terse > "$RUNNER_TEMP/integration-tests"
+            tests=()
+            while IFS= read -r test; do
+              case "$test" in
+                *local_ai_test*) continue ;;
+                folder::*": test" | user::*": test") group=integration_group1 ;;
+                *": test") group=integration_group2 ;;
+                *) continue ;;
+              esac
+              if [ "$group" = "${{ matrix.test_group }}" ]; then tests+=("${test%: test}"); fi
+            done < "$RUNNER_TEMP/integration-tests"
+            echo "==> Running ${#tests[@]} integration tests"
+            # Without names, cargo would run the tests of both groups.
+            [ "${#tests[@]}" -gt 0 ] || { echo "::error::Found no integration tests"; exit 1; }
+            DISABLE_CI_TEST_LOG="true" cargo test \
+              -p event-integration-test --no-default-features --features="dart" \
+              -- --exact --test-threads=2 "${tests[@]}"
           fi
 
       - name: Show sccache stats

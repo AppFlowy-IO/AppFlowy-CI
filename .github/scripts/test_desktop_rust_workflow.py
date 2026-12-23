@@ -1,7 +1,10 @@
 """Exercise runner selection and isolation in the shared Desktop Rust workflow."""
 
+import os
 from pathlib import Path
 import shlex
+import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -64,16 +67,13 @@ class DesktopRustRunnerTest(unittest.TestCase):
         self.assertEqual(set(self.jobs), {"lint", "test"})
         self.assertEqual(self.jobs["test"]["env"]["TZ"], "America/Los_Angeles")
         matrix = self.jobs["test"]["strategy"]["matrix"]["include"]
-        self.assertCountEqual([(row["test_group"], row["test_modules"]) for row in matrix], [
-            ("integration_group1", "folder user"),
-            ("integration_group2", "database document sql_test chat search"),
-            ("other_crates", ""),
-        ])
+        self.assertCountEqual([row["test_group"] for row in matrix],
+                              ["integration_group1", "integration_group2", "other_crates"])
         for name, job in self.jobs.items():
             steps = job["steps"]
             common = "\n".join(step.get("run", "") for step in steps if "if" not in step)
             checks = ("cargo fmt", "cargo clippy") if name == "lint" else (
-                "cargo test", "--exclude event-integration-test", "${{ matrix.test_modules }}",
+                "cargo test", "--exclude event-integration-test", "${{ matrix.test_group }}",
             )
             for check in ("cargo check", *checks):
                 self.assertIn(check, common)
@@ -98,6 +98,42 @@ class DesktopRustRunnerTest(unittest.TestCase):
                             context["steps"] = {"host": {"outcome": outcome}}
                             self.assertEqual(evaluate_expression(cleanup["if"], context),
                                              active and outcome != "skipped")
+
+    def run_tests_step(self, group, listed):
+        """Run the real step with a cargo that lists these tests. Return how it is then asked to run them."""
+        step, = [step for step in self.jobs["test"]["steps"] if step.get("name") == "Run Tests"]
+        with tempfile.TemporaryDirectory() as temp:
+            cargo, asked = Path(temp, "cargo"), Path(temp, "asked")
+            cargo.write_text(f"""#!/bin/bash
+case " $* " in
+  *" --list "*) cat <<'EOF'
+{listed}
+EOF
+  ;;
+  *" --exact "*) printf '%s\\n' "$@" >> {asked} ;;
+esac
+""")
+            cargo.chmod(0o700)
+            result = subprocess.run(
+                ["bash", "-e", "-c", render_expression(step["run"], {"matrix": {"test_group": group}})],
+                env={"PATH": f"{temp}:{os.environ['PATH']}", "RUNNER_TEMP": temp}, capture_output=True, text=True)
+            return result, asked.read_text().splitlines() if asked.exists() else []
+
+    def test_every_integration_test_runs_once(self):
+        first = ["folder::local_test::duplicate_document_embedded_database_test", "user::af_cloud_test::chat_search"]
+        second = ["database::af_cloud::user_folder_test", "document::edit_test", "local_grid_retains_labels",
+                  "src/lib.rs - example (line 3)", "database_sync_transport::folder::retry"]
+        listed = "\n".join([*(f"{name}: test" for name in [*second, "chat::local_ai_test::answer", *first]),
+                            "folder::speed: benchmark", "", "8 tests, 1 benchmark"])
+        for group, expected in (("integration_group1", first), ("integration_group2", second)):
+            with self.subTest(group=group):
+                result, arguments = self.run_tests_step(group, listed)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(arguments[arguments.index("--"):], ["--", "--exact", "--test-threads=2", *expected])
+                self.assertIn(f"Running {len(expected)} integration tests", result.stdout)
+                result, arguments = self.run_tests_step(group, "0 tests, 0 benchmarks")
+                self.assertEqual((result.returncode, arguments), (1, []))
+                self.assertIn("Found no integration tests", result.stdout)
 
     def test_document_fixture_dependencies_are_fetched_before_tests_without_passing_credentials(self):
         steps = self.jobs["test"]["steps"]
