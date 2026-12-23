@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -99,25 +100,31 @@ class DesktopRustRunnerTest(unittest.TestCase):
                             self.assertEqual(evaluate_expression(cleanup["if"], context),
                                              active and outcome != "skipped")
 
-    def run_tests_step(self, group, listed):
-        """Run the real step with a cargo that lists these tests. Return how it is then asked to run them."""
+    def run_tests_step(self, group, listed, failing=None):
+        """Run the real step with a cargo that lists these tests. Return the names that each process is asked to run."""
         step, = [step for step in self.jobs["test"]["steps"] if step.get("name") == "Run Tests"]
         with tempfile.TemporaryDirectory() as temp:
-            cargo, asked = Path(temp, "cargo"), Path(temp, "asked")
-            cargo.write_text(f"""#!/bin/bash
-case " $* " in
-  *" --list "*) cat <<'EOF'
-{listed}
-EOF
-  ;;
-  *" --exact "*) printf '%s\\n' "$@" >> {asked} ;;
-esac
+            cargo = Path(temp, "cargo")
+            cargo.write_text(f"""#!{sys.executable}
+import os, sys
+if "--list" in sys.argv:
+    print({listed!r})
+elif "--exact" in sys.argv:
+    options = sys.argv[sys.argv.index("--") + 1:]
+    assert options[:2] == ["--exact", "--test-threads=2"]
+    names = options[2:]
+    with open(f"{temp}/asked-{{os.getpid()}}", "w") as asked:
+        asked.write("\\n".join(names))
+    for name in names:
+        print(f"test {{name}} ... " + ("FAILED" if name == {failing!r} else "ok"))
+    if {failing!r} in names:
+        sys.exit("thread '{failing}' panicked at src/lib.rs")
 """)
             cargo.chmod(0o700)
             result = subprocess.run(
                 ["bash", "-e", "-c", render_expression(step["run"], {"matrix": {"test_group": group}})],
                 env={"PATH": f"{temp}:{os.environ['PATH']}", "RUNNER_TEMP": temp}, capture_output=True, text=True)
-            return result, asked.read_text().splitlines() if asked.exists() else []
+            return result, [asked.read_text().splitlines() for asked in Path(temp).glob("asked-*")]
 
     def test_every_integration_test_runs_once(self):
         first = ["folder::local_test::duplicate_document_embedded_database_test", "user::af_cloud_test::chat_search"]
@@ -127,13 +134,28 @@ esac
                             "folder::speed: benchmark", "", "8 tests, 1 benchmark"])
         for group, expected in (("integration_group1", first), ("integration_group2", second)):
             with self.subTest(group=group):
-                result, arguments = self.run_tests_step(group, listed)
+                result, processes = self.run_tests_step(group, listed)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(arguments[arguments.index("--"):], ["--", "--exact", "--test-threads=2", *expected])
+                self.assertEqual(len(processes), min(4, len(expected)))
+                self.assertCountEqual([name for names in processes for name in names], expected)
                 self.assertIn(f"Running {len(expected)} integration tests", result.stdout)
-                result, arguments = self.run_tests_step(group, "0 tests, 0 benchmarks")
-                self.assertEqual((result.returncode, arguments), (1, []))
+                for name in expected:
+                    self.assertEqual(result.stdout.splitlines().count(f"test {name} ... ok"), 1)
+                result, processes = self.run_tests_step(group, "0 tests, 0 benchmarks")
+                self.assertEqual((result.returncode, processes), (1, []))
                 self.assertIn("Found no integration tests", result.stdout)
+
+    def test_a_failed_integration_test_fails_the_job_and_is_named(self):
+        names = [f"document::test_{number}" for number in range(9)]
+        listed = "\n".join(f"{name}: test" for name in names)
+        for failing in (names[0], names[7]):
+            with self.subTest(failing=failing):
+                result, processes = self.run_tests_step("integration_group2", listed, failing)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertCountEqual([name for part in processes for name in part], names)
+                self.assertEqual(result.stdout.count("panicked at"), 1)
+                self.assertEqual([line for line in result.stdout.splitlines() if line.startswith("::error")],
+                                 [f"::error title=Failed test::{failing}"])
 
     def test_document_fixture_dependencies_are_fetched_before_tests_without_passing_credentials(self):
         steps = self.jobs["test"]["steps"]

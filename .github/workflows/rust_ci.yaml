@@ -534,9 +534,33 @@ jobs:
             echo "==> Running ${#tests[@]} integration tests"
             # Without names, cargo would run the tests of both groups.
             [ "${#tests[@]}" -gt 0 ] || { echo "::error::Found no integration tests"; exit 1; }
-            DISABLE_CI_TEST_LOG="true" cargo test \
-              -p event-integration-test --no-default-features --features="dart" \
-              -- --exact --test-threads=2 "${tests[@]}"
+            # Cloud tests in the same process wait for each other. Four processes
+            # run four of them at a time.
+            parts=()
+            for part in 0 1 2 3; do
+              names=()
+              for ((i = part; i < ${#tests[@]}; i += 4)); do names+=("${tests[i]}"); done
+              [ "${#names[@]}" -gt 0 ] || break
+              # The subshell passes on that cargo failed. Waiting for a pipeline
+              # can return the status of its last command instead.
+              (
+                set -o pipefail
+                DISABLE_CI_TEST_LOG="true" cargo test \
+                  -p event-integration-test --no-default-features --features="dart" \
+                  -- --exact --test-threads=2 "${names[@]}" 2>&1 \
+                  | tee "$RUNNER_TEMP/tests-$part" | grep --line-buffered '^test .* \.\.\. '
+              ) &
+              parts+=("$!")
+            done
+            failed=()
+            for part in "${!parts[@]}"; do wait "${parts[part]}" || failed+=("$part"); done
+            for part in "${failed[@]}"; do
+              echo "::group::Complete output of part $part, which failed"
+              cat "$RUNNER_TEMP/tests-$part"
+              echo "::endgroup::"
+              sed -n 's/^test \(.*\) \.\.\. FAILED$/::error title=Failed test::\1/p' "$RUNNER_TEMP/tests-$part"
+            done
+            [ "${#failed[@]}" -eq 0 ] || exit 1
           fi
 
       - name: Show sccache stats
