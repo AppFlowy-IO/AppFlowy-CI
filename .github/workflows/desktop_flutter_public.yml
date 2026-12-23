@@ -307,6 +307,11 @@ jobs:
             bash "$GITHUB_WORKSPACE/.github/scripts/desktop_public_pub.sh"
           fi
 
+      # The summary of failed tests reads from the kernel's log which signal ended an app.
+      - name: Let the kernel log crashes
+        if: matrix.suite == 'cloud' || matrix.suite == 'desktop'
+        run: sudo sysctl -q kernel.print-fatal-signals=1
+
       # Each test step prints its tests' names and results. Their other output stays on this VM.
       - name: Run calendar package tests
         if: matrix.suite == 'unit' && matrix.index == 0

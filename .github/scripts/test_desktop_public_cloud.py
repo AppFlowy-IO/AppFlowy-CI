@@ -100,6 +100,7 @@ EOF
     fi
   done
 fi
+[[ -z $REPORT ]] || echo "$REPORT" > "$RUNNER_TEMP/desktop-cloud/results/test-events.jsonl"
 echo "$MESSAGE"
 exit "${FLUTTER_EXIT:-0}"
 """)
@@ -210,6 +211,10 @@ exit "${FLUTTER_EXIT:-0}"
         self.invoke("test", MESSAGE=message, FLUTTER_EXIT="1")
         (self.state / "results").rename(self.state / "first")
         self.invoke("test", success=False, MESSAGE=message + "\n❌ case (failed)", FLUTTER_EXIT="1")
+        (self.state / "results").rename(self.state / "second")
+        # The app ended midway. Flutter's text doesn't tell.
+        self.invoke("test", success=False, MESSAGE=message, FLUTTER_EXIT="1",
+                    REPORT='{"testID":1,"result":"error","skipped":false,"hidden":false,"type":"testDone","time":9}')
 
 
 if __name__ == "__main__":

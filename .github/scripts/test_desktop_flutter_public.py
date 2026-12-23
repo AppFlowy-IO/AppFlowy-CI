@@ -596,8 +596,9 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         step = STEPS[SUMMARY]
         self.assertEqual(step["env"], {"TEST_SUITE": "${{ matrix.suite }}"})
         self.assertIn(f"steps.{suite}_tests.outcome == 'failure'", step["if"])
+        self.stub("sudo", '[[ "$*" == "-n dmesg" ]] && cat "$RUNNER_TEMP/kernel"')
         result = subprocess.run(["/bin/bash", "-e", "-c", step["run"]], cwd=ROOT, check=True,
-                                env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(self.root),
+                                env={"PATH": f"{self.root}:{os.environ['PATH']}", "RUNNER_TEMP": str(self.root),
                                      "GITHUB_WORKSPACE": str(self.root), "TEST_SUITE": suite},
                                 text=True, capture_output=True, timeout=5)
         self.assertEqual(result.stderr, "")
@@ -656,6 +657,27 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertEqual(self.summary("cloud"), "Cloud cases enumerated=14, last case with app phase=0, "
                          "failed ordinals=1,2,3,4,5,6,7,8,9,10,11,12, first failed case=1, failed=14, "
                          "report=missing, categories=timeout")
+
+    def test_summary_names_the_signal_that_ended_an_app(self):
+        log = STEPS["Let the kernel log crashes"]
+        self.assertEqual(log["run"], "sudo sysctl -q kernel.print-fatal-signals=1")
+        self.assertEqual(log["if"], "matrix.suite == 'cloud' || matrix.suite == 'desktop'")
+        names = list(STEPS)
+        self.assertLess(names.index("Let the kernel log crashes"), min(names.index(DESKTOP), names.index(CLOUD)))
+        (self.root / "desktop-events.jsonl").touch()
+        (self.root / "kernel").write_text("""\
+[    1.000000] systemd[1]: Started a service.
+[  486.035815] tokio-runtime-w[680911]: segfault at 8 ip 000079d22c982ac1 sp 00007ffe36d00898 error 6 in \
+libdart_ffi.so[79d22c000000+5a00000] likely on CPU 1 (core 0, socket 0)
+[  486.035834] AppFlowy: tokio-runtime-w: potentially unexpected fatal signal 11.
+[  486.035837] CPU: 1 PID: 680911 Comm: tokio-runtime-w Not tainted 6.8.0-155-generic #155-Ubuntu
+[  487.035815] DartWorker[42]: segfault at 8 ip 000079d22c982ac1 sp 00007ffe36d00898 error 6 likely on CPU 1
+[  488.879825] AppFlowy: ::error::a: potentially unexpected fatal signal 6.
+[  489.000000] Out of memory: Killed process 77 (AppFlowy) total-vm:9000kB, anon-rss:8000kB
+""")
+        self.assertEqual(self.summary("desktop").partition("categories=")[2],
+                         "out of memory in AppFlowy, segfault in libdart_ffi.so+982ac1 of tokio-runtime-w, "
+                         "segfault in unknown code of DartWorker, signal 6 in --error--a")
 
     def test_pdf_ui_gate_requires_the_actual_non_skipped_test(self):
         gate = "Run the required Linux PDF UI tests"
