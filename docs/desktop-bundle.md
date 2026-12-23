@@ -25,7 +25,10 @@ job across token refreshes. See the [OIDC claims](https://docs.github.com/en/act
    requires a new delivery. The service streams without redirecting clients.
    Up to 20 jobs download at the same time, because many more connections slow
    each other down until some stand still. The others get status 429 after a
-   minute without a turn and ask again. This does not consume their claim. A
+   minute without a turn and ask again. This does not consume their claim. The
+   jobs with the longest tests go first: unit shards and most Cloud suites, then
+   the desktop runners, then the PDF worker and the short Cloud suites. Each job
+   states its turn itself, because this decides only who waits. A
    Cloud job gets its database snapshot without waiting again. The service
    closes a connection only after Tailscale Serve has read everything. The
    operating system would otherwise give up on a slow worker's connection and

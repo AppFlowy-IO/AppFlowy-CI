@@ -36,6 +36,8 @@ FULL_TTL = 90 * 60
 DOWNLOADS = 20
 # A worker without a turn has to ask again. This does not consume its claim.
 TURN_SECONDS = 60
+# The workers of a matrix ask within about this time of each other.
+ARRIVAL_SECONDS = 20
 # A worker notices a silent connection itself. This side only sees that 260 to 590 KB
 # have left the buffers, so a slow connection would look silent much earlier.
 SEND_SECONDS = 2 * TRANSFER_IDLE_SECONDS
@@ -145,6 +147,8 @@ class Bundle:
         self.lock = threading.RLock()
         self.counted = threading.Condition(self.lock)
         self.transfers = Counter()
+        self.waiting = []
+        self.opened = None
         self.claims = {}
         self.unread = {}
         self.unsent = {}
@@ -177,7 +181,7 @@ class Bundle:
             self.discovery = job
             return self.plan
 
-    def claim(self, job, *, ios=False):
+    def claim(self, job, *, ios=False, turn=1):
         if ios != (self.platform == "ios"):
             raise Denied(403)
         # The signed identity has no matrix index. Check the four simulator
@@ -190,7 +194,7 @@ class Bundle:
             except ValueError:
                 raise Denied(403) from None
         with self.lock:
-            self._wait_for_turn()
+            self._wait_for_turn(turn)
             if self.discovery in (None, job):
                 raise Denied(403)
             if job in self.claims or len(self.claims) >= self.expected:
@@ -201,16 +205,25 @@ class Bundle:
                 self.ios_claims[job] = index
             return self._open(job)
 
-    def _wait_for_turn(self):
-        end = time.monotonic() + TURN_SECONDS
-        while True:
-            self._require_active()
-            if len(self.transfers) < DOWNLOADS:
-                return
-            left = end - time.monotonic()
-            if left <= 0:
-                raise Denied(429)
-            self.counted.wait(min(1, left))
+    def _wait_for_turn(self, turn):
+        """Workers with a lower turn go first. Turn 1 is for the longest tests."""
+        start = time.monotonic()
+        # Leave the first places to workers of turn 1 that are still on their way.
+        self.opened = self.opened or start + ARRIVAL_SECONDS
+        self.waiting.append(turn)
+        try:
+            while True:
+                self._require_active()
+                now = time.monotonic()
+                next_one = turn == min(self.waiting) and (turn == 1 or now >= self.opened)
+                if next_one and len(self.transfers) < DOWNLOADS:
+                    return
+                left = start + TURN_SECONDS - now
+                if left <= 0:
+                    raise Denied(429)
+                self.counted.wait(min(1, left))
+        finally:
+            self.waiting.remove(turn)
 
     def leave(self, job):
         """Count a finished or broken transfer. A job without any makes room for the next one."""
@@ -371,7 +384,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, len(data))
                 self.wfile.write(data)
             elif self.command == "GET" and self.path in (bundle.path + "/bundle", bundle.path + "/ios"):
-                self.transfer(bundle, job, bundle.claim(job, ios=self.path.endswith("/ios")))
+                # Workers state their own turn. It decides only who waits.
+                turn = re.fullmatch("[1-9]", self.headers.get("X-Bundle-Turn", ""))
+                self.transfer(bundle, job, bundle.claim(job, ios=self.path.endswith("/ios"),
+                                                        turn=int(turn[0]) if turn else 1))
             elif self.command == "POST" and self.path == bundle.path + "/fixture":
                 self.transfer(bundle, job, bundle.claim_fixture(job, receipt))
             elif self.command == "POST" and (part := PART.fullmatch(self.path.removeprefix(bundle.path))):

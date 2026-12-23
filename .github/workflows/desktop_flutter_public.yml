@@ -143,10 +143,14 @@ jobs:
                       any(not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name)
                           for name in cloud) or len(set(cloud)) != len(cloud) or "pdf_export" not in cloud):
                   raise SystemExit("Invalid Cloud suite list")
-              tests = [{"suite": "unit", "index": i} for i in range(int(os.environ["UNIT_SHARDS"]))]
-              tests.extend({"suite": "desktop", "index": i} for i in sorted(runners))
-              tests.append({"suite": "PDF", "index": "UI"})
-              tests.extend({"suite": "cloud", "index": name} for name in cloud)
+              # All jobs share one line for their downloads. The jobs with the longest tests
+              # go first, or the whole run waits for one that got its project last.
+              short = {"chart_editing", "chart_filters", "pdf_export", "timeline"}
+              tests = [{"suite": "unit", "index": i, "turn": 1} for i in range(int(os.environ["UNIT_SHARDS"]))]
+              tests.extend({"suite": "desktop", "index": i, "turn": 2} for i in sorted(runners))
+              tests.append({"suite": "PDF", "index": "UI", "turn": 3})
+              tests.extend({"suite": "cloud", "index": name, "turn": 3 if name in short else 1} for name in cloud)
+              tests.sort(key=lambda test: test["turn"])
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print("platform=" + platform, file=output)
               print("flutter=" + version, file=output)
@@ -208,6 +212,7 @@ jobs:
         env:
           DESKTOP_BUNDLE_ORIGIN: ${{ vars.DESKTOP_BUNDLE_ORIGIN }}
           CLOUD_TEST_SUITE: ${{ matrix.suite == 'cloud' && matrix.index || matrix.suite == 'ios' && matrix.index == 4 && 'ios-4' || '' }}
+          DESKTOP_TURN: ${{ matrix.turn }}
         run: python3 -I -B .github/scripts/verify_desktop_flutter.py desktop
 
       - *leave_tailnet

@@ -60,6 +60,7 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
             "DESKTOP_BUNDLE_ORIGIN": "${{ vars.DESKTOP_BUNDLE_ORIGIN }}",
             "CLOUD_TEST_SUITE": "${{ matrix.suite == 'cloud' && matrix.index || "
                                 "matrix.suite == 'ios' && matrix.index == 4 && 'ios-4' || '' }}",
+            "DESKTOP_TURN": "${{ matrix.turn }}",
         })
         self.assertEqual(str(FLOW).count("CLOUD_TEST_SUITE"), 2)
         self.assertEqual([step["name"] for step in JOBS["discover"]["steps"][2:]],
@@ -470,13 +471,14 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertEqual(outputs["flutter"], "3.4.5")
         self.assertEqual(outputs["platform"], "linux")
         cases = json.loads(outputs["matrix"])["include"]
-        self.assertEqual([(case["suite"], case["index"]) for case in cases], [
-            ("unit", 0), ("unit", 1), ("unit", 2), ("unit", 3), ("desktop", 2), ("desktop", 12), ("PDF", "UI"),
-            *(("cloud", name) for name in SUITES),
+        long = [name for name in SUITES if name != "pdf_export"]
+        self.assertEqual([(case["turn"], case["suite"], case["index"]) for case in cases], [
+            *((1, "unit", index) for index in range(4)), *((1, "cloud", name) for name in long),
+            (2, "desktop", 2), (2, "desktop", 12), (3, "PDF", "UI"), (3, "cloud", "pdf_export"),
         ])
         selector = STEPS[DOWNLOAD]["env"]["CLOUD_TEST_SUITE"][3:-2]
         self.assertEqual([evaluate_expression(selector, {"matrix": case}) for case in cases],
-                         [""] * 7 + SUITES)
+                         [""] * 4 + long + [""] * 3 + ["pdf_export"])
         guard = STEPS["Run calendar package tests"]["if"]
         self.assertEqual([case for case in cases if evaluate_expression(guard, {"matrix": case})], [cases[0]])
 
