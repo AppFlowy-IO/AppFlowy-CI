@@ -253,6 +253,8 @@ class Client:
                           "fixture": "fixture download", "verified": "receipt"}[operation]
         if receipt:
             headers["X-Bundle-Receipt"] = receipt
+        if operation == "bundle" and os.environ.get("DESKTOP_TURN"):
+            headers["X-Bundle-Turn"] = os.environ["DESKTOP_TURN"]
         request = urllib.request.Request(f"{self.endpoint}/{operation}", headers=headers,
                                          data=b"" if receipt else None)
         timeout = 90 if operation in {"plan", "verified"} else TRANSFER_IDLE_SECONDS

@@ -143,10 +143,14 @@ jobs:
                       any(not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name)
                           for name in cloud) or len(set(cloud)) != len(cloud) or "pdf_export" not in cloud):
                   raise SystemExit("Invalid Cloud suite list")
-              tests = [{"suite": "unit", "index": i} for i in range(int(os.environ["UNIT_SHARDS"]))]
-              tests.extend({"suite": "desktop", "index": i} for i in sorted(runners))
-              tests.append({"suite": "PDF", "index": "UI"})
-              tests.extend({"suite": "cloud", "index": name} for name in cloud)
+              # All jobs share one line for their downloads. The jobs with the longest tests
+              # go first, or the whole run waits for one that got its project last.
+              short = {"chart_editing", "chart_filters", "pdf_export", "timeline"}
+              tests = [{"suite": "unit", "index": i, "turn": 1} for i in range(int(os.environ["UNIT_SHARDS"]))]
+              tests.extend({"suite": "desktop", "index": i, "turn": 2} for i in sorted(runners))
+              tests.append({"suite": "PDF", "index": "UI", "turn": 3})
+              tests.extend({"suite": "cloud", "index": name, "turn": 3 if name in short else 1} for name in cloud)
+              tests.sort(key=lambda test: test["turn"])
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print("platform=" + platform, file=output)
               print("flutter=" + version, file=output)
@@ -198,6 +202,17 @@ jobs:
       - *checkout
       - *join_tailnet
       - *check_tailnet
+      # Most jobs wait minutes for their project. Fetch the signed Ubuntu packages meanwhile,
+      # but install none of them before the project is verified and the network is left.
+      - name: Start to download the Linux dependencies
+        if: github.ref_type == 'tag'
+        working-directory: .
+        env: &test_suite
+          TEST_SUITE: ${{ matrix.suite }}
+        run: |
+          nohup bash .github/scripts/desktop_public_apt.sh download \
+            > "$RUNNER_TEMP/apt-download.log" 2>&1 < /dev/null &
+
       # Each matrix worker has a fresh checkout. Verify before any project code runs.
       - &transfer
         name: Download and verify the temporary project and native libraries
@@ -208,6 +223,7 @@ jobs:
         env:
           DESKTOP_BUNDLE_ORIGIN: ${{ vars.DESKTOP_BUNDLE_ORIGIN }}
           CLOUD_TEST_SUITE: ${{ matrix.suite == 'cloud' && matrix.index || matrix.suite == 'ios' && matrix.index == 4 && 'ios-4' || '' }}
+          DESKTOP_TURN: ${{ matrix.turn }}
         run: python3 -I -B .github/scripts/verify_desktop_flutter.py desktop
 
       - *leave_tailnet
@@ -246,37 +262,8 @@ jobs:
         if: github.ref_type == 'tag'
         timeout-minutes: 12
         working-directory: .
-        env:
-          NEEDS_CLOUD: ${{ matrix.suite == 'cloud' }}
-          DESKTOP_SUITE: ${{ matrix.suite == 'desktop' }}
-        run: |
-          apt_tool() {
-            sudo --preserve-env=GITHUB_ACTIONS,RUNNER_OS python3 -I -B \
-              .github/scripts/configure_flutter_apt.py "$@"
-          }
-          apt_tool --network-only
-          apt_tool --fetch update
-          packages=(
-            build-essential libsqlite3-dev libssl-dev clang cmake ninja-build pkg-config
-            libgtk-3-dev libcurl4-openssl-dev libepoxy-dev keybinder-3.0 libnotify-dev
-            libwayland-cursor0 libwayland-client0 libwayland-egl1 unzip liblzma-dev
-            libmpv-dev mpv libasound2-dev libunwind-dev libgstreamer1.0-dev
-            libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
-            xvfb xauth network-manager meson
-          )
-          if [[ "$NEEDS_CLOUD" == true ]]; then
-            packages+=(postgresql-client)
-          fi
-          # Follow the suite if it moves to another shard. Xvfb supplies a
-          # display but has no window manager to handle focus and placement.
-          if [[ "$DESKTOP_SUITE" == true ]] && grep -Fq 'desktop/settings/settings_runner.dart' \
-              "desktop/frontend/appflowy_flutter/integration_test/desktop_runner_$TEST_INDEX.dart"; then
-            packages+=(openbox x11-utils)
-            echo "DESKTOP_WINDOW_MANAGER=openbox" >> "$GITHUB_ENV"
-          fi
-          apt_tool --fetch install -y --download-only "${packages[@]}"
-          sudo apt-get install -y "${packages[@]}"
-          sudo apt-get clean
+        env: *test_suite
+        run: bash .github/scripts/desktop_public_apt.sh install
 
       # The trusted helper discards the Docker credentials before it returns.
       # Do this before any Flutter package hooks can run.
@@ -403,15 +390,10 @@ jobs:
         if: matrix.suite == 'desktop'
         timeout-minutes: 45
         run: |
-          python3 -I -B "$GITHUB_WORKSPACE/.github/scripts/desktop_public_results.py" "$RUNNER_TEMP/desktop-events.jsonl" $$ &
+          python3 -I -B "$GITHUB_WORKSPACE/.github/scripts/desktop_public_results.py" "$RUNNER_TEMP/"desktop-events-{1,2}.jsonl $$ &
           exec >"$RUNNER_TEMP/desktop.log" 2>&1
           unset GITHUB_ENV
-          dart run pdfrx:remove_wasm_modules
-          trap 'dart run pdfrx:remove_wasm_modules --revert' EXIT
-          xvfb-run -a -s "-screen 0 1280x1024x24" \
-            bash "$GITHUB_WORKSPACE/.github/scripts/desktop_public_display.sh" \
-            flutter test "integration_test/desktop_runner_$TEST_INDEX.dart" -d linux --no-pub \
-              --file-reporter=json:"$RUNNER_TEMP/desktop-events.jsonl"
+          bash "$GITHUB_WORKSPACE/.github/scripts/desktop_public_halves.sh"
 
       - name: Summarize failed tests without publishing test output
         if: >-
@@ -419,8 +401,7 @@ jobs:
           steps.desktop_tests.outcome == 'failure')
         working-directory: .
         timeout-minutes: 1
-        env:
-          TEST_SUITE: ${{ matrix.suite }}
+        env: *test_suite
         run: |
           unset GITHUB_ENV
           python3 -I -B .github/scripts/desktop_public_summary.py
@@ -438,9 +419,11 @@ jobs:
         run: |
           manifest="$RUNNER_TEMP/linux-media-runtime/manifest.json"
           if [[ -f "$manifest" ]]; then
-            cd build/linux/x64/debug/bundle/lib
-            test libmpv.so.2 -ef libmpv.so
-            test "$(sha256sum libmpv.so.2 | cut -d ' ' -f1)" = "$(jq -er .library_sha256 "$manifest")"
+            for app in . ../../frontend-2/appflowy_flutter; do
+              library="$app/build/linux/x64/debug/bundle/lib/libmpv.so"
+              test "$library.2" -ef "$library"
+              test "$(sha256sum "$library.2" | cut -d ' ' -f1)" = "$(jq -er .library_sha256 "$manifest")"
+            done
           fi
 
   ios:

@@ -25,7 +25,10 @@ job across token refreshes. See the [OIDC claims](https://docs.github.com/en/act
    requires a new delivery. The service streams without redirecting clients.
    Up to 20 jobs download at the same time, because many more connections slow
    each other down until some stand still. The others get status 429 after a
-   minute without a turn and ask again. This does not consume their claim. A
+   minute without a turn and ask again. This does not consume their claim. The
+   jobs with the longest tests go first: unit shards and most Cloud suites, then
+   the desktop runners, then the PDF worker and the short Cloud suites. Each job
+   states its turn itself, because this decides only who waits. A
    Cloud job gets its database snapshot without waiting again. The service
    closes a connection only after Tailscale Serve has read everything. The
    operating system would otherwise give up on a slow worker's connection and
@@ -54,6 +57,10 @@ is the SHA-256 of the compressed project that the worker verifies before
 extraction. Linux can start while the iOS libraries compile. Both runs can
 share a listener because each archive path selects its own OIDC verifier,
 job inventory and receipts. Removing one path leaves the other run active.
+
+While a Linux job waits for its project, it already
+[downloads its Ubuntu packages](../.github/scripts/desktop_public_apt.sh). It installs
+them after it has verified the project and left the private network.
 
 Discovery reads the platform and Flutter version. The Linux run also
 reads the desktop runners and Cloud manifest. It schedules four unit
@@ -90,14 +97,18 @@ The package reader and dispatch token stay on the private controller.
 ## Test results in the public log
 
 Every step that runs tests prints the name and result of each test
-[while it runs](../.github/scripts/desktop_public_results.py). In the unit
-shards the name follows the test's file. At the end the step repeats the
-tests that failed.
+[while it runs](../.github/scripts/desktop_public_results.py), and how long a
+passed test took. In the unit shards the name follows the test's file. At the
+end the step repeats the tests that failed.
+
+The desktop runners test [two apps at a time](../.github/scripts/desktop_public_halves.sh):
+one runs the first half of the runner's tests, the other one runs the rest.
+Both print their results to the same list.
 
 | Sign | Result |
 | --- | --- |
 | ✅ | Passed. The line says so if this took more than one try. |
-| ❌ | Failed. `loading` and a file means that the file did not compile or start. After `the app ended`, no later test of the job could run. They are only counted. |
+| ❌ | Failed. `loading` and a file means that the file did not compile or start. After `the app ended`, no later test of that app could run. They are only counted. |
 | ⏳ | Still running when the step stopped, for example at its time limit. |
 | ⏭️ | Skipped |
 

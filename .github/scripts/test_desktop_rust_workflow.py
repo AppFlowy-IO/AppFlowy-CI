@@ -100,6 +100,29 @@ class DesktopRustRunnerTest(unittest.TestCase):
                             self.assertEqual(evaluate_expression(cleanup["if"], context),
                                              active and outcome != "skipped")
 
+    def test_tests_are_built_before_they_wait_for_the_packaging(self):
+        steps = {step.get("name"): step for step in self.jobs["test"]["steps"]}
+        order = ["Build the tests", "Wait until YOGA has packed the Flutter project",
+                 "Run the complete PDF export regression targets", "Run Tests"]
+        self.assertEqual([name for name in steps if name in order], order)
+        for environment in ("self-hosted", "github-hosted"):
+            self.assertEqual(evaluate_expression(steps[order[1]]["if"], {"runner": {"environment": environment}}),
+                             environment == "self-hosted")
+
+        def cargo_options(name, group):
+            script = render_expression(steps[name]["run"], {"matrix": {"test_group": group}})
+            cargo = 'cargo() { options="$*"; echo "${options%% -- *}" >> "$RUNNER_TEMP/calls"; }\n'
+            with tempfile.TemporaryDirectory() as temp:
+                subprocess.run(["bash", "-c", cargo + script], env={**os.environ, "RUNNER_TEMP": temp}, capture_output=True)
+                return Path(temp, "calls").read_text().splitlines()
+
+        for group in ("other_crates", "integration_group1", "integration_group2"):
+            with self.subTest(group=group):
+                build, = cargo_options(order[0], group)
+                self.assertIn(" --no-run ", build)
+                # With other options, the last step would first have to build other files.
+                self.assertIn(build.replace(" --no-run", ""), cargo_options(order[3], group))
+
     def run_tests_step(self, group, listed, failing=None):
         """Run the real step with a cargo that lists these tests. Return the names that each process is asked to run."""
         step, = [step for step in self.jobs["test"]["steps"] if step.get("name") == "Run Tests"]

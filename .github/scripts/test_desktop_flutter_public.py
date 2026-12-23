@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -41,6 +42,7 @@ CALENDAR = "Run calendar package tests"
 UNIT = "Run unit tests"
 PDF = "Run the required Linux PDF UI tests"
 DESKTOP = "Run the desktop integration tests"
+PACKAGES = "Start to download the Linux dependencies"
 RESULTS = 'python3 -I -B "$GITHUB_WORKSPACE/.github/scripts/desktop_public_results.py" "$RUNNER_TEMP/'
 
 
@@ -59,12 +61,13 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
             "DESKTOP_BUNDLE_ORIGIN": "${{ vars.DESKTOP_BUNDLE_ORIGIN }}",
             "CLOUD_TEST_SUITE": "${{ matrix.suite == 'cloud' && matrix.index || "
                                 "matrix.suite == 'ios' && matrix.index == 4 && 'ios-4' || '' }}",
+            "DESKTOP_TURN": "${{ matrix.turn }}",
         })
         self.assertEqual(str(FLOW).count("CLOUD_TEST_SUITE"), 2)
         self.assertEqual([step["name"] for step in JOBS["discover"]["steps"][2:]],
                          [JOIN, READY, SYNTHETIC_PLAN, PLAN, LEAVE])
-        self.assertEqual([step["name"] for step in JOBS["test"]["steps"][2:8]],
-                         [JOIN, READY, DOWNLOAD, LEAVE, FIXTURE, "Install Flutter"])
+        self.assertEqual([step["name"] for step in JOBS["test"]["steps"][2:9]],
+                         [JOIN, READY, PACKAGES, DOWNLOAD, LEAVE, FIXTURE, "Install Flutter"])
         self.assertEqual(JOBS["discover"]["outputs"], {
             key: "${{ steps.plan.outputs." + key + " || steps.synthetic.outputs." + key + " }}"
             for key in ("flutter", "matrix", "platform")
@@ -152,7 +155,7 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertEqual(steps[:4], JOBS["test"]["steps"][:4])
         self.assertTrue(steps[4]["uses"].startswith("actions/setup-python@"))
         self.assertEqual(steps[4]["with"]["python-version"], "3.12")
-        self.assertEqual(steps[5:7], JOBS["test"]["steps"][4:6])
+        self.assertEqual(steps[5:7], JOBS["test"]["steps"][5:7])
         self.assertEqual(steps[7], STEPS["Install Flutter"])
         boot, runtime, images, test, cleanup = steps[8:]
         self.assertEqual(boot, {"name": "Boot iOS simulator", "timeout-minutes": 15,
@@ -322,7 +325,8 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
             if name in tests:
                 # Only the list of results starts before a step hides its output.
                 results, run = run.split("\n", 1)
-                self.assertTrue(results.startswith(RESULTS) and results.endswith('events.jsonl" $$ &'))
+                self.assertTrue(results.startswith(RESULTS))
+                self.assertRegex(results, r'events(\.jsonl"|-\{1,2\}\.jsonl) \$\$ &$')
             self.assertTrue(run.startswith('exec >"$RUNNER_TEMP/'))
         for step in JOBS["test"]["steps"]:
             if step.get("shell") == "bash":
@@ -347,7 +351,6 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
             DOWNLOAD, LEAVE, "Make space for Cloud images", "Install Linux dependencies", START, "Resolve Flutter dependencies",
             "Prepare PDFium", CLOUD, SUMMARY, CLEANUP)]
         self.assertEqual(order, sorted(order))
-        self.assertIn("postgresql-client", STEPS["Install Linux dependencies"]["run"])
         self.assertIn("always()", STEPS[CLEANUP]["if"])
         for name, mode in ((START, "start"), (CLOUD, "test"), (CLEANUP, "cleanup")):
             self.assertIn('bash "$GITHUB_WORKSPACE/.github/scripts/desktop_public_cloud.sh" ' + mode,
@@ -396,7 +399,8 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.app = self.root / "desktop/frontend/appflowy_flutter"
         self.app.mkdir(parents=True)
         self.stub("flutter", 'printf "%s\\\\0" "$@" > "$RUNNER_TEMP/args"; echo diagnostic; exit "$RESULT"')
-        self.stub("xvfb-run", 'shift 3; exec "$@"')
+        self.stub("xvfb-run", 'while [[ $1 == -* ]]; do [[ $1 == -a ]] || shift; shift; done; exec "$@"')
+        self.stub("dbus-run-session", '[[ $1 == -- ]] && shift && BUS=$$ exec "$@"')
         self.stub("dart", "exit 0")
 
     def stub(self, name, script):
@@ -419,7 +423,8 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         return run.returncode
 
     def test_only_synthetic_dependencies_can_resolve_without_a_lockfile(self):
-        self.assertEqual(STEPS["Install Linux dependencies"]["if"], "github.ref_type == 'tag'")
+        for name in (PACKAGES, "Install Linux dependencies"):
+            self.assertEqual(STEPS[name]["if"], "github.ref_type == 'tag'")
         for ref in (SMOKE, FULL, SYNTHETIC):
             self.assertEqual(self.step("Resolve Flutter dependencies", tag=ref), 0)
             args = (self.root / "args").read_text().split("\0")[:-1]
@@ -467,13 +472,14 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertEqual(outputs["flutter"], "3.4.5")
         self.assertEqual(outputs["platform"], "linux")
         cases = json.loads(outputs["matrix"])["include"]
-        self.assertEqual([(case["suite"], case["index"]) for case in cases], [
-            ("unit", 0), ("unit", 1), ("unit", 2), ("unit", 3), ("desktop", 2), ("desktop", 12), ("PDF", "UI"),
-            *(("cloud", name) for name in SUITES),
+        long = [name for name in SUITES if name != "pdf_export"]
+        self.assertEqual([(case["turn"], case["suite"], case["index"]) for case in cases], [
+            *((1, "unit", index) for index in range(4)), *((1, "cloud", name) for name in long),
+            (2, "desktop", 2), (2, "desktop", 12), (3, "PDF", "UI"), (3, "cloud", "pdf_export"),
         ])
         selector = STEPS[DOWNLOAD]["env"]["CLOUD_TEST_SUITE"][3:-2]
         self.assertEqual([evaluate_expression(selector, {"matrix": case}) for case in cases],
-                         [""] * 7 + SUITES)
+                         [""] * 4 + long + [""] * 3 + ["pdf_export"])
         guard = STEPS["Run calendar package tests"]["if"]
         self.assertEqual([case for case in cases if evaluate_expression(guard, {"matrix": case})], [cases[0]])
 
@@ -536,8 +542,50 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertEqual((self.app / ".sandbox/libdart_ffi.so").read_bytes(), b"fixture")
         (self.app / "packages/appflowy_calendar").mkdir(parents=True)
         self.assertEqual(self.step("Run calendar package tests", result=19), 19)
-        self.assertEqual(self.step("Run the desktop integration tests", 12, 23), 23)
-        self.assertIn("integration_test/desktop_runner_12.dart", (self.root / "args").read_text().split("\0"))
+
+    def test_desktop_tests_run_in_two_apps_at_a_time(self):
+        contract = "rust-lib/integration-test/pdf_export_contract.json"
+        (self.app.parent / contract).parent.mkdir(parents=True)
+        (self.app.parent / contract).touch()
+        self.stub("flutter", """
+            for argument in "$@"; do
+              if [[ $argument == --shard-index=* ]]; then half=$((${argument#*=} + 1)); fi
+            done
+            printf '%s\\n' "$PWD" "$BUS" "$TMPDIR" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$@" > "$RUNNER_TEMP/half-$half"
+            # Neither half can pass before the other one has started.
+            for _ in {1..80}; do [[ -e $RUNNER_TEMP/half-$((3 - half)) ]] && break; sleep 0.1; done
+            [[ -e $RUNNER_TEMP/half-$((3 - half)) ]] || exit 99
+            echo diagnostic
+            sleep "0.$half"
+            echo "half $half ended" >> "$RUNNER_TEMP/calls"
+            [[ $half != "$(cat "$RUNNER_TEMP/broken")" ]] || exit "$RESULT"
+        """)
+        self.stub("dart", 'echo "$*" >> "$RUNNER_TEMP/calls"')
+        other = self.root / "desktop/frontend-2/appflowy_flutter"
+        for broken in (0, 1, 2):
+            with self.subTest(broken=broken):
+                (self.root / "broken").write_text(str(broken))
+                self.assertEqual(self.step(DESKTOP, 12, 23), 23 if broken else 0)
+                halves = [(self.root / f"half-{half}").read_text().splitlines() for half in (1, 2)]
+                for half, (folder, app, lines) in enumerate(zip((self.app, other), ("1", "2"), halves), 1):
+                    self.assertEqual(Path(lines[0]), folder.resolve())
+                    self.assertTrue((folder.parent / contract).is_file())
+                    self.assertTrue(all(Path(path).is_dir() and f"desktop-app-{app}/" in path for path in lines[2:5]))
+                    self.assertEqual(lines[5:], [
+                        "test", "integration_test/desktop_runner_12.dart", "-d", "linux", "--no-pub",
+                        "--total-shards=2", f"--shard-index={half - 1}",
+                        f"--file-reporter=json:{self.root}/desktop-events-{half}.jsonl"])
+                # The app allows one instance per session bus.
+                self.assertNotEqual(halves[0][1], halves[1][1])
+                # Both apps use the package that this changes, so restore it after the last one.
+                before, *ended, after = (self.root / "calls").read_text().splitlines()
+                self.assertEqual((before, sorted(ended), after), (
+                    "run pdfrx:remove_wasm_modules", ["half 1 ended", "half 2 ended"],
+                    "run pdfrx:remove_wasm_modules --revert"))
+                (self.root / "calls").unlink()
+                shutil.rmtree(other.parent)
+                for half in (1, 2):
+                    (self.root / f"half-{half}").unlink()
 
     def test_each_test_step_lists_the_results_of_its_own_report(self):
         (self.app / "packages/appflowy_calendar").mkdir(parents=True)
@@ -562,20 +610,18 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         for number, name in enumerate((CALENDAR, UNIT, PDF, DESKTOP)):
             with self.subTest(step=name):
                 events = [{"type": "suite", "suite": {"id": 0, "path": "integration_test/runner.dart"}},
-                          {"type": "testStart", "test": {"id": 1, "name": f"test {number}", "suiteID": 0}},
+                          {"type": "testStart", "test": {"id": 1, "name": f"test {number}", "suiteID": 0}, "time": 0},
                           {"type": "print", "testID": 1, "message": "diagnostic"},
                           {"type": "testDone", "testID": 1, "result": "failure", "hidden": False, "skipped": False},
                           {"type": "done", "success": False}]
                 (self.root / "events").write_text("".join(json.dumps(event) + "\n" for event in events))
                 # The sixth unit test file belongs to shard 1.
                 self.assertNotEqual(self.step(name, index=1), 0)
-                self.assertEqual(self.output, f"❌ test {number} (failed)\n\n❌ Tests: 1 failed\n❌ test {number}\n")
+                count = 2 if name == DESKTOP else 1
+                self.assertEqual(self.output, f"❌ test {number} (failed)\n" * count +
+                                 f"\n❌ Tests: {count} failed\n" + f"❌ test {number}\n" * count)
 
     def test_window_manager_is_scoped_to_settings_and_preserves_flutter_exit_status(self):
-        install = STEPS["Install Linux dependencies"]["run"]
-        self.assertIn("desktop/settings/settings_runner.dart", install)
-        self.assertIn("packages+=(openbox x11-utils)", install)
-        self.assertIn("DESKTOP_WINDOW_MANAGER=openbox", install)
         self.stub("flutter", '[[ $FLUTTER_LINUX_RENDERER == software ]] || exit 1; '
                              'echo started > "$RUNNER_TEMP/args"; exit "$RESULT"')
         self.stub("openbox", 'exec /bin/sleep 30')
@@ -592,6 +638,51 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / "args").exists())
 
+    def packages(self, mode, suite="unit", index=3):
+        """Run one mode of the package script. Return its calls of the APT helper and of apt-get."""
+        calls = self.root / "calls"
+        calls.write_text("")
+        subprocess.run(["/bin/bash", ROOT / ".github/scripts/desktop_public_apt.sh", mode], cwd=self.root,
+                       env={"PATH": f"{self.root}:{os.environ['PATH']}", "RUNNER_TEMP": str(self.root),
+                            "GITHUB_ENV": str(self.root / "env"), "TEST_SUITE": suite, "TEST_INDEX": str(index)},
+                       capture_output=True, timeout=10)
+        return [line.rpartition("configure_flutter_apt.py ")[2] for line in calls.read_text().splitlines()]
+
+    def test_packages_are_fetched_early_and_installed_after_the_transfer(self):
+        for name, mode in ((PACKAGES, "download"), ("Install Linux dependencies", "install")):
+            self.assertIn("bash .github/scripts/desktop_public_apt.sh " + mode, STEPS[name]["run"])
+            self.assertEqual(STEPS[name]["env"], {"TEST_SUITE": "${{ matrix.suite }}"})
+        # The step ends at once and leaves the download running.
+        self.assertRegex(STEPS[PACKAGES]["run"], r'(?s)^nohup .*> "\$RUNNER_TEMP/apt-download.log" 2>&1 < /dev/null &\n$')
+        runner = self.root / "desktop/frontend/appflowy_flutter/integration_test/desktop_runner_3.dart"
+        runner.parent.mkdir(parents=True)
+        runner.write_text("import 'desktop/settings/settings_runner.dart' as settings;")
+        runner.with_name("desktop_runner_4.dart").write_text("")
+        (self.root / "apt-download.log").touch()
+        self.stub("flock", "exit 0")
+        self.stub("sudo", '''echo "$*" >> "$RUNNER_TEMP/calls"; [[ "$*" != *"--fetch update" || ! -e $RUNNER_TEMP/offline ]]''')
+
+        (self.root / "offline").touch()
+        self.assertEqual(self.packages("download"), ["--network-only", "--fetch update"])
+        (self.root / "offline").unlink()
+        calls = self.packages("download", "cloud")
+        self.assertEqual(calls[:2], ["--network-only", "--fetch update"])
+        self.assertRegex(calls[2], "^--fetch install -y --download-only .* postgresql-client$")
+        self.assertEqual(len(calls), 3)
+        for suite, index, extra in (("cloud", 3, "postgresql-client"), ("desktop", 3, "openbox x11-utils"),
+                                    ("desktop", 4, "meson"), ("unit", 3, "meson")):
+            with self.subTest(suite=suite, index=index):
+                (self.root / "env").write_text("")
+                fetch, install, clean = self.packages("install", suite, index)
+                self.assertRegex(fetch, f"^--fetch install -y --download-only .* {extra}$")
+                self.assertRegex(install, f"^apt-get install -y .* {extra}$")
+                self.assertEqual(clean, "apt-get clean")
+                self.assertEqual((self.root / "env").read_text(),
+                                 "DESKTOP_WINDOW_MANAGER=openbox\n" if "openbox" in extra else "")
+        # Without the early download, the install step fetches everything itself.
+        (self.root / "apt-updated").unlink()
+        self.assertEqual(self.packages("install")[:2], ["--network-only", "--fetch update"])
+
     def summary(self, suite):
         step = STEPS[SUMMARY]
         self.assertEqual(step["env"], {"TEST_SUITE": "${{ matrix.suite }}"})
@@ -605,7 +696,6 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         return result.stdout.strip()
 
     def test_desktop_failure_summary_does_not_publish_names_or_error_text(self):
-        self.assertIn("--file-reporter=json:", STEPS["Run the desktop integration tests"]["run"])
         events = [
             {"type": "testStart", "test": {"id": 2, "name": "loading /private/path"}},
             {"type": "testStart", "test": {"id": 6, "name": "private group (setUpAll)"}},
@@ -618,12 +708,21 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
             {"type": "testDone", "testID": 9, "result": "success"},
             {"type": "done", "success": None},
         ]
-        (self.root / "desktop-events.jsonl").write_text(
+        (self.root / "desktop-events-1.jsonl").write_text(
             "".join(json.dumps(e) + "\n" for e in events) + '{"private":')
-        (self.root / "desktop.log").write_text("Lost connection to device /private/path\n::error::private")
-        self.assertEqual(self.summary("desktop"), "Desktop cases enumerated=3, last case with app phase=1, "
-                         "failed ordinals=1, first failed case=1, failed=1, report=interrupted, "
+        (self.root / "desktop-1.log").write_text("Lost connection to device /private/path\n::error::private")
+        self.assertEqual(self.summary("desktop"), "Desktop cases enumerated=3, last case with app phase=1,0, "
+                         "failed ordinals=1, first failed case=1, failed=1, report=missing, "
                          "categories=device disconnected")
+        # The second app's report uses the same IDs. Its first test is number 4 of this runner.
+        events[4:5] = [{"type": "error", "testID": 7, "error": "private"},
+                       {"type": "testDone", "testID": 7, "result": "failure"}]
+        events[-1]["success"] = False
+        (self.root / "desktop-events-2.jsonl").write_text("\n".join(map(json.dumps, events)))
+        (self.root / "desktop-2.log").write_text("Expected: private")
+        self.assertEqual(self.summary("desktop"), "Desktop cases enumerated=6, last case with app phase=1,4, "
+                         "failed ordinals=1,4, first failed case=1, failed=2, report=interrupted, "
+                         "categories=assertion, device disconnected")
 
     def test_unit_failure_summary_uses_shard_file_positions_and_case_numbers(self):
         files = ["test/private_one.dart", "test/::warning::two.dart"]
@@ -664,7 +763,7 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertEqual(log["if"], "matrix.suite == 'cloud' || matrix.suite == 'desktop'")
         names = list(STEPS)
         self.assertLess(names.index("Let the kernel log crashes"), min(names.index(DESKTOP), names.index(CLOUD)))
-        (self.root / "desktop-events.jsonl").touch()
+        (self.root / "desktop-events-1.jsonl").touch()
         (self.root / "kernel").write_text("""\
 [    1.000000] systemd[1]: Started a service.
 [  486.035815] tokio-runtime-w[680911]: segfault at 8 ip 000079d22c982ac1 sp 00007ffe36d00898 error 6 in \
@@ -704,12 +803,13 @@ libc.so.6[185f3b,7f0c1a228000+195000] likely on CPU 1 (core 0, socket 0)
         manifest = self.root / "linux-media-runtime/manifest.json"
         manifest.parent.mkdir()
         manifest.write_text(json.dumps({"library_sha256": hashlib.sha256(b"fixture").hexdigest()}))
-        library = self.app / "build/linux/x64/debug/bundle/lib/libmpv.so.2"
-        library.parent.mkdir(parents=True)
-        library.write_bytes(b"fixture")
         gate = "Verify bundled media runtime"
-        self.assertNotEqual(self.step(gate), 0)
-        library.with_name("libmpv.so").symlink_to(library.name)
+        for app in (self.app, self.root / "desktop/frontend-2/appflowy_flutter"):
+            library = app / "build/linux/x64/debug/bundle/lib/libmpv.so.2"
+            library.parent.mkdir(parents=True)
+            library.write_bytes(b"fixture")
+            self.assertNotEqual(self.step(gate), 0)
+            library.with_name("libmpv.so").symlink_to(library.name)
         self.assertEqual(self.step(gate), 0)
         library.write_bytes(b"changed")
         self.assertNotEqual(self.step(gate), 0)

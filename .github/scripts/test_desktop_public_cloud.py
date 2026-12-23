@@ -69,7 +69,7 @@ case "$*" in
     ;;
   *' up -d --no-build --pull never') ;;
   *' port nginx 443') echo "${BINDING:-$NGINX_TLS_PORT}" ;;
-  *' down --volumes --remove-orphans') [[ $FAIL != teardown ]] ;;
+  *' down --volumes --remove-orphans --timeout 0') [[ $FAIL != teardown ]] ;;
   *) exit 20 ;;
 esac
 """)
@@ -93,8 +93,8 @@ if [[ $TEST_INDEX == pdf_export ]]; then
     if [[ $arg == --file-reporter=json:* ]]; then
       cat > "${arg#--file-reporter=json:}" <<EOF
 {"type":"suite","suite":{"path":"integration_test/desktop/cloud/cloud_runner.dart","id":0}}
-{"type":"testStart","test":{"name":"pdf contract","id":1,"suiteID":0}}
-{"type":"testDone","testID":1,"result":"success","skipped":${SKIPPED:-false}}
+{"type":"testStart","test":{"name":"pdf contract","id":1,"suiteID":0},"time":2000}
+{"type":"testDone","testID":1,"result":"success","skipped":${SKIPPED:-false},"time":9000}
 {"type":"done","success":true}
 EOF
     fi
@@ -131,7 +131,7 @@ exit "${FLUTTER_EXIT:-0}"
         self.assertIn("--dart-define=CLOUD_TEST_SUITE=workspace --dart-define=APPFLOWY_CLOUD_URL=https://localhost", calls)
         self.assertIn("integration_test/desktop/cloud/cloud_runner.dart", calls)
         self.assertIn("dart run pdfrx:remove_wasm_modules --revert", calls)
-        self.assertIn("down --volumes --remove-orphans", calls)
+        self.assertIn("down --volumes --remove-orphans --timeout 0", calls)
         self.assertNotIn("prune", calls)
         self.assertTrue(all(line.startswith("desktop-789: ") for line in calls.splitlines()))
 
@@ -200,7 +200,7 @@ exit "${FLUTTER_EXIT:-0}"
         result = subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], cwd=self.project, timeout=15,
                                 env={**self.env, "TEST_INDEX": "pdf_export", "MESSAGE": "private output"},
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
-        self.assertEqual(result.stdout, "✅ pdf contract\n\n🎉 Tests: 1 passed\n")
+        self.assertEqual(result.stdout, "✅ pdf contract (7 s)\n\n🎉 Tests: 1 passed\n")
         self.assertEqual(result.returncode, 0)
 
     def test_only_known_listener_cleanup_failure_is_tolerated(self):
