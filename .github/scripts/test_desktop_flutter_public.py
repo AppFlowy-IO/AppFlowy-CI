@@ -672,11 +672,14 @@ libdart_ffi.so[79d22c000000+5a00000] likely on CPU 1 (core 0, socket 0)
 [  486.035834] AppFlowy: tokio-runtime-w: potentially unexpected fatal signal 11.
 [  486.035837] CPU: 1 PID: 680911 Comm: tokio-runtime-w Not tainted 6.8.0-155-generic #155-Ubuntu
 [  487.035815] DartWorker[42]: segfault at 8 ip 000079d22c982ac1 sp 00007ffe36d00898 error 6 likely on CPU 1
+[  488.035815] AppFlowy[43]: segfault at 7f0c1a400000 ip 00007f0c1a385f3b sp 00007ffe36d00898 error 4 in \
+libc.so.6[185f3b,7f0c1a228000+195000] likely on CPU 1 (core 0, socket 0)
 [  488.879825] AppFlowy: ::error::a: potentially unexpected fatal signal 6.
 [  489.000000] Out of memory: Killed process 77 (AppFlowy) total-vm:9000kB, anon-rss:8000kB
 """)
         self.assertEqual(self.summary("desktop").partition("categories=")[2],
-                         "out of memory in AppFlowy, segfault in libdart_ffi.so+982ac1 of tokio-runtime-w, "
+                         "out of memory in AppFlowy, segfault in libc.so.6+185f3b of AppFlowy, "
+                         "segfault in libdart_ffi.so+982ac1 of tokio-runtime-w, "
                          "segfault in unknown code of DartWorker, signal 6 in --error--a")
 
     def test_pdf_ui_gate_requires_the_actual_non_skipped_test(self):

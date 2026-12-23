@@ -19,10 +19,12 @@ def crashes():
     except (OSError, subprocess.SubprocessError):
         return set()
     line, found = r"^\[[ .\d]+\] ", set()
-    for thread, address, library, start in re.findall(
-            line + r"(.+)\[\d+\]: segfault at \w+ ip (\w+) sp \w+ error \w+(?: in (\S+)\[(\w+)\+)?", kernel, re.M):
-        place = f"{library}+{int(address, 16) - int(start, 16):x}" if library else "unknown code"
-        found.add(f"segfault in {place} of {thread}")
+    # Since Linux 6.10, the brackets start with the place in the library: [place,start+size].
+    for thread, address, library, place, start in re.findall(
+            line + r"(.+)\[\d+\]: segfault at \w+ ip (\w+) sp \w+ error \w+"
+                   r"(?: in (\S+)\[(?:(\w+),)?(\w+)\+)?", kernel, re.M):
+        code = f"{library}+{place or format(int(address, 16) - int(start, 16), 'x')}" if library else "unknown code"
+        found.add(f"segfault in {code} of {thread}")
     for thread, number in re.findall(line + r".+: (.+): potentially unexpected fatal signal (\d+)\.", kernel, re.M):
         if number != "11":
             found.add(f"signal {number} in {thread}")
