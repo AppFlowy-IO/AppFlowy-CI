@@ -21,6 +21,7 @@ runs:
       id: local
       shell: bash
       run: |
+        python3 -I -B "$GITHUB_WORKSPACE/.github/scripts/desktop_public_results.py" "$RUNNER_TEMP/ios-local-events.jsonl" $$ &
         exec >/dev/null 2>&1
         unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STEP_SUMMARY
         python3 -I -B "$GITHUB_WORKSPACE/.github/scripts/desktop_public_ios.py" local
@@ -39,6 +40,7 @@ runs:
       if: ${{ !cancelled() && env.TEST_INDEX == '4' && steps.services.outcome == 'success' }}
       shell: bash
       run: |
+        python3 -I -B "$GITHUB_WORKSPACE/.github/scripts/desktop_public_results.py" "$RUNNER_TEMP/ios-cloud-events.jsonl" $$ &
         exec >/dev/null 2>&1
         unset ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL GITHUB_ENV GITHUB_OUTPUT GITHUB_PATH GITHUB_STEP_SUMMARY
         python3 -I -B "$GITHUB_WORKSPACE/.github/scripts/desktop_public_ios.py" cloud

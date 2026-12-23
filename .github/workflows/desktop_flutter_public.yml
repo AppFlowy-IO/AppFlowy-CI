@@ -307,19 +307,22 @@ jobs:
             bash "$GITHUB_WORKSPACE/.github/scripts/desktop_public_pub.sh"
           fi
 
+      # Each test step prints its tests' names and results. Their other output stays on this VM.
       - name: Run calendar package tests
         if: matrix.suite == 'unit' && matrix.index == 0
         run: |
+          python3 -I -B "$GITHUB_WORKSPACE/.github/scripts/desktop_public_results.py" "$RUNNER_TEMP/calendar-events.jsonl" $$ &
           exec >"$RUNNER_TEMP/calendar.log" 2>&1
           unset GITHUB_ENV
           cd packages/appflowy_calendar
-          flutter test --concurrency=1
+          flutter test --concurrency=1 --file-reporter=json:"$RUNNER_TEMP/calendar-events.jsonl"
 
       - name: Run unit tests
         id: unit_tests
         if: matrix.suite == 'unit'
         timeout-minutes: 45
         run: |
+          python3 -I -B "$GITHUB_WORKSPACE/.github/scripts/desktop_public_results.py" "$RUNNER_TEMP/unit-events.jsonl" $$ &
           exec >"$RUNNER_TEMP/unit.log" 2>&1
           unset GITHUB_ENV
           mkdir -p .sandbox
@@ -360,6 +363,7 @@ jobs:
         if: matrix.suite == 'PDF'
         timeout-minutes: 15
         run: |
+          python3 -I -B "$GITHUB_WORKSPACE/.github/scripts/desktop_public_results.py" "$RUNNER_TEMP/pdf/test-events.jsonl" $$ &
           exec >"$RUNNER_TEMP/pdf.log" 2>&1
           unset GITHUB_ENV
           test -s ../rust-lib/integration-test/pdf_export_contract.json
@@ -373,6 +377,7 @@ jobs:
         if: matrix.suite == 'cloud' && steps.cloud.outcome == 'success'
         timeout-minutes: 45
         run: |
+          python3 -I -B "$GITHUB_WORKSPACE/.github/scripts/desktop_public_results.py" "$RUNNER_TEMP/desktop-cloud/results/test-events.jsonl" $$ &
           exec >"$RUNNER_TEMP/cloud-test.log" 2>&1
           unset GITHUB_ENV
           bash "$GITHUB_WORKSPACE/.github/scripts/desktop_public_cloud.sh" test
@@ -392,6 +397,7 @@ jobs:
         if: matrix.suite == 'desktop'
         timeout-minutes: 45
         run: |
+          python3 -I -B "$GITHUB_WORKSPACE/.github/scripts/desktop_public_results.py" "$RUNNER_TEMP/desktop-events.jsonl" $$ &
           exec >"$RUNNER_TEMP/desktop.log" 2>&1
           unset GITHUB_ENV
           dart run pdfrx:remove_wasm_modules

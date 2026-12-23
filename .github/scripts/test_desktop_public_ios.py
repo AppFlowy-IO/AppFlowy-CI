@@ -149,7 +149,8 @@ if [[ -n $FAIL && "$*" == *"$FAIL"* ]]; then exit 7; fi
                 self.assertIn("pub get --enforce-lockfile", commands)
                 self.assertIn("build ios --simulator --debug --no-pub", commands)
                 self.assertEqual("--target integration_test/mobile_runner_4.dart -d fixture-simulator" in commands, i == 4)
-                self.assertIn(f"test integration_test/mobile_runner_{i}.dart -d fixture-simulator --no-pub", commands)
+                self.assertIn(f"test integration_test/mobile_runner_{i}.dart -d fixture-simulator --no-pub "
+                              f"--file-reporter=json:{self.temp}/ios-local-events.jsonl", commands)
                 self.assertNotIn("docker", commands)
                 (self.temp / "calls").unlink()
         self.assertEqual((self.temp / "mobile-intel-simulator.xcconfig").read_text().splitlines(), [
@@ -174,7 +175,8 @@ if [[ -n $FAIL && "$*" == *"$FAIL"* ]]; then exit 7; fi
         self.assertIn(" up -d --no-build --pull never", commands)
         self.assertIn("http://localhost/api/health", commands)
         self.assertIn("http://localhost:9000/minio/health/ready", commands)
-        self.assertIn("test integration_test/mobile_row_page_cloud_runner.dart -d fixture-simulator", commands)
+        self.assertIn("test integration_test/mobile_row_page_cloud_runner.dart -d fixture-simulator --no-pub "
+                      f"--file-reporter=json:{self.temp}/ios-cloud-events.jsonl", commands)
         self.assertIn(f"--dart-define-from-file={defines}", commands)
         self.assertIn("down --volumes --remove-orphans", commands)
         self.assertFalse(defines.exists())
@@ -213,7 +215,14 @@ if [[ -n $FAIL && "$*" == *"$FAIL"* ]]; then exit 7; fi
             self.assertNotIn(value, str(steps))
         for step in steps:
             if "run" in step:
-                self.assertTrue(step["run"].startswith("exec >/dev/null 2>&1"))
+                run = step["run"]
+                stage = run.split()[-1]
+                if stage in ("local", "cloud"):
+                    # Only the list of results starts before a step hides its output.
+                    results, run = run.split("\n", 1)
+                    self.assertEqual(results, 'python3 -I -B "$GITHUB_WORKSPACE/.github/scripts/desktop_public_results.py" '
+                                              f'"$RUNNER_TEMP/ios-{stage}-events.jsonl" $$ &')
+                self.assertTrue(run.startswith("exec >/dev/null 2>&1"))
                 self.assertIn("unset ACTIONS_ID_TOKEN_REQUEST_TOKEN", step["run"])
         for i in range(1, 5):
             ctx = {"env": {"TEST_INDEX": str(i)}, "steps": {}}

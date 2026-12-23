@@ -29,9 +29,8 @@ def summarize(root, suite):
     suites = {}
     positions = {}
     counts = Counter()
-    failed_positions = set()
     cases = {}
-    failed = set()
+    failed_tests = set()
     last_active = 0
     outcome = "missing"
     if events.is_file():
@@ -76,10 +75,10 @@ def summarize(root, suite):
                         last_active = cases[key]
                     # Crashes can truncate a report between error and testDone.
                     if kind == "error" or (kind == "testDone" and event.get("result") in ("failure", "error")):
-                        if key in cases:
-                            failed.add(cases[key])
-                        if key in positions:
-                            failed_positions.add(positions[key])
+                        failed_tests.add(key)
+                    elif kind == "testDone" and event.get("result") == "success":
+                        # The earlier errors belong to tries that Flutter repeated.
+                        failed_tests.discard(key)
 
     markers = {
         b"Desktop window manager unavailable": "window manager",
@@ -98,6 +97,8 @@ def summarize(root, suite):
         with log.open("rb") as stream:
             for line in stream:
                 labels.update(label for marker, label in markers.items() if marker in line)
+    failed = {cases[key] for key in failed_tests if key in cases}
+    failed_positions = {positions[key] for key in failed_tests if key in positions}
     # Only emit indices we computed, never IDs, titles, file paths or messages from the report.
     if suite == "unit":
         pairs = ",".join(f"{f}:{c}" for f, c in sorted(failed_positions)[:12])
