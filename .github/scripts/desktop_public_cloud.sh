@@ -132,7 +132,7 @@ run_suite() {
   dart run pdfrx:remove_wasm_modules
   trap 'dart run pdfrx:remove_wasm_modules --revert' EXIT
   xvfb-run -a -s "-screen 0 1280x1024x24" \
-    flutter test --no-pub -d linux --coverage \
+    flutter test --no-pub -d linux \
     --dart-define=CLOUD_TEST_SUITE="$TEST_INDEX" \
     --dart-define=APPFLOWY_CLOUD_URL="$APPFLOWY_CLOUD_URL" \
     --file-reporter=json:"$output/test-events.jsonl" \
