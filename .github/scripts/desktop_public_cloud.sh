@@ -162,7 +162,8 @@ run_suite() {
 cleanup() {
   local status=0
   if [[ -f $state/compose ]]; then
-    compose down --volumes --remove-orphans || status=1
+    # This VM ends with the job, so no service needs time to shut down.
+    compose down --volumes --remove-orphans --timeout 0 || status=1
   fi
   if [[ -f $state/ca.crt && -e $ca ]] && cmp -s "$state/ca.crt" "$ca"; then
     sudo rm -f -- "$ca" && sudo update-ca-certificates || status=1

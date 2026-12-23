@@ -69,7 +69,7 @@ case "$*" in
     ;;
   *' up -d --no-build --pull never') ;;
   *' port nginx 443') echo "${BINDING:-$NGINX_TLS_PORT}" ;;
-  *' down --volumes --remove-orphans') [[ $FAIL != teardown ]] ;;
+  *' down --volumes --remove-orphans --timeout 0') [[ $FAIL != teardown ]] ;;
   *) exit 20 ;;
 esac
 """)
@@ -131,7 +131,7 @@ exit "${FLUTTER_EXIT:-0}"
         self.assertIn("--dart-define=CLOUD_TEST_SUITE=workspace --dart-define=APPFLOWY_CLOUD_URL=https://localhost", calls)
         self.assertIn("integration_test/desktop/cloud/cloud_runner.dart", calls)
         self.assertIn("dart run pdfrx:remove_wasm_modules --revert", calls)
-        self.assertIn("down --volumes --remove-orphans", calls)
+        self.assertIn("down --volumes --remove-orphans --timeout 0", calls)
         self.assertNotIn("prune", calls)
         self.assertTrue(all(line.startswith("desktop-789: ") for line in calls.splitlines()))
 

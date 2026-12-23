@@ -42,6 +42,7 @@ CALENDAR = "Run calendar package tests"
 UNIT = "Run unit tests"
 PDF = "Run the required Linux PDF UI tests"
 DESKTOP = "Run the desktop integration tests"
+PACKAGES = "Start to download the Linux dependencies"
 RESULTS = 'python3 -I -B "$GITHUB_WORKSPACE/.github/scripts/desktop_public_results.py" "$RUNNER_TEMP/'
 
 
@@ -65,8 +66,8 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertEqual(str(FLOW).count("CLOUD_TEST_SUITE"), 2)
         self.assertEqual([step["name"] for step in JOBS["discover"]["steps"][2:]],
                          [JOIN, READY, SYNTHETIC_PLAN, PLAN, LEAVE])
-        self.assertEqual([step["name"] for step in JOBS["test"]["steps"][2:8]],
-                         [JOIN, READY, DOWNLOAD, LEAVE, FIXTURE, "Install Flutter"])
+        self.assertEqual([step["name"] for step in JOBS["test"]["steps"][2:9]],
+                         [JOIN, READY, PACKAGES, DOWNLOAD, LEAVE, FIXTURE, "Install Flutter"])
         self.assertEqual(JOBS["discover"]["outputs"], {
             key: "${{ steps.plan.outputs." + key + " || steps.synthetic.outputs." + key + " }}"
             for key in ("flutter", "matrix", "platform")
@@ -154,7 +155,7 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertEqual(steps[:4], JOBS["test"]["steps"][:4])
         self.assertTrue(steps[4]["uses"].startswith("actions/setup-python@"))
         self.assertEqual(steps[4]["with"]["python-version"], "3.12")
-        self.assertEqual(steps[5:7], JOBS["test"]["steps"][4:6])
+        self.assertEqual(steps[5:7], JOBS["test"]["steps"][5:7])
         self.assertEqual(steps[7], STEPS["Install Flutter"])
         boot, runtime, images, test, cleanup = steps[8:]
         self.assertEqual(boot, {"name": "Boot iOS simulator", "timeout-minutes": 15,
@@ -350,7 +351,6 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
             DOWNLOAD, LEAVE, "Make space for Cloud images", "Install Linux dependencies", START, "Resolve Flutter dependencies",
             "Prepare PDFium", CLOUD, SUMMARY, CLEANUP)]
         self.assertEqual(order, sorted(order))
-        self.assertIn("postgresql-client", STEPS["Install Linux dependencies"]["run"])
         self.assertIn("always()", STEPS[CLEANUP]["if"])
         for name, mode in ((START, "start"), (CLOUD, "test"), (CLEANUP, "cleanup")):
             self.assertIn('bash "$GITHUB_WORKSPACE/.github/scripts/desktop_public_cloud.sh" ' + mode,
@@ -423,7 +423,8 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         return run.returncode
 
     def test_only_synthetic_dependencies_can_resolve_without_a_lockfile(self):
-        self.assertEqual(STEPS["Install Linux dependencies"]["if"], "github.ref_type == 'tag'")
+        for name in (PACKAGES, "Install Linux dependencies"):
+            self.assertEqual(STEPS[name]["if"], "github.ref_type == 'tag'")
         for ref in (SMOKE, FULL, SYNTHETIC):
             self.assertEqual(self.step("Resolve Flutter dependencies", tag=ref), 0)
             args = (self.root / "args").read_text().split("\0")[:-1]
@@ -620,10 +621,6 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
                                  f"\n❌ Tests: {count} failed\n" + f"❌ test {number}\n" * count)
 
     def test_window_manager_is_scoped_to_settings_and_preserves_flutter_exit_status(self):
-        install = STEPS["Install Linux dependencies"]["run"]
-        self.assertIn("desktop/settings/settings_runner.dart", install)
-        self.assertIn("packages+=(openbox x11-utils)", install)
-        self.assertIn("DESKTOP_WINDOW_MANAGER=openbox", install)
         self.stub("flutter", '[[ $FLUTTER_LINUX_RENDERER == software ]] || exit 1; '
                              'echo started > "$RUNNER_TEMP/args"; exit "$RESULT"')
         self.stub("openbox", 'exec /bin/sleep 30')
@@ -639,6 +636,51 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         result = subprocess.run(command, env=env, capture_output=True, timeout=5)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.root / "args").exists())
+
+    def packages(self, mode, suite="unit", index=3):
+        """Run one mode of the package script. Return its calls of the APT helper and of apt-get."""
+        calls = self.root / "calls"
+        calls.write_text("")
+        subprocess.run(["/bin/bash", ROOT / ".github/scripts/desktop_public_apt.sh", mode], cwd=self.root,
+                       env={"PATH": f"{self.root}:{os.environ['PATH']}", "RUNNER_TEMP": str(self.root),
+                            "GITHUB_ENV": str(self.root / "env"), "TEST_SUITE": suite, "TEST_INDEX": str(index)},
+                       capture_output=True, timeout=10)
+        return [line.rpartition("configure_flutter_apt.py ")[2] for line in calls.read_text().splitlines()]
+
+    def test_packages_are_fetched_early_and_installed_after_the_transfer(self):
+        for name, mode in ((PACKAGES, "download"), ("Install Linux dependencies", "install")):
+            self.assertIn("bash .github/scripts/desktop_public_apt.sh " + mode, STEPS[name]["run"])
+            self.assertEqual(STEPS[name]["env"], {"TEST_SUITE": "${{ matrix.suite }}"})
+        # The step ends at once and leaves the download running.
+        self.assertRegex(STEPS[PACKAGES]["run"], r'(?s)^nohup .*> "\$RUNNER_TEMP/apt-download.log" 2>&1 < /dev/null &\n$')
+        runner = self.root / "desktop/frontend/appflowy_flutter/integration_test/desktop_runner_3.dart"
+        runner.parent.mkdir(parents=True)
+        runner.write_text("import 'desktop/settings/settings_runner.dart' as settings;")
+        runner.with_name("desktop_runner_4.dart").write_text("")
+        (self.root / "apt-download.log").touch()
+        self.stub("flock", "exit 0")
+        self.stub("sudo", '''echo "$*" >> "$RUNNER_TEMP/calls"; [[ "$*" != *"--fetch update" || ! -e $RUNNER_TEMP/offline ]]''')
+
+        (self.root / "offline").touch()
+        self.assertEqual(self.packages("download"), ["--network-only", "--fetch update"])
+        (self.root / "offline").unlink()
+        calls = self.packages("download", "cloud")
+        self.assertEqual(calls[:2], ["--network-only", "--fetch update"])
+        self.assertRegex(calls[2], "^--fetch install -y --download-only .* postgresql-client$")
+        self.assertEqual(len(calls), 3)
+        for suite, index, extra in (("cloud", 3, "postgresql-client"), ("desktop", 3, "openbox x11-utils"),
+                                    ("desktop", 4, "meson"), ("unit", 3, "meson")):
+            with self.subTest(suite=suite, index=index):
+                (self.root / "env").write_text("")
+                fetch, install, clean = self.packages("install", suite, index)
+                self.assertRegex(fetch, f"^--fetch install -y --download-only .* {extra}$")
+                self.assertRegex(install, f"^apt-get install -y .* {extra}$")
+                self.assertEqual(clean, "apt-get clean")
+                self.assertEqual((self.root / "env").read_text(),
+                                 "DESKTOP_WINDOW_MANAGER=openbox\n" if "openbox" in extra else "")
+        # Without the early download, the install step fetches everything itself.
+        (self.root / "apt-updated").unlink()
+        self.assertEqual(self.packages("install")[:2], ["--network-only", "--fetch update"])
 
     def summary(self, suite):
         step = STEPS[SUMMARY]

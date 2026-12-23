@@ -58,6 +58,10 @@ extraction. Linux can start while the iOS libraries compile. Both runs can
 share a listener because each archive path selects its own OIDC verifier,
 job inventory and receipts. Removing one path leaves the other run active.
 
+While a Linux job waits for its project, it already
+[downloads its Ubuntu packages](../.github/scripts/desktop_public_apt.sh). It installs
+them after it has verified the project and left the private network.
+
 Discovery reads the platform and Flutter version. The Linux run also
 reads the desktop runners and Cloud manifest. It schedules four unit
 shards, 26 desktop runners, one PDF UI worker and 24 Cloud workers.
