@@ -37,7 +37,7 @@ class DesktopBundleTest(unittest.TestCase):
         self.now = 0
 
     def bundle(self, runners=(), *, cloud=None, fixture=None, template=None):
-        with tarfile.open(self.archive, "w:gz") as tar:
+        with tarfile.open(self.archive, "w:" + self.archive.suffix[1:]) as tar:
             files = [(".fvmrc", b'{"flutter":"3.44.9"}')]
             if cloud is not None:
                 files.append(("integration_test/desktop/cloud/ci_suites.json", json.dumps(cloud).encode()))
@@ -87,6 +87,10 @@ class DesktopBundleTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             server.consume(self.archive)
         self.assertEqual(self.archive.read_bytes(), b"private")
+
+    def test_reads_the_plan_of_an_xz_package(self):
+        self.archive = self.archive.with_suffix(".xz")
+        self.assertEqual(self.bundle([2, 1]).plan, {"flutter": "3.44.9", "runners": [1, 2], "platform": "linux"})
 
     def test_only_last_verified_job_retires_full_bundle(self):
         bundle = self.bundle(range(26, 0, -1))

@@ -33,7 +33,7 @@ RUNNER = re.compile(APP + r"integration_test/desktop_runner_([1-9][0-9]{0,3})\.d
 
 def consume(path):
     """Give the process the sole file handle. A crash also releases the archive."""
-    if path.name not in {"desktop.tar.gz", "ios.tar.gz", "fixture.tar"} or path.is_symlink():
+    if path.name not in {"desktop.tar.gz", "desktop.tar.xz", "ios.tar.gz", "fixture.tar"} or path.is_symlink():
         raise ValueError("Expected a disposable archive")
     stream = path.open("rb")
     try:
@@ -55,7 +55,7 @@ def read_plan(stream, *, cloud=False, platform="linux"):
     libraries = set()
     remaining = MAX_EXPANDED
     stream.seek(0)
-    with tarfile.open(fileobj=stream, mode="r|gz") as archive:
+    with tarfile.open(fileobj=stream, mode="r|*") as archive:
         for index, member in enumerate(archive):
             if index >= 40000 or not member.isfile() or not 0 <= member.size <= remaining:
                 raise ValueError("Invalid archive member")
@@ -398,7 +398,7 @@ def monitor(bundle, active, interval=5):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--consume", type=Path, required=True, help="Immediately unlink this disposable desktop.tar.gz")
+    parser.add_argument("--consume", type=Path, required=True, help="Immediately unlink this disposable desktop.tar.{gz,xz}")
     parser.add_argument("--origin", required=True)
     parser.add_argument("--sha", required=True, help="Approved AppFlowy-CI commit")
     parser.add_argument("--run-id", required=True)

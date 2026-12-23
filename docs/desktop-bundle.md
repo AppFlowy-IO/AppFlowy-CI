@@ -135,7 +135,7 @@ python3 -m venv "$PRIVATE_TMP/venv"
   -r .github/scripts/desktop_bundle_requirements.txt
 ```
 
-Use an owner-only, single-link, disposable `desktop.tar.gz` in a private
+Use an owner-only, single-link, disposable `desktop.tar.gz` or `desktop.tar.xz` in a private
 directory. The service consumes it even if startup subsequently fails.
 Create a tag at the reviewed commit whose suffix is the archive's lowercase
 SHA-256. Use `desktop_flutter_smoke_<digest>` for unit shard 1.
