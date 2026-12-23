@@ -347,7 +347,7 @@ jobs:
           # original positions on the disposable worker for numeric diagnostics.
           temp = Path(os.environ["RUNNER_TEMP"])
           (temp / "unit-files.json").write_text(json.dumps(selected))
-          os.execvp("flutter", ["flutter", "test", "--no-pub", "--concurrency=1", "--coverage",
+          os.execvp("flutter", ["flutter", "test", "--no-pub", "--concurrency=1",
                                 f"--file-reporter=json:{temp}/unit-events.jsonl", *selected])
           PY
 
@@ -404,7 +404,7 @@ jobs:
           trap 'dart run pdfrx:remove_wasm_modules --revert' EXIT
           xvfb-run -a -s "-screen 0 1280x1024x24" \
             bash "$GITHUB_WORKSPACE/.github/scripts/desktop_public_display.sh" \
-            flutter test "integration_test/desktop_runner_$TEST_INDEX.dart" -d linux --no-pub --coverage \
+            flutter test "integration_test/desktop_runner_$TEST_INDEX.dart" -d linux --no-pub \
               --file-reporter=json:"$RUNNER_TEMP/desktop-events.jsonl"
 
       - name: Summarize failed tests without publishing test output
