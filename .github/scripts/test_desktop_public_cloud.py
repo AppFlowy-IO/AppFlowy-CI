@@ -6,8 +6,11 @@ import subprocess
 import tempfile
 import unittest
 
+import yaml
+
 
 SCRIPT = Path(__file__).resolve().with_name("desktop_public_cloud.sh")
+WORKFLOW = SCRIPT.parents[1] / "workflows/desktop_flutter_public.yml"
 
 
 class PublicCloudTest(unittest.TestCase):
@@ -89,7 +92,8 @@ if [[ $TEST_INDEX == pdf_export ]]; then
   for arg in "$@"; do
     if [[ $arg == --file-reporter=json:* ]]; then
       cat > "${arg#--file-reporter=json:}" <<EOF
-{"type":"testStart","test":{"name":"pdf contract","id":1}}
+{"type":"suite","suite":{"path":"integration_test/desktop/cloud/cloud_runner.dart","id":0}}
+{"type":"testStart","test":{"name":"pdf contract","id":1,"suiteID":0}}
 {"type":"testDone","testID":1,"result":"success","skipped":${SKIPPED:-false}}
 {"type":"done","success":true}
 EOF
@@ -171,7 +175,7 @@ exit "${FLUTTER_EXIT:-0}"
         self.assertEqual(calls.count("minio/health/ready"), 30)
         self.invoke("test", success=False)
 
-    def test_pdf_requires_real_success_events(self):
+    def prepare_pdf_suite(self):
         contract = self.project.parent / "rust-lib/integration-test/pdf_export_contract.json"
         contract.parent.mkdir(parents=True)
         contract.write_text(json.dumps({"cloud_ui": {"entrypoint": "pdf_test.dart",
@@ -179,11 +183,24 @@ exit "${FLUTTER_EXIT:-0}"
         (self.project / "pdf_test.dart").touch()
         self.state.mkdir()
         (self.state / "ready").touch()
+
+    def test_pdf_requires_real_success_events(self):
+        self.prepare_pdf_suite()
         for skipped, status in (("false", "0"), ("true", "0"), ("false", "1")):
             with self.subTest(skipped=skipped, status=status):
                 self.invoke("test", success=skipped == "false" and status == "0", TEST_INDEX="pdf_export",
                             SKIPPED=skipped, FLUTTER_EXIT=status)
                 (self.state / "results").rename(self.state / f"results-{skipped}-{status}")
+
+    def test_workflow_step_lists_the_results_and_nothing_else(self):
+        self.prepare_pdf_suite()
+        step = next(step for step in yaml.safe_load(WORKFLOW.read_text())["jobs"]["test"]["steps"]
+                    if step.get("id") == "cloud_tests")
+        result = subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], cwd=self.project, timeout=15,
+                                env={**self.env, "TEST_INDEX": "pdf_export", "MESSAGE": "private output"},
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
+        self.assertEqual(result.stdout, "✅ pdf contract\n\n🎉 Tests: 1 passed\n")
+        self.assertEqual(result.returncode, 0)
 
     def test_only_known_listener_cleanup_failure_is_tolerated(self):
         self.state.mkdir()

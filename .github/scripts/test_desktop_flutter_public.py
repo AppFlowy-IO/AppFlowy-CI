@@ -37,6 +37,11 @@ CLEANUP = "Clean up Cloud services"
 IOS_IMAGES = "Prepare iOS Cloud images"
 IOS_CLEANUP = "Clean up iOS Cloud services"
 SUITES = ["sidebar", "pdf_export", *(f"case_{i}" for i in range(22))]
+CALENDAR = "Run calendar package tests"
+UNIT = "Run unit tests"
+PDF = "Run the required Linux PDF UI tests"
+DESKTOP = "Run the desktop integration tests"
+RESULTS = 'python3 -I -B "$GITHUB_WORKSPACE/.github/scripts/desktop_public_results.py" "$RUNNER_TEMP/'
 
 
 class PublicDesktopWorkflowTest(unittest.TestCase):
@@ -310,10 +315,15 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         for variable in ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL",
                          "GITHUB_STEP_SUMMARY", "GITHUB_OUTPUT", "GITHUB_PATH"):
             self.assertIn("-u " + variable, shell)
-        for name in ("Resolve Flutter dependencies", "Run calendar package tests", "Run unit tests",
-                     "Run the required Linux PDF UI tests", "Run the desktop integration tests", START, CLOUD, CLEANUP):
-            self.assertIn("unset GITHUB_ENV", STEPS[name]["run"])
-            self.assertTrue(STEPS[name]["run"].startswith('exec >"$RUNNER_TEMP/'))
+        tests = (CALENDAR, UNIT, PDF, DESKTOP, CLOUD)
+        for name in ("Resolve Flutter dependencies", START, CLEANUP, *tests):
+            run = STEPS[name]["run"]
+            self.assertIn("unset GITHUB_ENV", run)
+            if name in tests:
+                # Only the list of results starts before a step hides its output.
+                results, run = run.split("\n", 1)
+                self.assertTrue(results.startswith(RESULTS) and results.endswith('events.jsonl" $$ &'))
+            self.assertTrue(run.startswith('exec >"$RUNNER_TEMP/'))
         for step in JOBS["test"]["steps"]:
             if step.get("shell") == "bash":
                 self.assertIn(step["name"], {VALIDATE,
@@ -405,6 +415,7 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
                              cwd=self.root if step.get("id") in ("plan", "synthetic") else self.app,
                              capture_output=True, text=True, timeout=10)
         self.assertNotIn("diagnostic", run.stdout + run.stderr)
+        self.output = run.stdout + run.stderr
         return run.returncode
 
     def test_only_synthetic_dependencies_can_resolve_without_a_lockfile(self):
@@ -528,6 +539,38 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
         self.assertEqual(self.step("Run the desktop integration tests", 12, 23), 23)
         self.assertIn("integration_test/desktop_runner_12.dart", (self.root / "args").read_text().split("\0"))
 
+    def test_each_test_step_lists_the_results_of_its_own_report(self):
+        (self.app / "packages/appflowy_calendar").mkdir(parents=True)
+        library = self.app / "linux/flutter/dart_ffi/libdart_ffi.so"
+        library.parent.mkdir(parents=True)
+        library.touch()
+        (self.app / "test").mkdir()
+        (self.app / "test/a_test.dart").touch()
+        (self.root / "desktop/private-tests.json").write_text(json.dumps([f"test/{i}_test.dart" for i in range(5, 10)]))
+        contract = self.app.parent / "rust-lib/integration-test/pdf_export_contract.json"
+        contract.parent.mkdir(parents=True)
+        contract.write_text(json.dumps({"ui": {"entrypoint": "ui_test.dart", "required_tests": ["demo"]}}))
+        (self.app / "ui_test.dart").touch()
+        self.stub("git", "echo " + "a" * 40)
+        self.stub("flutter", """
+            for argument in "$@"; do
+              if [[ $argument == --file-reporter=json:* ]]; then cp "$RUNNER_TEMP/events" "${argument#*:}"; fi
+            done
+            echo diagnostic
+            exit 1
+        """)
+        for number, name in enumerate((CALENDAR, UNIT, PDF, DESKTOP)):
+            with self.subTest(step=name):
+                events = [{"type": "suite", "suite": {"id": 0, "path": "integration_test/runner.dart"}},
+                          {"type": "testStart", "test": {"id": 1, "name": f"test {number}", "suiteID": 0}},
+                          {"type": "print", "testID": 1, "message": "diagnostic"},
+                          {"type": "testDone", "testID": 1, "result": "failure", "hidden": False, "skipped": False},
+                          {"type": "done", "success": False}]
+                (self.root / "events").write_text("".join(json.dumps(event) + "\n" for event in events))
+                # The sixth unit test file belongs to shard 1.
+                self.assertNotEqual(self.step(name, index=1), 0)
+                self.assertEqual(self.output, f"❌ test {number} (failed)\n\n❌ Tests: 1 failed\n❌ test {number}\n")
+
     def test_window_manager_is_scoped_to_settings_and_preserves_flutter_exit_status(self):
         install = STEPS["Install Linux dependencies"]["run"]
         self.assertIn("desktop/settings/settings_runner.dart", install)
@@ -569,12 +612,15 @@ class PublicDesktopWorkflowTest(unittest.TestCase):
             {"type": "print", "testID": 7, "message": "[integration_test:phase] private"},
             {"type": "testDone", "testID": 7, "result": "error"},
             {"type": "testStart", "test": {"id": 8, "name": "private late test"}},
+            {"type": "testStart", "test": {"id": 9, "name": "private test that passes on its second try"}},
+            {"type": "error", "testID": 9, "error": "private"},
+            {"type": "testDone", "testID": 9, "result": "success"},
             {"type": "done", "success": None},
         ]
         (self.root / "desktop-events.jsonl").write_text(
             "".join(json.dumps(e) + "\n" for e in events) + '{"private":')
         (self.root / "desktop.log").write_text("Lost connection to device /private/path\n::error::private")
-        self.assertEqual(self.summary("desktop"), "Desktop cases enumerated=2, last case with app phase=1, "
+        self.assertEqual(self.summary("desktop"), "Desktop cases enumerated=3, last case with app phase=1, "
                          "failed ordinals=1, first failed case=1, failed=1, report=interrupted, "
                          "categories=device disconnected")
 

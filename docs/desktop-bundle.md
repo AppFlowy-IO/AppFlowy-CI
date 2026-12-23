@@ -78,6 +78,25 @@ their original `DESKTOP_TS_FULL_*` values. Smoke tags keep using `DESKTOP_TS_CLI
 code. Only the Cloud image setup steps can use the Docker Hub pull credentials.
 The package reader and dispatch token stay on the private controller.
 
+## Test results in the public log
+
+Every step that runs tests prints the name and result of each test
+[while it runs](../.github/scripts/desktop_public_results.py). In the unit
+shards the name follows the test's file. At the end the step repeats the
+tests that failed.
+
+| Sign | Result |
+| --- | --- |
+| ✅ | Passed. The line says so if this took more than one try. |
+| ❌ | Failed. `loading` and a file means that the file did not compile or start. |
+| ⏳ | Still running when the step stopped, for example at its time limit. |
+| ⏭️ | Skipped |
+
+Error messages and everything else that Flutter, the app or the Cloud
+services print can contain private code, so they never leave the VM. A
+failed job adds [counters and fixed labels](../.github/scripts/desktop_public_summary.py),
+which the private controller reads.
+
 ## Optional smoke run
 
 For a first external smoke test, generate a synthetic project on Linux

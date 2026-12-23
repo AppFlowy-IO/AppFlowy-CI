@@ -118,15 +118,16 @@ def simulator(stage, index, app, temp):
         raise ValueError("Missing simulator")
     if intel:
         os.environ["XCODE_XCCONFIG_FILE"] = str(override)
+    report = f"--file-reporter=json:{temp}/ios-{stage}-events.jsonl"
     if stage == "build":
         # The Intel prebuild must match the integration target and simulator.
         target = ["--target", local, "-d", device] if intel else []
         run("flutter", "build", "ios", "--simulator", "--debug", "--no-pub", *target,
             cwd=app, timeout=90 * 60)
     elif stage == "local":
-        run("flutter", "test", local, "-d", device, "--no-pub", cwd=app, timeout=60 * 60)
+        run("flutter", "test", local, "-d", device, "--no-pub", report, cwd=app, timeout=60 * 60)
     elif stage == "cloud" and intel and (temp / "mobile-pull/ready").is_file():
-        run("flutter", "test", mobile_row_cloud.ROW_PAGE_TEST, "-d", device, "--no-pub",
+        run("flutter", "test", mobile_row_cloud.ROW_PAGE_TEST, "-d", device, "--no-pub", report,
             f"--dart-define-from-file={temp}/mobile-row-cloud-defines.json", cwd=app, timeout=20 * 60)
     else:
         raise ValueError("Invalid iOS test stage")
